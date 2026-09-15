@@ -1,3 +1,11 @@
+---
+id: adr-index
+title: Architecture Decision Records (ADRs) Index
+status: Proposed
+date: 2026-09-15
+tags: [documentation]
+---
+
 # Architecture Decision Records (ADRs)
 
 This directory contains architecture decisions for the opencode-session-manager project.
@@ -6,11 +14,12 @@ This directory contains architecture decisions for the opencode-session-manager 
 
 | ADR | Title | Status | Date |
 |-----|-------|--------|------|
-| [0001](0001_monolithic_vs_ecosystem.md) | Build a monolithic session-management plugin instead of integrating 5+ ecosystem solutions | Accepted | 2026-09-15 |
+| [0001](adr/0001_session_management_plugin.md) | Build a monolithic session-management plugin instead of integrating 5+ ecosystem solutions | Accepted | 2026-09-15 |
+| [0002](adr/0002_sqlite_vs_cli_vs_api.md) | Query OpenCode session data via SQLite (not CLI or HTTP API) | Accepted | 2026-09-15 |
 
 ## Format
 
-ADRs follow the template in `0000_template.md` with YAML frontmatter:
+ADRs follow the template in `adr/0000_template.md` with YAML frontmatter:
 
 ```yaml
 ---
@@ -24,7 +33,7 @@ tags: [category, scope]
 
 ## Writing an ADR
 
-1. Copy `0000_template.md` to `NNNN_new_decision_title.md`
+1. Copy `adr/0000_template.md` to `adr/NNNN_new_decision_title.md`
 2. Fill in all sections (Context, Decision, Rationale, Consequences, Alternatives)
 3. Include evidence and tradeoff analysis
 4. Add to the index above
@@ -33,4 +42,4 @@ tags: [category, scope]
 ## References
 
 - [ADR format](https://adr.github.io/) — standard architectural decision record template
-- [opencode-git-worktree ADRs](../../../opencode-git-worktree/docs/adr/) — reference implementation
+- [opencode-git-worktree ADRs](https://github.com/m21-cerutti/opencode-git-worktree/tree/main/docs/adr) — reference implementation
