@@ -1,0 +1,58 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+
+# Dependency directory
+**/node_modules/**
+_node_modules
+.pnp.cjs
+
+# Coverage directory
+coverage
+
+.tmp
+.DS_Store
+
+lib
+dist
+tsconfig.tsbuildinfo
+tsconfig.lint.tsbuildinfo
+test.lib/
+
+__typecheck__/
+
+# Visual Studio Code
+.vscode/
+
+# JetBrains IDEs
+.idea/
+
+# pnpm
+package-lock.json
+pnpm-lock.yaml
+
+__package_previews__
+.store
+
+yarn.lock
+
+RELEASE.md
+
+.jest-cache
+.turbo
+.eslintcache
+.claude
+.local-settings
+.pnpm-typecheck.json
+
+# Local plugin state
+*.sqlite
+*.sqlite-journal
+
+# Tmp
+tmp/
+
+# Env files
+.env
+.env.local

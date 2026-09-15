@@ -1,0 +1,251 @@
+# Session Management Features — Comparison Matrix
+
+Detailed breakdown of what each public solution provides. See `research_opencode_session_management.md` for full analysis (stars, forks, downloads, gaps).
+
+## Features Wanted — Coverage Matrix
+
+| Feature | opencode-handoff | opencode-history-search | opencode-convodump | opencode-chat-export | opencode-telemetry | Archive-Session-Manager | OpenCode Session Manager (GUI) | @enerjizeit/opencode-session-manager | opencode-mcp | opencode-telescope | opencode-obsidian-export |
+|---------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Prepare session for later work** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
+| **Read/search sessions** (keyword, regex, fuzzy) | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
+| **Export transcripts** (Markdown, JSON, formatted) | ✅* | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ |
+| **Archive sessions** (move to archive, restore) | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
+| **Delete sessions** (permanent removal) | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
+| **Analyze old sessions** (tokens, cost, tool calls) | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
+| **Date/role filtering** | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
+| **Global cross-project view** | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ |
+| **Zero-config auto-export** | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **CLI interface** | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ |
+| **Web/GUI interface** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **Natural-language tools** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ |
+
+`*` = via `read_session` tool; `--` = not applicable
+
+---
+
+## Solution Profiles
+
+### opencode-handoff (joshuadavidthomas) — 167★ / 1,511 dl/mo
+
+**Best for:** Preparing a session for later work
+
+- **Handoff:** `/handoff <goal>` analyzes conversation, generates continuation prompt, opens NEW session with editable draft
+- **Transcript read:** ships `read_session` tool; new session can fetch full transcript of source
+- **Requires:** OpenCode v1.2.15+
+- **Install:** `"opencode-handoff@0.5.0"` in plugin array
+- **Pros:** directly solves primary use case; lightweight; one-way cost (no archive overhead)
+- **Cons:** one-way only; prompt quality depends on summarizer model; no archive/delete
+
+### opencode-history-search (joeyism) — 118★ / 772 dl/mo
+
+**Best for:** Searching and filtering sessions
+
+- **Search:** keyword, regex, fuzzy, multi-term AND across all projects or current repo
+- **Filters:** date ("today", "last 7 days", "2024-01"), role (user vs assistant), file-modification tracking
+- **Perf:** single-term ~500ms, multi-term AND ~1s on 100k+ parts
+- **Install:** plugin `"opencode-history-search"` or `npx opencode-history-search` (copies to `~/.opencode/tool/`)
+- **Supports:** OpenCode v1.2+ (SQLite) and v1.1.x (JSON files)
+- **Pros:** comprehensive filtering; fast; supports legacy format
+- **Cons:** read-only; no export/archive; no UI, results via agent
+
+### opencode-convodump (intellectronica) — 19★ / 196 dl/mo
+
+**Best for:** Automatic zero-config transcript export
+
+- **Export:** on `session.idle` writes `convos/YYYY-MM-DD-HH-mm-ss-<id>.md` with frontmatter + body
+- **Format:** compact Markdown with metadata
+- **Install:** `{"plugin": ["opencode-convodump"]}`
+- **License:** CC0-1.0
+- **Pros:** zero-config; fire-and-forget; no bulk backfill needed
+- **Cons:** export-only; no filtering; no bulk backfill documented
+
+### opencode-chat-export (jjserenity) — 9★ / PyPI
+
+**Best for:** On-demand transcript export with rich formatting
+
+- **Tools:** `export_current_session`, `export_session` (ID/slug), `export_recent` (default 5), `list_sessions` (default 20)
+- **Format:** chronological interleaved, tool calls as `<details>`, reasoning as blockquotes, syntax-highlighted patches
+- **Output dir:** `~/opencode-exports/` (configurable)
+- **Install:** MCP via `pip install opencode-chat-export`; register under `mcp.*`
+- **CLI:** `opencode-chat-export list | export <id> | export-all -o <dir>`
+- **Pros:** rich formatting; on-demand; CLI available
+- **Cons:** export-only; MCP-based; small project (12 commits)
+
+### opencode-telemetry (agostinilabsrl) — 6★ / 307 dl/mo
+
+**Best for:** Analyzing tokens, cost, tool usage per session
+
+- **Tracking:** passive SQLite log (tokens, tool calls, skills, per-turn cost)
+- **Aggregation:** cost rollup across orchestrator→child chains
+- **Reporting:** `octm` CLI produces reports without spending model tokens
+- **Privacy:** zero cloud, no message bodies stored
+- **Install:** plugin `"opencode-telemetry"`
+- **Pros:** passive, zero-cost reporting, cross-chain rollups
+- **Cons:** analytics-only; no archive/delete/export; very new/low adoption
+
+### Archive-Session-Manager (OllyJohnston) — 2★
+
+**Best for:** Archive/unarchive/delete operations
+
+- **Commands:** `/archive_list`, `/archive_search <query>`, `/archive_view <id>`, `/archive_unarchive <id> --confirm`, `/archive_delete <id> --confirm`
+- **Scope:** global view across all workspaces
+- **Implementation:** Python bridge + direct SQLite (10s busy timeout)
+- **Install:** register folder path in plugin array
+- **Requirements:** Python in PATH, **TUI build only** (not Desktop), **CMD not PowerShell on Windows**
+- **Pros:** only tool with full archive CRUD
+- **Cons:** TUI-only; requires Python; PowerShell issues on Windows; low adoption (2★)
+
+### OpenCode Session Manager GUI (WillyWillsMedia) — 2★
+
+**Best for:** Visual session management (archive, delete, search)
+
+- **Interface:** web UI at `http://localhost:8765`
+- **Features:** browse/rename/delete, drag & drop between projects, Ctrl+Z undo, global + preview search, Check&Repair, Orphan Scanner
+- **Themes:** 4 options (Default, Glitch, Midnight, Forest)
+- **Install:** `uvx --from git+https://github.com/Wil363666/OpenCode-Session-Manager opencode-session-manager` (no clone needed)
+- **Pros:** visual, separate from agent loop, drag & drop
+- **Cons:** web server on `:8765`, outside agent workflow, 11 commits only
+
+### @enerjizeit/opencode-session-manager — 0★ / 269 dl/mo
+
+**Best for:** Natural-language session management with auto-cleanup
+
+- **Tools:** natural-language `sm_*` tools (no slash commands)
+- **Features:** pin/unpin, Pinned Guarantee (auto-restore on recovery), backup (one or all pinned), restore, auto-cleanup, retention config
+- **Hooks:** `session.idle` (auto-cleanup + retention, 1h debounce), `session.deleted` (clean pinned list)
+- **CLI:** CLI-first, no direct SQL
+- **Install:** npm `@enerjizeit/opencode-session-manager`
+- **Upgrades:** requires `rm -rf ~/.cache/opencode/packages/@enerjizeit/opencode-session-manager*` then restart
+- **Pros:** natural language, auto-cleanup with guarantees, versioning, pairs with opencode-mem
+- **Cons:** 0★ (unproven), requires manual cache clear, no export
+
+### opencode-mcp (AlaeddineMessadi) — 130★ / 89,608 dl/mo
+
+**Best for:** Comprehensive session management from any MCP client
+
+- **Scale:** 80 tools / 10 resources / 6 prompts; **20 session tools** (create, list, fork, share, abort, revert, permissions)
+- **Scope:** works from Claude Desktop, Cursor, Zed, VS Code Copilot, Cline, etc.
+- **Multi-project:** every tool accepts optional `directory` param
+- **Server:** requires `opencode serve --port 4096` or `OPENCODE_AUTO_SERVE=true`
+- **SDK coupling:** tested with `@opencode-ai/sdk 1.18.31`
+- **Install:** `"command": ["npx", "-y", "opencode-mcp@latest"]` in mcp block
+- **Pros:** largest surface; multi-client support; complete feature coverage
+- **Cons:** needs running server; cannot use in same session; 89,608 downloads inflated by `npx -y` invocation
+
+### opencode-telescope (bojackduy) — n/v★ / 1,054 dl/mo
+
+**Best for:** Semantic search over chat history (TUI)
+
+- **Search:** Telescope.nvim-style fuzzy **and semantic** finder
+- **Scopes:** user asks, assistant replies, thoughts, patches
+- **UX:** jump back to session instantly
+- **Install:** plugin (TUI-only)
+- **Pros:** semantic + fuzzy; fast; Telescope UX
+- **Cons:** TUI-only; overlaps with opencode-history-search; stars not verified
+
+### opencode-obsidian-export — n/v★ / 217 dl/mo
+
+**Best for:** Export to Obsidian vault with auto-generated summaries
+
+- **Export:** each session → `.md` with agent-generated summary (goal, highlights, files touched)
+- **Trigger:** manual export tool + optional auto-export
+- **Destination:** Obsidian vault folder
+- **Pros:** Obsidian integration; auto-summary; manual control
+- **Cons:** Obsidian required; single-purpose; stars not verified
+
+---
+
+## Recommended Stacks
+
+### Minimal (npm-only, prepare + search + export)
+
+```jsonc
+{
+  "plugin": [
+    "opencode-handoff@0.5.0",
+    "opencode-history-search",
+    "opencode-convodump"
+  ]
+}
+```
+
+**Coverage:** 5/12 features (prepare, read, export)  
+**Install time:** ~7 min  
+**External deps:** none
+
+### Full coverage (add analytics + archive)
+
+```jsonc
+{
+  "plugin": [
+    "opencode-handoff@0.5.0",
+    "opencode-history-search",
+    "opencode-convodump",
+    "opencode-telemetry",
+    "OpenCode-Archive-Session-Manager"
+  ]
+}
+```
+
+**Coverage:** 8/12 features (everything except GUI + semantic search)  
+**Install time:** ~22 min  
+**External deps:** Python, TUI build, CMD shell (Windows)
+
+### Single comprehensive (opencode-mcp)
+
+```jsonc
+{
+  "mcp": {
+    "opencode-mcp": {
+      "enabled": true,
+      "command": "npx",
+      "args": ["-y", "opencode-mcp@latest"]
+    }
+  }
+}
+```
+
+**Coverage:** 7/12 features (all except auto-export, semantic search, GUI)  
+**Install time:** ~10 min  
+**External deps:** running `opencode serve --port 4096` in separate terminal/session  
+**Caveat:** cannot use in the same OpenCode session where server is running
+
+---
+
+## Feature explanations
+
+### Prepare session for later work
+Open a new session pre-loaded with a prompt draft + file references. Useful for: pausing work and resuming later with full context, handing off to a colleague.
+
+### Read/search sessions
+Find sessions by keyword, date, role, or content. Useful for: locating a past conversation, reviewing what you did last week.
+
+### Export transcripts
+Save a session's conversation to a structured file (Markdown, JSON). Useful for: archiving, sharing, analyzing outside OpenCode.
+
+### Archive sessions
+Move sessions to an "archive" area (logical grouping, usually in the DB). Useful for: organizing, reducing clutter, keeping production sessions clean.
+
+### Delete sessions
+Permanently remove a session. Useful for: cleanup, removing failed experiments, freeing storage.
+
+### Analyze metrics
+Report on tokens, cost, tool calls per session or across chains. Useful for: cost tracking, identifying expensive patterns, debugging model behavior.
+
+### Date/role filtering
+Narrow searches to a date range or by who initiated the message (user vs assistant). Useful for: finding that bug-fix session from "last Tuesday", or all assistant-generated messages.
+
+### Global cross-project view
+See and operate on sessions from all projects, not just the current one. Useful for: fleet management, archiving across projects.
+
+### Zero-config auto-export
+Export transcripts automatically on `session.idle` without any user action. Useful for: passive audit trails, vault integration (Obsidian, Logseq).
+
+### CLI interface
+Command-line tools or shell commands (not just agent-facing tools). Useful for: automation, scripting, headless environments.
+
+### Web/GUI interface
+Browser-based or graphical interface (not text/agent-only). Useful for: visual navigation, non-technical users.
+
+### Natural-language tools
+Agent-facing tools that understand conversational instructions. Useful for: AI-driven workflows (handoff, archive, search via prompt).
