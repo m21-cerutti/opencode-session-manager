@@ -28,6 +28,7 @@
     "test:watch": "vitest",
     "test:cli": "vitest run --reporter=verbose tests/cli.test.ts",
     "test:desktop": "vitest run --reporter=verbose tests/desktop.test.ts",
+    "setup:dev": "node --import tsx scripts/setup-dev.ts",
     "prepublishOnly": "pnpm build"
   },
   "dependencies": {
@@ -43,6 +44,7 @@
     "@types/node": "^22.10.5",
     "@vitest/ui": "^2.1.9",
     "tsup": "^8.3.5",
+    "tsx": "^4.23.13",
     "typescript": "^5.7.2",
     "vitest": "^2.1.9"
   }
