@@ -9,10 +9,11 @@ export interface Session {
   updated: string; // ISO 8601
   archived: boolean;
   projectId?: string;
+  parentId?: string; // session.parent_id, set for child/sub-agent sessions
   messageCount: number;
-  tokens?: number;
-  cost?: number;
-  timeArchived?: string; // ISO 8601, null if not archived
+  tokens?: number; // tokens_input + tokens_output + tokens_reasoning
+  cost?: number; // USD, recorded by OpenCode on session.cost
+  timeArchived?: string; // ISO 8601, undefined if not archived
 }
 
 export interface SessionMessage {
@@ -26,12 +27,21 @@ export interface SessionMessage {
 export interface SessionMetrics {
   sessionId: string;
   totalMessages: number;
+  /** inputTokens + outputTokens + reasoningTokens (cache counters excluded). */
   totalTokens: number;
-  promptTokens: number;
-  completionTokens: number;
-  estimatedCost: number; // USD
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** USD, read from session.cost. Recorded by OpenCode, never estimated. */
+  cost: number;
+  /** Count of `part` rows with data.type = "tool". */
   toolCalls: number;
-  skillsUsed: string[];
+  /** Distinct tool names from part.data.tool. */
+  toolsUsed: string[];
+  /** Raw `part` row counts per data.type (text, tool, reasoning, patch, ...). */
+  partCounts: Record<string, number>;
   duration: number; // milliseconds
 }
 

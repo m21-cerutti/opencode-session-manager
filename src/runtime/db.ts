@@ -1,61 +1,58 @@
 /**
- * Database driver: SQLite session queries (read-only from plugin perspective)
+ * Database driver: OpenCode session queries (N3).
  *
- * Schema (OpenCode v1.2+):
- * - session: id, title, created_at, updated_at, time_archived, project_id, ...
- * - message: id, session_id, role, content, created_at, ...
- * - part: id, message_id, type, content, ... (for tool calls, reasoning, etc)
+ * READ-ONLY. OpenCode owns this schema; the plugin never writes to it.
+ * Mutations go through the CLI/SDK (`session_delete`) or the plugin's own JSON
+ * archive index (`archive.ts`).
  *
- * NOTE: This module is designed to work with sqlite3 CLI or native bindings.
- * For development/testing, mock implementations are provided below.
+ * Schema verified against OpenCode v1.18.31 (TODO.md Phase 2 "Ground truth"):
+ * - session(id, title, parent_id, project_id, time_created, time_updated,
+ *           time_archived, cost, tokens_input, tokens_output, tokens_reasoning,
+ *           tokens_cache_read, tokens_cache_write, ...)
+ * - message(id, session_id, time_created, time_updated, data JSON)
+ *     data.role = "user" | "assistant"
+ * - part(id, message_id, session_id, time_created, data JSON)
+ *     data.type = "text" | "tool" | "reasoning" | "step-start" | ...
+ *     data.text holds the text body when data.type = "text"
+ *
+ * All `time_*` columns are UNIX epoch MILLISECONDS (not seconds).
+ * Cost and token counts are denormalized onto `session` — read them, never
+ * recompute them from messages.
  */
 
-import { getConfig, validateDbExists } from "./config";
+import { assertSchema, getConfig } from "./config";
+import { openReadOnly, type SqlDatabase } from "./sqlite";
 import type { Session, SessionMessage } from "./types";
 
-// Mock database interface for development
-interface MockDb {
-  prepare(sql: string): {
-    get(...args: unknown[]): unknown;
-    all(...args: unknown[]): unknown[];
-  };
-  pragma(pragma: string): void;
-  close(): void;
+let dbInstance: SqlDatabase | null = null;
+
+/**
+ * Inject a database handle, bypassing path detection.
+ * Used by tests to point the runtime at a fixture database.
+ * Pass `null` to clear.
+ */
+export function __setDb(db: SqlDatabase | null): void {
+  dbInstance = db;
 }
 
-let dbInstance: MockDb | null = null;
-
-export function initDb(): MockDb {
+export function initDb(): SqlDatabase {
   if (dbInstance) {
     return dbInstance;
   }
 
+  // `getConfig()` throws with the full probe list when nothing is found.
   const config = getConfig();
+  const db = openReadOnly(config.dbPath);
 
-  if (!validateDbExists(config.dbPath)) {
-    throw new Error(
-      `OpenCode database not found at ${config.dbPath}. Is OpenCode installed and initialized?`
-    );
+  try {
+    assertSchema(db);
+  } catch (error) {
+    db.close();
+    throw error;
   }
 
-  // TODO: Implement actual sqlite3 binding or use a Node.js sqlite library
-  // For now, return a mock database instance
-  dbInstance = createMockDb();
+  dbInstance = db;
   return dbInstance;
-}
-
-/**
- * Create a mock database for development/testing
- */
-function createMockDb(): MockDb {
-  return {
-    prepare: (sql: string) => ({
-      get: () => undefined,
-      all: () => [],
-    }),
-    pragma: () => {},
-    close: () => {},
-  };
 }
 
 export function closeDb(): void {
@@ -65,230 +62,391 @@ export function closeDb(): void {
   }
 }
 
+function fail(action: string, error: unknown): never {
+  throw new Error(
+    `Failed to ${action}: ${error instanceof Error ? error.message : String(error)}`
+  );
+}
+
+/** Raw shape returned by SESSION_COLUMNS. */
+interface SessionRow {
+  id: string;
+  title: string | null;
+  parent_id: string | null;
+  project_id: string | null;
+  time_created: number;
+  time_updated: number;
+  time_archived: number | null;
+  cost: number | null;
+  tokens_input: number | null;
+  tokens_output: number | null;
+  tokens_reasoning: number | null;
+  messageCount: number;
+}
+
 /**
- * List sessions with filters
+ * Shared projection. `s` must be the alias bound to `session`.
+ */
+const SESSION_COLUMNS = `
+  s.id, s.title, s.parent_id, s.project_id,
+  s.time_created, s.time_updated, s.time_archived,
+  s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning,
+  (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS messageCount
+`;
+
+function toSession(row: SessionRow): Session {
+  const tokens =
+    (row.tokens_input ?? 0) + (row.tokens_output ?? 0) + (row.tokens_reasoning ?? 0);
+
+  return {
+    id: row.id,
+    title: row.title ?? "(untitled)",
+    created: new Date(row.time_created).toISOString(),
+    updated: new Date(row.time_updated).toISOString(),
+    archived: row.time_archived !== null,
+    timeArchived:
+      row.time_archived !== null ? new Date(row.time_archived).toISOString() : undefined,
+    projectId: row.project_id ?? undefined,
+    parentId: row.parent_id ?? undefined,
+    messageCount: row.messageCount,
+    tokens,
+    cost: row.cost ?? 0,
+  };
+}
+
+const ORDER_FIELDS = {
+  created: "s.time_created",
+  updated: "s.time_updated",
+  title: "s.title",
+} as const;
+
+/**
+ * List sessions with filters.
  */
 export function listSessions(options: {
   archived?: boolean;
+  projectId?: string;
   limit?: number;
   offset?: number;
   orderBy?: "created" | "updated" | "title";
   order?: "asc" | "desc";
+  /**
+   * Sessions archived by the plugin's own index (archive.ts). They carry no
+   * `time_archived` flag in the DB, so the caller passes them in to keep the
+   * archived/active filter honest. Kept as a parameter rather than an import
+   * so this module never depends on the archive layer.
+   */
+  archivedIds?: string[];
 }): { sessions: Session[]; total: number } {
   const db = initDb();
+  const {
+    archived,
+    projectId,
+    limit = 20,
+    offset = 0,
+    orderBy = "updated",
+    order = "desc",
+    archivedIds = [],
+  } = options;
 
-  const { archived, limit = 20, offset = 0, orderBy = "updated", order = "desc" } = options;
+  const conditions: string[] = ["1=1"];
+  const params: unknown[] = [];
 
-  // Build WHERE clause
-  let whereClause = "1=1";
   if (archived !== undefined) {
-    whereClause += archived ? " AND time_archived IS NOT NULL" : " AND time_archived IS NULL";
+    const placeholders = archivedIds.map(() => "?").join(", ");
+    if (archived) {
+      conditions.push(
+        archivedIds.length > 0
+          ? `(s.time_archived IS NOT NULL OR s.id IN (${placeholders}))`
+          : "s.time_archived IS NOT NULL"
+      );
+    } else {
+      conditions.push(
+        archivedIds.length > 0
+          ? `(s.time_archived IS NULL AND s.id NOT IN (${placeholders}))`
+          : "s.time_archived IS NULL"
+      );
+    }
+    params.push(...archivedIds);
+  }
+  if (projectId !== undefined) {
+    conditions.push("s.project_id = ?");
+    params.push(projectId);
   }
 
-  // Build ORDER clause
-  const orderField = orderBy === "created" ? "created_at" : orderBy === "title" ? "title" : "updated_at";
+  const whereClause = conditions.join(" AND ");
+  const orderField = ORDER_FIELDS[orderBy] ?? ORDER_FIELDS.updated;
   const orderDir = order === "asc" ? "ASC" : "DESC";
 
   try {
-    // Get total count
-    const countStmt = db.prepare(`SELECT COUNT(*) as count FROM session WHERE ${whereClause}`);
-    const { count } = countStmt.get() as { count: number };
+    const countRow = db
+      .prepare(`SELECT COUNT(*) AS count FROM session s WHERE ${whereClause}`)
+      .get(...params) as { count: number } | undefined;
 
-    // Get paginated sessions
-    const stmt = db.prepare(
-      `SELECT 
-        id, title, created_at, updated_at, time_archived, project_id,
-        (SELECT COUNT(*) FROM message WHERE session_id = session.id) as messageCount,
-        prompt_tokens as tokens,
-        (prompt_tokens + completion_tokens) * 0.00001 as cost
-       FROM session 
-       WHERE ${whereClause}
-       ORDER BY ${orderField} ${orderDir}
-       LIMIT ? OFFSET ?`
-    );
+    const rows = db
+      .prepare(
+        `SELECT ${SESSION_COLUMNS}
+         FROM session s
+         WHERE ${whereClause}
+         ORDER BY ${orderField} ${orderDir}
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset) as SessionRow[];
 
-    const rows = stmt.all(limit, offset) as Array<{
-      id: string;
-      title: string;
-      created_at: number; // unix timestamp
-      updated_at: number;
-      time_archived: number | null;
-      project_id: string | null;
-      messageCount: number;
-      tokens: number;
-      cost: number;
-    }>;
-
-    const sessions: Session[] = rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      created: new Date(row.created_at * 1000).toISOString(),
-      updated: new Date(row.updated_at * 1000).toISOString(),
-      archived: row.time_archived !== null,
-      projectId: row.project_id || undefined,
-      messageCount: row.messageCount,
-      tokens: row.tokens,
-      cost: row.cost,
-    }));
-
-    return { sessions, total: count };
+    return { sessions: rows.map(toSession), total: countRow?.count ?? 0 };
   } catch (error) {
-    throw new Error(`Failed to list sessions: ${error instanceof Error ? error.message : String(error)}`);
+    return fail("list sessions", error);
   }
 }
 
 /**
- * Get session by ID
+ * Get a single session by id.
  */
 export function getSession(sessionId: string): Session | null {
   const db = initDb();
 
   try {
-    const stmt = db.prepare(
-      `SELECT 
-        id, title, created_at, updated_at, time_archived, project_id,
-        (SELECT COUNT(*) FROM message WHERE session_id = session.id) as messageCount,
-        prompt_tokens as tokens,
-        (prompt_tokens + completion_tokens) * 0.00001 as cost
-       FROM session WHERE id = ?`
-    );
+    const row = db
+      .prepare(`SELECT ${SESSION_COLUMNS} FROM session s WHERE s.id = ?`)
+      .get(sessionId) as SessionRow | undefined;
 
-    const row = stmt.get(sessionId) as {
+    return row ? toSession(row) : null;
+  } catch (error) {
+    return fail("get session", error);
+  }
+}
+
+/**
+ * Direct child sessions of `sessionId` (chain tracking via `parent_id`).
+ */
+export function getChildSessions(sessionId: string): Session[] {
+  const db = initDb();
+
+  try {
+    const rows = db
+      .prepare(
+        `SELECT ${SESSION_COLUMNS}
+         FROM session s
+         WHERE s.parent_id = ?
+         ORDER BY s.time_created ASC`
+      )
+      .all(sessionId) as SessionRow[];
+
+    return rows.map(toSession);
+  } catch (error) {
+    return fail("get child sessions", error);
+  }
+}
+
+/**
+ * Message text lives in `part` rows of type "text", one row per chunk.
+ * Concatenate them in insertion order to rebuild the message body.
+ */
+const MESSAGE_TEXT = `
+  (SELECT group_concat(json_extract(p.data, '$.text'), char(10))
+     FROM part p
+    WHERE p.message_id = m.id
+      AND json_extract(p.data, '$.type') = 'text')
+`;
+
+/**
+ * Get messages for a session, oldest first.
+ */
+export function getSessionMessages(sessionId: string): SessionMessage[] {
+  const db = initDb();
+
+  try {
+    const rows = db
+      .prepare(
+        `SELECT m.id,
+                m.session_id,
+                m.time_created,
+                json_extract(m.data, '$.role') AS role,
+                ${MESSAGE_TEXT} AS content
+           FROM message m
+          WHERE m.session_id = ?
+          ORDER BY m.time_created ASC, m.id ASC`
+      )
+      .all(sessionId) as Array<{
       id: string;
-      title: string;
-      created_at: number;
-      updated_at: number;
-      time_archived: number | null;
-      project_id: string | null;
-      messageCount: number;
-      tokens: number;
-      cost: number;
-    } | undefined;
+      session_id: string;
+      time_created: number;
+      role: string | null;
+      content: string | null;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      sessionId: row.session_id,
+      role: row.role === "user" ? "user" : "assistant",
+      content: row.content ?? "",
+      created: new Date(row.time_created).toISOString(),
+    }));
+  } catch (error) {
+    return fail("get session messages", error);
+  }
+}
+
+/**
+ * Token and cost totals, read straight off `session` (D5).
+ */
+export function getSessionTokens(sessionId: string): {
+  cost: number;
+  input: number;
+  output: number;
+  reasoning: number;
+  cacheRead: number;
+  cacheWrite: number;
+} | null {
+  const db = initDb();
+
+  try {
+    const row = db
+      .prepare(
+        `SELECT cost, tokens_input, tokens_output, tokens_reasoning,
+                tokens_cache_read, tokens_cache_write
+           FROM session WHERE id = ?`
+      )
+      .get(sessionId) as
+      | {
+          cost: number | null;
+          tokens_input: number | null;
+          tokens_output: number | null;
+          tokens_reasoning: number | null;
+          tokens_cache_read: number | null;
+          tokens_cache_write: number | null;
+        }
+      | undefined;
 
     if (!row) {
       return null;
     }
 
     return {
-      id: row.id,
-      title: row.title,
-      created: new Date(row.created_at * 1000).toISOString(),
-      updated: new Date(row.updated_at * 1000).toISOString(),
-      archived: row.time_archived !== null,
-      projectId: row.project_id || undefined,
-      messageCount: row.messageCount,
-      tokens: row.tokens,
-      cost: row.cost,
+      cost: row.cost ?? 0,
+      input: row.tokens_input ?? 0,
+      output: row.tokens_output ?? 0,
+      reasoning: row.tokens_reasoning ?? 0,
+      cacheRead: row.tokens_cache_read ?? 0,
+      cacheWrite: row.tokens_cache_write ?? 0,
     };
   } catch (error) {
-    throw new Error(`Failed to get session: ${error instanceof Error ? error.message : String(error)}`);
+    return fail("get session tokens", error);
   }
 }
 
 /**
- * Get messages for a session
+ * Count `part` rows per `data.type` for a session.
+ * Drives tool-call counts in `metrics.ts` without heuristics.
  */
-export function getSessionMessages(sessionId: string): SessionMessage[] {
+export function countPartTypes(sessionId: string): Record<string, number> {
   const db = initDb();
 
   try {
-    const stmt = db.prepare(
-      `SELECT id, session_id, role, content, created_at 
-       FROM message WHERE session_id = ? 
-       ORDER BY created_at ASC`
-    );
+    const rows = db
+      .prepare(
+        `SELECT json_extract(p.data, '$.type') AS type, COUNT(*) AS count
+           FROM part p
+          WHERE p.session_id = ?
+          GROUP BY type`
+      )
+      .all(sessionId) as Array<{ type: string | null; count: number }>;
 
-    const rows = stmt.all(sessionId) as Array<{
-      id: string;
-      session_id: string;
-      role: "user" | "assistant";
-      content: string;
-      created_at: number;
-    }>;
-
-    return rows.map((row) => ({
-      id: row.id,
-      sessionId: row.session_id,
-      role: row.role,
-      content: row.content,
-      created: new Date(row.created_at * 1000).toISOString(),
-    }));
-  } catch (error) {
-    throw new Error(
-      `Failed to get session messages: ${error instanceof Error ? error.message : String(error)}`
-    );
-  }
-}
-
-/**
- * Search sessions by query (title and message content)
- */
-export function searchSessions(query: string, options?: {
-  limit?: number;
-  archived?: boolean;
-}): { sessions: Session[]; matchCount: Map<string, number> } {
-  const db = initDb();
-  const { limit = 100, archived } = options || {};
-
-  try {
-    // Search in session titles
-    let whereClause = "1=1";
-    if (archived !== undefined) {
-      whereClause += archived ? " AND time_archived IS NOT NULL" : " AND time_archived IS NULL";
+    const result: Record<string, number> = {};
+    for (const row of rows) {
+      if (row.type) {
+        result[row.type] = row.count;
+      }
     }
+    return result;
+  } catch (error) {
+    return fail("count part types", error);
+  }
+}
 
-    const searchTerm = `%${query}%`;
+/**
+ * Distinct tool names invoked in a session (`part.data.tool`).
+ */
+export function getToolNames(sessionId: string): string[] {
+  const db = initDb();
 
-    const stmt = db.prepare(
-      `SELECT DISTINCT s.id, s.title, s.created_at, s.updated_at, s.time_archived, s.project_id,
-        (SELECT COUNT(*) FROM message WHERE session_id = s.id) as messageCount,
-        s.prompt_tokens as tokens,
-        (s.prompt_tokens + s.completion_tokens) * 0.00001 as cost
-       FROM session s
-       LEFT JOIN message m ON s.id = m.session_id
-       WHERE ${whereClause} AND (s.title LIKE ? OR m.content LIKE ?)
-       ORDER BY s.updated_at DESC
-       LIMIT ?`
-    );
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT json_extract(p.data, '$.tool') AS tool
+           FROM part p
+          WHERE p.session_id = ?
+            AND json_extract(p.data, '$.type') = 'tool'
+            AND json_extract(p.data, '$.tool') IS NOT NULL
+          ORDER BY tool`
+      )
+      .all(sessionId) as Array<{ tool: string | null }>;
 
-    const rows = stmt.all(searchTerm, searchTerm, limit) as Array<{
-      id: string;
-      title: string;
-      created_at: number;
-      updated_at: number;
-      time_archived: number | null;
-      project_id: string | null;
-      messageCount: number;
-      tokens: number;
-      cost: number;
-    }>;
+    return rows.map((row) => row.tool).filter((tool): tool is string => Boolean(tool));
+  } catch (error) {
+    return fail("get tool names", error);
+  }
+}
 
-    // Count matches per session
+/**
+ * Search sessions by substring, across session titles and text parts.
+ *
+ * Regex and fuzzy matching are applied by the caller on top of this result —
+ * SQLite has no portable regex operator, so the DB layer only does LIKE.
+ */
+export function searchSessions(
+  query: string,
+  options?: { limit?: number; archived?: boolean; projectId?: string }
+): { sessions: Session[]; matchCount: Map<string, number> } {
+  const db = initDb();
+  const { limit = 100, archived, projectId } = options ?? {};
+
+  const conditions: string[] = ["1=1"];
+  const params: unknown[] = [];
+
+  if (archived !== undefined) {
+    conditions.push(archived ? "s.time_archived IS NOT NULL" : "s.time_archived IS NULL");
+  }
+  if (projectId !== undefined) {
+    conditions.push("s.project_id = ?");
+    params.push(projectId);
+  }
+
+  const searchTerm = `%${query}%`;
+  const whereClause = conditions.join(" AND ");
+
+  try {
+    const rows = db
+      .prepare(
+        `SELECT ${SESSION_COLUMNS}
+           FROM session s
+          WHERE ${whereClause}
+            AND (s.title LIKE ?
+                 OR EXISTS (SELECT 1 FROM part p
+                             WHERE p.session_id = s.id
+                               AND json_extract(p.data, '$.type') = 'text'
+                               AND json_extract(p.data, '$.text') LIKE ?))
+          ORDER BY s.time_updated DESC
+          LIMIT ?`
+      )
+      .all(...params, searchTerm, searchTerm, limit) as SessionRow[];
+
     const matchCount = new Map<string, number>();
-    for (const sessionId of rows.map((r) => r.id)) {
-      const countStmt = db.prepare(
-        `SELECT COUNT(*) as count FROM message WHERE session_id = ? AND content LIKE ?`
-      );
-      const { count } = countStmt.get(sessionId, searchTerm) as { count: number };
-      matchCount.set(sessionId, count);
+    const countStmt = db.prepare(
+      `SELECT COUNT(*) AS count
+         FROM part p
+        WHERE p.session_id = ?
+          AND json_extract(p.data, '$.type') = 'text'
+          AND json_extract(p.data, '$.text') LIKE ?`
+    );
+
+    for (const row of rows) {
+      const counted = countStmt.get(row.id, searchTerm) as { count: number } | undefined;
+      matchCount.set(row.id, counted?.count ?? 0);
     }
 
-    const sessions: Session[] = rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      created: new Date(row.created_at * 1000).toISOString(),
-      updated: new Date(row.updated_at * 1000).toISOString(),
-      archived: row.time_archived !== null,
-      projectId: row.project_id || undefined,
-      messageCount: row.messageCount,
-      tokens: row.tokens,
-      cost: row.cost,
-    }));
-
-    return { sessions, matchCount };
+    return { sessions: rows.map(toSession), matchCount };
   } catch (error) {
-    throw new Error(
-      `Failed to search sessions: ${error instanceof Error ? error.message : String(error)}`
-    );
+    return fail("search sessions", error);
   }
 }

@@ -1,12 +1,25 @@
 /**
- * Metrics driver: analyze session usage (tokens, cost, tool calls, skills)
+ * Metrics driver: analyze session usage (tokens, cost, tool calls).
+ *
+ * Cost and token counts are read straight off the `session` row (D5).
+ * OpenCode already records them per session; recomputing from message
+ * contents would be both wrong and model-dependent.
+ *
+ * Tool usage comes from `part` rows (`data.type = "tool"`), not from
+ * pattern-matching message text.
  */
 
-import { getSession, getSessionMessages, initDb } from "./db";
+import {
+  countPartTypes,
+  getSession,
+  getSessionMessages,
+  getSessionTokens,
+  getToolNames,
+} from "./db";
 import type { SessionMetrics } from "./types";
 
 /**
- * Analyze a session and return metrics
+ * Analyze a session and return metrics.
  */
 export function analyzeSession(sessionId: string): SessionMetrics {
   const session = getSession(sessionId);
@@ -14,60 +27,41 @@ export function analyzeSession(sessionId: string): SessionMetrics {
     throw new Error(`Session not found: ${sessionId}`);
   }
 
-  const messages = getSessionMessages(sessionId);
-  const db = initDb();
-
   try {
-    // Get detailed token counts
-    const sessionStmt = db.prepare(
-      `SELECT prompt_tokens, completion_tokens FROM session WHERE id = ?`
-    );
-    const tokenData = sessionStmt.get(sessionId) as {
-      prompt_tokens: number;
-      completion_tokens: number;
-    } | undefined;
+    const tokens = getSessionTokens(sessionId) ?? {
+      cost: 0,
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    };
 
-    const promptTokens = tokenData?.prompt_tokens || 0;
-    const completionTokens = tokenData?.completion_tokens || 0;
-    const totalTokens = promptTokens + completionTokens;
+    const partCounts = countPartTypes(sessionId);
+    const toolsUsed = getToolNames(sessionId);
 
-    // Estimate cost (rough: $0.003 per 1K prompt tokens, $0.006 per 1K completion tokens)
-    const estimatedCost = (promptTokens * 0.000003) + (completionTokens * 0.000006);
-
-    // Count tool calls from messages
-    let toolCalls = 0;
-    const skillsUsed = new Set<string>();
-
-    for (const msg of messages) {
-      // Parse content for tool calls and skill mentions
-      if (msg.role === "assistant") {
-        // Simple heuristic: count function-call-like patterns
-        const toolMatches = (msg.content.match(/\w+\(/g) || []).length;
-        toolCalls += toolMatches;
-
-        // Extract skill mentions (e.g., @skill-name or /skill-command)
-        const skillMatches = msg.content.match(/@[\w-]+/g) || [];
-        skillMatches.forEach((match) => skillsUsed.add(match));
-      }
-    }
-
-    // Calculate duration
+    // Session duration: first to last message timestamp.
+    const messages = getSessionMessages(sessionId);
     let duration = 0;
     if (messages.length >= 2) {
-      const first = new Date(messages[0].created);
-      const last = new Date(messages[messages.length - 1].created);
-      duration = last.getTime() - first.getTime();
+      const first = new Date(messages[0].created).getTime();
+      const last = new Date(messages[messages.length - 1].created).getTime();
+      duration = last - first;
     }
 
     return {
       sessionId,
       totalMessages: session.messageCount,
-      totalTokens,
-      promptTokens,
-      completionTokens,
-      estimatedCost,
-      toolCalls,
-      skillsUsed: Array.from(skillsUsed),
+      totalTokens: tokens.input + tokens.output + tokens.reasoning,
+      inputTokens: tokens.input,
+      outputTokens: tokens.output,
+      reasoningTokens: tokens.reasoning,
+      cacheReadTokens: tokens.cacheRead,
+      cacheWriteTokens: tokens.cacheWrite,
+      cost: tokens.cost,
+      toolCalls: partCounts.tool ?? 0,
+      toolsUsed,
+      partCounts,
       duration,
     };
   } catch (error) {
@@ -78,7 +72,7 @@ export function analyzeSession(sessionId: string): SessionMetrics {
 }
 
 /**
- * Get cost breakdown across multiple sessions
+ * Cost breakdown across multiple sessions.
  */
 export function getProjectCost(sessionIds: string[]): {
   totalCost: number;
@@ -91,10 +85,10 @@ export function getProjectCost(sessionIds: string[]): {
   for (const sessionId of sessionIds) {
     try {
       const metrics = analyzeSession(sessionId);
-      sessionCosts[sessionId] = metrics.estimatedCost;
-      totalCost += metrics.estimatedCost;
+      sessionCosts[sessionId] = metrics.cost;
+      totalCost += metrics.cost;
     } catch {
-      // Skip sessions that fail to analyze
+      // Skip sessions that fail to analyze.
     }
   }
 
@@ -106,18 +100,26 @@ export function getProjectCost(sessionIds: string[]): {
 }
 
 /**
- * Format metrics for display
+ * Format metrics for display.
  */
 export function formatMetrics(metrics: SessionMetrics): string {
+  const parts = Object.entries(metrics.partCounts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([type, count]) => `${type}=${count}`)
+    .join(", ");
+
   return `
 Session Metrics for ${metrics.sessionId}:
 - Total Messages: ${metrics.totalMessages}
 - Total Tokens: ${metrics.totalTokens.toLocaleString()}
-  - Prompt: ${metrics.promptTokens.toLocaleString()}
-  - Completion: ${metrics.completionTokens.toLocaleString()}
-- Estimated Cost: $${metrics.estimatedCost.toFixed(4)}
+  - Input: ${metrics.inputTokens.toLocaleString()}
+  - Output: ${metrics.outputTokens.toLocaleString()}
+  - Reasoning: ${metrics.reasoningTokens.toLocaleString()}
+  - Cache read/write: ${metrics.cacheReadTokens.toLocaleString()}/${metrics.cacheWriteTokens.toLocaleString()}
+- Cost: $${metrics.cost.toFixed(4)}
 - Tool Calls: ${metrics.toolCalls}
-- Skills Used: ${metrics.skillsUsed.length > 0 ? metrics.skillsUsed.join(", ") : "None"}
+- Tools Used: ${metrics.toolsUsed.length > 0 ? metrics.toolsUsed.join(", ") : "None"}
+- Parts: ${parts || "None"}
 - Duration: ${formatDuration(metrics.duration)}
   `.trim();
 }

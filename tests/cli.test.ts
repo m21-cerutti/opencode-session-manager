@@ -79,8 +79,11 @@ describe('CLI (Bun runtime)', () => {
       const fs = require('fs');
       const stats = fs.statSync('dist/session-manager.js');
 
-      // Build with 9 tools and runtime drivers: expect < 30KB
-      expect(stats.size).toBeLessThan(30000);
+      // Budget, not a minification check: the bundle carries 9 tools plus the
+      // runtime drivers (sqlite/config/db/archive/metrics/transcript). SQLite
+      // drivers stay external, so this only tracks plugin code.
+      // Raised 30KB -> 45KB when the real DB layer replaced the mock (N-A).
+      expect(stats.size).toBeLessThan(45000);
     });
   });
 

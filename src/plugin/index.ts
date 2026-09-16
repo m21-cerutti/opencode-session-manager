@@ -13,12 +13,20 @@
  * 9. session_read_transcript — full transcript for agents
  */
 
+import { join } from "node:path";
+
 import type { Plugin } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { listSessions, getSession, searchSessions, getSessionMessages } from "../runtime/db";
 import { exportAsMarkdown, exportAsJSON, generateHandoffSummary } from "../runtime/transcript";
 import { analyzeSession, formatMetrics } from "../runtime/metrics";
-import { archiveSession, unarchiveSession, isSessionArchived } from "../runtime/archive";
+import {
+  archiveSession,
+  unarchiveSession,
+  isSessionArchived,
+  listArchivedSessionIds,
+  __setArchiveIndexPath,
+} from "../runtime/archive";
 
 /**
  * Tool 1: List sessions with filters
@@ -61,12 +69,16 @@ const session_list = tool({
 
   async execute(args) {
     try {
+      // Sessions archived by this plugin live in a local index, not in the DB.
+      const archivedIds = listArchivedSessionIds();
+
       const { sessions, total } = listSessions({
         archived: args.archived,
         limit: args.limit,
         offset: args.offset,
         orderBy: args.sortBy as "created" | "updated" | "title",
         order: args.order as "asc" | "desc",
+        archivedIds,
       });
 
       return JSON.stringify(
@@ -76,7 +88,7 @@ const session_list = tool({
             title: s.title,
             created: s.created,
             updated: s.updated,
-            archived: s.archived,
+            archived: s.archived || archivedIds.includes(s.id),
             messageCount: s.messageCount,
             tokens: s.tokens,
             cost: s.cost?.toFixed(4),
@@ -372,7 +384,7 @@ const session_export = tool({
  * Tool 7: Analyze session
  */
 const session_analyze = tool({
-  description: "Analyze session metrics (tokens, cost, tools, skills)",
+  description: "Analyze session metrics (tokens, cost, tool usage)",
   args: {
     sessionId: tool.schema.string().describe("Session ID to analyze"),
   },
@@ -392,12 +404,16 @@ const session_analyze = tool({
           totalMessages: metrics.totalMessages,
           tokens: {
             total: metrics.totalTokens,
-            prompt: metrics.promptTokens,
-            completion: metrics.completionTokens,
+            input: metrics.inputTokens,
+            output: metrics.outputTokens,
+            reasoning: metrics.reasoningTokens,
+            cacheRead: metrics.cacheReadTokens,
+            cacheWrite: metrics.cacheWriteTokens,
           },
-          cost: `$${metrics.estimatedCost.toFixed(4)}`,
+          cost: `$${metrics.cost.toFixed(4)}`,
           toolCalls: metrics.toolCalls,
-          skillsUsed: metrics.skillsUsed,
+          toolsUsed: metrics.toolsUsed,
+          parts: metrics.partCounts,
           durationMs: metrics.duration,
           formattedReport: formatMetrics(metrics),
         },
@@ -517,7 +533,11 @@ const session_delete = tool({
 });
 
 // Export the plugin with all 9 tools
-const plugin: Plugin = async () => {
+const plugin: Plugin = async ({ directory }) => {
+  // Archive metadata is plugin-owned and lives beside the project, never in
+  // opencode.db (D2).
+  __setArchiveIndexPath(join(directory, ".opencode", "session-archive.json"));
+
   return {
     tool: {
       session_list,
