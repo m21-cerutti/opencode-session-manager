@@ -174,6 +174,11 @@ const session_search = tool({
       .optional()
       .default(true)
       .describe("Use fuzzy matching (default: true)"),
+    scope: tool.schema
+      .enum(["title", "content", "both"])
+      .optional()
+      .default("both")
+      .describe("Restrict the match target: title, content, or both (default: both)"),
     limit: tool.schema
       .number()
       .int()
@@ -185,7 +190,11 @@ const session_search = tool({
 
   async execute(args) {
     try {
-      const { sessions, matchCount } = searchSessionsFilter(args.query, { limit: args.limit });
+      const { sessions, matchCount } = searchSessionsFilter(args.query, {
+        limit: args.limit,
+        regex: args.regex,
+        scope: args.scope,
+      });
 
       return JSON.stringify(
         {

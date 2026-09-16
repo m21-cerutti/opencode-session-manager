@@ -1,11 +1,17 @@
 /**
  * Search & filter driver: substring matching across session titles and text parts.
  *
- * Regex and fuzzy matching are NOT handled here (that's IMPL4 — a future task).
- * SQLite has no portable regex operator, so the DB layer only does LIKE.
+ * `scope` restricts the match target to `"title"`, `"content"` (text parts), or
+ * `"both"` (default). `regex` (IMPL4) switches from SQL `LIKE` to a JavaScript
+ * `RegExp` test: SQLite has no portable `REGEXP` operator and this project must
+ * run identically on `better-sqlite3` and the `node:sqlite` fallback, so instead
+ * of registering a custom SQL function (not guaranteed available on both
+ * backends) candidates are fetched with the existing non-text filters and
+ * matched in JS.
  */
 
 import { initDb } from "./db";
+import type { SqlDatabase } from "./sqlite";
 import type { Session } from "./types";
 import { logError } from "./logger";
 
@@ -15,6 +21,8 @@ const SESSION_COLUMNS = `
   cost, tokens_input, tokens_output, tokens_reasoning,
   (SELECT COUNT(*) FROM message m WHERE m.session_id = id) AS messageCount
 `;
+
+type SearchScope = "title" | "content" | "both";
 
 interface SessionRow {
   id: string;
@@ -52,14 +60,168 @@ function toSession(row: SessionRow): Session {
 }
 
 /**
- * Search sessions by substring across session titles and text parts.
+ * LIKE-based match: the original (pre-IMPL4) implementation, now scope-aware.
+ * `scope === "both"` produces the byte-identical query/behaviour of the
+ * original implementation, preserving backward compatibility for existing
+ * callers that don't pass `scope`.
+ */
+function searchSessionsLike(
+  db: SqlDatabase,
+  query: string,
+  whereClause: string,
+  conditionParams: unknown[],
+  limit: number,
+  scope: SearchScope
+): { sessions: Session[]; matchCount: Map<string, number> } {
+  const searchTerm = `%${query}%`;
+
+  let matchClause: string;
+  let matchParams: string[];
+
+  if (scope === "title") {
+    matchClause = "s.title LIKE ?";
+    matchParams = [searchTerm];
+  } else if (scope === "content") {
+    matchClause = `EXISTS (SELECT 1 FROM part p
+                              WHERE p.session_id = s.id
+                                AND json_extract(p.data, '$.type') = 'text'
+                                AND json_extract(p.data, '$.text') LIKE ?)`;
+    matchParams = [searchTerm];
+  } else {
+    matchClause = `(s.title LIKE ?
+                 OR EXISTS (SELECT 1 FROM part p
+                              WHERE p.session_id = s.id
+                                AND json_extract(p.data, '$.type') = 'text'
+                                AND json_extract(p.data, '$.text') LIKE ?))`;
+    matchParams = [searchTerm, searchTerm];
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT ${SESSION_COLUMNS}
+         FROM session s
+        WHERE ${whereClause}
+          AND ${matchClause}
+        ORDER BY s.time_updated DESC
+        LIMIT ?`
+    )
+    .all(...conditionParams, ...matchParams, limit) as SessionRow[];
+
+  const matchCount = new Map<string, number>();
+
+  if (scope === "title") {
+    // Content wasn't searched, so there's nothing to count.
+    for (const row of rows) {
+      matchCount.set(row.id, 0);
+    }
+  } else {
+    const countStmt = db.prepare(
+      `SELECT COUNT(*) AS count
+         FROM part p
+        WHERE p.session_id = ?
+          AND json_extract(p.data, '$.type') = 'text'
+          AND json_extract(p.data, '$.text') LIKE ?`
+    );
+    for (const row of rows) {
+      const counted = countStmt.get(row.id, searchTerm) as { count: number } | undefined;
+      matchCount.set(row.id, counted?.count ?? 0);
+    }
+  }
+
+  return { sessions: rows.map(toSession), matchCount };
+}
+
+/**
+ * Regex-based match (IMPL4). Fetches candidates using only the non-text
+ * filters (`whereClause`), then tests `query` as a `RegExp` in JS against
+ * title and/or content per `scope`. `limit` is applied after filtering,
+ * keeping the `time_updated DESC` order.
+ */
+function searchSessionsRegex(
+  db: SqlDatabase,
+  query: string,
+  whereClause: string,
+  conditionParams: unknown[],
+  limit: number,
+  scope: SearchScope
+): { sessions: Session[]; matchCount: Map<string, number> } {
+  let re: RegExp;
+  try {
+    re = new RegExp(query);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid regex pattern "${query}": ${detail}`);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT ${SESSION_COLUMNS}
+         FROM session s
+        WHERE ${whereClause}
+        ORDER BY s.time_updated DESC`
+    )
+    .all(...conditionParams) as SessionRow[];
+
+  const partsStmt = db.prepare(
+    `SELECT json_extract(data, '$.text') AS text
+       FROM part
+      WHERE session_id = ?
+        AND json_extract(data, '$.type') = 'text'`
+  );
+
+  const matchCount = new Map<string, number>();
+  const matched: SessionRow[] = [];
+
+  for (const row of rows) {
+    let contentMatches = 0;
+    let isMatch = false;
+
+    if ((scope === "title" || scope === "both") && row.title !== null && re.test(row.title)) {
+      isMatch = true;
+    }
+
+    if (scope === "content" || scope === "both") {
+      const parts = partsStmt.all(row.id) as { text: string | null }[];
+      for (const part of parts) {
+        if (part.text !== null && re.test(part.text)) {
+          contentMatches++;
+        }
+      }
+      if (contentMatches > 0) {
+        isMatch = true;
+      }
+    }
+
+    if (isMatch) {
+      matchCount.set(row.id, contentMatches);
+      matched.push(row);
+    }
+
+    if (matched.length >= limit) {
+      // Stop scanning once enough matches were found, in time_updated DESC order.
+      break;
+    }
+  }
+
+  return { sessions: matched.map(toSession), matchCount };
+}
+
+/**
+ * Search sessions by keyword (LIKE) or regex, restricted to `scope`
+ * (`"title" | "content" | "both"`, default `"both"`).
  */
 export function searchSessions(
   query: string,
-  options?: { limit?: number; archived?: boolean; projectId?: string }
+  options?: {
+    limit?: number;
+    archived?: boolean;
+    projectId?: string;
+    regex?: boolean;
+    scope?: SearchScope;
+  }
 ): { sessions: Session[]; matchCount: Map<string, number> } {
   const db = initDb();
-  const { limit = 100, archived, projectId } = options ?? {};
+  const { limit = 100, archived, projectId, regex = false, scope = "both" } = options ?? {};
 
   const conditions: string[] = ["1=1"];
   const params: unknown[] = [];
@@ -72,43 +234,23 @@ export function searchSessions(
     params.push(projectId);
   }
 
-  const searchTerm = `%${query}%`;
   const whereClause = conditions.join(" AND ");
 
   try {
-    const rows = db
-      .prepare(
-        `SELECT ${SESSION_COLUMNS}
-           FROM session s
-          WHERE ${whereClause}
-            AND (s.title LIKE ?
-                 OR EXISTS (SELECT 1 FROM part p
-                              WHERE p.session_id = s.id
-                                AND json_extract(p.data, '$.type') = 'text'
-                                AND json_extract(p.data, '$.text') LIKE ?))
-          ORDER BY s.time_updated DESC
-          LIMIT ?`
-      )
-      .all(...params, searchTerm, searchTerm, limit) as SessionRow[];
-
-    const matchCount = new Map<string, number>();
-    const countStmt = db.prepare(
-      `SELECT COUNT(*) AS count
-         FROM part p
-        WHERE p.session_id = ?
-          AND json_extract(p.data, '$.type') = 'text'
-          AND json_extract(p.data, '$.text') LIKE ?`
-    );
-
-    for (const row of rows) {
-      const counted = countStmt.get(row.id, searchTerm) as { count: number } | undefined;
-      matchCount.set(row.id, counted?.count ?? 0);
-    }
-
-    return { sessions: rows.map(toSession), matchCount };
+    return regex
+      ? searchSessionsRegex(db, query, whereClause, params, limit, scope)
+      : searchSessionsLike(db, query, whereClause, params, limit, scope);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    logError("search sessions failed", { query, limit, archived, projectId, detail });
+    logError("search sessions failed", {
+      query,
+      limit,
+      archived,
+      projectId,
+      regex,
+      scope,
+      detail,
+    });
     throw new Error(`Failed to search sessions: ${detail}`);
   }
 }

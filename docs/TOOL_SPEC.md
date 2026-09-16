@@ -71,10 +71,10 @@ it says so.
 
 | Name | Type | Default | Meaning |
 |------|------|---------|---------|
-| `query` | `string` | — | Search string |
-| `regex` | `boolean` | `false` | **Accepted but not yet implemented** |
+| `query` | `string` | — | Search string, or regex pattern when `regex: true` |
+| `regex` | `boolean` | `false` | When `true`, `query` is compiled as a JS `RegExp` and tested against title/content in JS instead of SQL `LIKE` (IMPL4) |
 | `fuzzy` | `boolean` | `true` | **Accepted but not yet implemented** |
-| `scope` | `"title" \| "content" \| "both"` | — | **Planned, not yet an argument** — restrict the match target (TODO.md IMPL4) |
+| `scope` | `"title" \| "content" \| "both"` | `"both"` | Restrict the match target: session title only, text parts only, or both (IMPL4) |
 | `limit` | `int > 0` | `50` | Maximum sessions returned |
 
 **Returns:**
@@ -95,16 +95,24 @@ it says so.
 }
 ```
 
-**Behaviour:** a single SQL pass matches `session.title` with `LIKE`, plus the
-text of every part where `json_extract(part.data,'$.type') = 'text'`. There is no
-SQLite FTS table in OpenCode's schema, so `LIKE` over the indexed `part` table is
-the implementation. `matchCount` counts matching **parts**, so one session can
-contribute several matches. Errors return `{ error, sessions: [], query }`.
+**Behaviour:** when `regex` is `false` (default), a single SQL pass matches
+`session.title` and/or the text of every part where
+`json_extract(part.data,'$.type') = 'text'` with `LIKE`, restricted to `scope`
+(`title` drops the content clause, `content` drops the title clause, `both`
+keeps the original combined `OR` — identical to the pre-IMPL4 query). There is
+no SQLite FTS table in OpenCode's schema, so `LIKE` over the indexed `part`
+table is the implementation for the non-regex path.
 
-**Planned (IMPL4, not built yet):** implement `regex` for real pattern matching
-(currently plain `LIKE` regardless of the flag), and add a `scope` arg so a
-caller can search `title` only, `content` (part text) only, or `both` (current,
-implicit behaviour).
+When `regex` is `true`, `query` is compiled with `new RegExp(query)`. SQLite has
+no portable `REGEXP` operator and this plugin must run on both `better-sqlite3`
+and the `node:sqlite` fallback, so instead of a custom SQL function the plugin
+fetches candidate sessions (using only the `archived`/`projectId` filters),
+then tests the regex in JS against `title` and/or part text per `scope`. An
+invalid pattern throws and is returned as `{ error, sessions: [], query }`.
+
+`matchCount` counts matching **parts** (0 when `scope: "title"`, since content
+isn't searched), so one session can contribute several matches. Errors return
+`{ error, sessions: [], query }`.
 
 ---
 
@@ -431,9 +439,13 @@ rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
 
 ## Notes on implementation
 
-1. **Search:** OpenCode's schema has no FTS table, so search is an indexed `LIKE`
-   over `session.title` and `part` text. `regex`/`fuzzy` are reserved arguments;
-   a `scope` arg (`title`/`content`/`both`) is planned but not yet added (IMPL4).
+1. **Search:** OpenCode's schema has no FTS table, so the default (non-regex)
+   path is an indexed `LIKE` over `session.title` and `part` text, scoped by
+   the `scope` arg (`title`/`content`/`both`, default `both`). `regex: true`
+   switches to JS `RegExp` matching over fetched candidates instead of SQL
+   `LIKE` (no portable SQLite `REGEXP` operator across `better-sqlite3` and
+   `node:sqlite`) — see Tool 2 (IMPL4). `fuzzy` remains a reserved argument,
+   not yet implemented.
 2. **Metrics:** read from the `session` row. The plugin never estimates tokens
    from message length and never applies a price table.
 3. **Archive metadata:** a single JSON file, `.opencode/session-archive.json`,
