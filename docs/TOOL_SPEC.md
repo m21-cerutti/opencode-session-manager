@@ -1,433 +1,407 @@
 # Tool Specification — opencode-session-manager
 
-9 tools, complete session lifecycle, single plugin. Signatures and behaviors.
+9 tools, complete session lifecycle, single plugin.
+
+This document describes what the plugin **actually does** as of 2026-09-16
+(`src/plugin/index.ts`). Where a tool is still a placeholder it says so.
+
+**Conventions used below:**
+
+- Every tool returns a **JSON string** (pretty-printed, 2-space indent), not an object.
+- Argument defaults are declared with zod `.default()` and applied by OpenCode's
+  tool runtime. A direct `execute()` call (as in the tests) must pass them explicitly.
+- Failures are returned, not thrown — see [Error handling](#error-handling).
+- All timestamps in tool output are ISO 8601 strings, converted from the
+  database's epoch-millisecond `time_*` columns.
 
 ---
 
-## Tool 1: session_handoff
+## Tool 1: session_list
 
-**Purpose:** Prepare a new session for future work.
+**Purpose:** List sessions with optional filters.
 
-**Signature:**
-```typescript
-session_handoff(
-  goal: string,                    // e.g., "Add dark mode toggle"
-  files?: string[],                // e.g., ["src/components/App.tsx", "src/styles/theme.css"]
-  baseBranch?: string              // e.g., "main" (default: HEAD)
-): {
-  sessionId: string,               // New session ID
-  draft: string,                   // Editable prompt draft
-  instruction: "STOP NOW"          // Caller stops; new session takes over
+**Args:**
+
+| Name | Type | Default | Meaning |
+|------|------|---------|---------|
+| `archived` | `boolean?` | — | `true` = archived only, `false` = active only, omitted = all |
+| `limit` | `int > 0` | `20` | Maximum rows |
+| `offset` | `int >= 0` | `0` | Rows to skip |
+| `sortBy` | `"created" \| "updated" \| "title"` | `"updated"` | Sort field |
+| `order` | `"asc" \| "desc"` | `"desc"` | Sort direction |
+
+**Returns:**
+```jsonc
+{
+  "sessions": [
+    {
+      "id": "ses_abc123",
+      "title": "Nightly execution plan",
+      "created": "2026-09-15T10:30:00.000Z",
+      "updated": "2026-09-15T14:45:00.000Z",
+      "archived": false,
+      "messageCount": 47,
+      "tokens": 12500,   // tokens_input + tokens_output + tokens_reasoning
+      "cost": "1.2345"   // string, session.cost.toFixed(4); omitted when NULL
+    }
+  ],
+  "total": 2781,                       // total matching rows, before limit/offset
+  "truncated": true                    // offset + limit < total
 }
 ```
 
-**Behavior:**
-1. Summarize current session (conversation → context + decision log)
-2. Analyze `files[]` if provided; embed `@file` refs in draft
-3. Generate continuation prompt: "Continuing work from session {sourceId}. Goal: {goal}. Files loaded: ..."
-4. Open NEW session with prompt as editable draft (not auto-sent)
-5. Return instructions to caller: "User reviews/edits the draft in the new session. You can stop now."
+**Behaviour:**
 
-**Example prompt:**
-```
-User: I need to pause and come back to this later. Use session_handoff to prepare for next time.
-AI: /session_handoff "Complete the authentication refactor" files=["src/auth/login.ts", "src/auth/provider.ts"]
-→ New session opens with draft prompt. You review it, hit send when ready.
-```
+1. Read the plugin's archive index (`listArchivedSessionIds()`).
+2. Query the `session` table. "Archived" means `session.time_archived IS NOT NULL`
+   **or** the id is in the plugin index — the SQL applies the index ids as an
+   `IN (…)` / `NOT IN (…)` clause so both notions of archived filter correctly.
+3. `messageCount` is a correlated `COUNT(*)` over `message`.
+4. On any database error the tool returns `{ error, sessions: [], total: 0 }`.
 
 ---
 
 ## Tool 2: session_search
 
-**Purpose:** Find sessions by keyword, regex, or fuzzy matching.
+**Purpose:** Find sessions whose title or text content matches a query.
 
-**Signature:**
-```typescript
-session_search(
-  query: string,                   // "dark mode" or "^feat:.*toggle" (regex)
-  options?: {
-    regex?: boolean,               // Use regex instead of keyword search (default: false)
-    fuzzy?: boolean,               // Fuzzy matching (default: true)
-    scope?: "all" | "current",     // "all" = global; "current" = this project (default: "all")
-    filter?: {
-      after?: string,              // ISO 8601 or "7 days ago", "today", "2024-01"
-      before?: string,             // ISO 8601 or relative
-      role?: "user" | "assistant", // Filter by message author
+**Args:**
+
+| Name | Type | Default | Meaning |
+|------|------|---------|---------|
+| `query` | `string` | — | Search string |
+| `regex` | `boolean` | `false` | **Accepted but not yet implemented** |
+| `fuzzy` | `boolean` | `true` | **Accepted but not yet implemented** |
+| `limit` | `int > 0` | `50` | Maximum sessions returned |
+
+**Returns:**
+```jsonc
+{
+  "sessions": [
+    {
+      "id": "ses_abc123",
+      "title": "Nightly execution plan",
+      "created": "…", "updated": "…",
+      "archived": false,
+      "messageCount": 47,
+      "matchCount": 2          // number of matching *text parts* in that session
     }
-  }
-): {
-  sessions: Array<{
-    id: string,
-    title: string,
-    created: string,               // ISO 8601
-    updated: string,
-    archived: boolean,
-    projectId: string,
-    messageCount: number,
-    matchCount: number,            // Matches in this session
-  }>
-  totalMatches: number,
-  duration_ms: number,
+  ],
+  "totalSessions": 1,
+  "query": "sqlite"
 }
 ```
 
-**Behavior:**
-1. Parse query: if `regex: true`, compile as RegExp; else use keyword or fuzzy matcher
-2. Search `message` table for matches in content, titles, tool invocations
-3. Apply filters: date range, role, archived status
-4. Return sorted by relevance (keyword match count first)
-
-**Example:**
-```
-User: Find all sessions about error handling from last month.
-AI: /session_search "error" filter={role: "assistant", after: "2024-08-01", before: "2024-08-31"}
-→ Returns 12 sessions with "error" in assistant messages, Aug 2024
-```
+**Behaviour:** a single SQL pass matches `session.title` with `LIKE`, plus the
+text of every part where `json_extract(part.data,'$.type') = 'text'`. There is no
+SQLite FTS table in OpenCode's schema, so `LIKE` over the indexed `part` table is
+the implementation. `matchCount` counts matching **parts**, so one session can
+contribute several matches. Errors return `{ error, sessions: [], query }`.
 
 ---
 
-## Tool 3: session_list
+## Tool 3: session_handoff
 
-**Purpose:** List all sessions with optional filtering.
+**Purpose:** Produce a draft prompt so a fresh session can continue the work.
 
-**Signature:**
-```typescript
-session_list(
-  options?: {
-    project?: string,              // Project name or ID (default: current)
-    scope?: "active" | "archived" | "all",  // (default: "active")
-    orderBy?: "created" | "updated" | "messageCount",  // (default: "updated" desc)
-    limit?: number,                // Max results (default: 100)
-  }
-): {
-  sessions: Array<{
-    id: string,
-    title: string,
-    created: string,
-    updated: string,
-    archived: boolean,
-    projectId: string,
-    messageCount: number,
-    tokens: number,
-    cost: number,                  // Estimated cost (if tracked)
-  }>,
-  total: number,
-  truncated: boolean,
+**Args:**
+
+| Name | Type | Default | Meaning |
+|------|------|---------|---------|
+| `goal` | `string` | — | Goal for the next session |
+| `files` | `string[]?` | — | Files to reference as `@file` |
+| `baseBranch` | `string?` | — | **Accepted but currently unused** |
+
+**Returns:**
+```jsonc
+{
+  "instruction": "STOP NOW",
+  "message": "New session opened with draft prompt. Review the draft and hit send when ready.",
+  "draft": "Continuing work on: …\n\nFiles to load:\n- @src/auth/login.ts\n…",
+  "files": ["src/auth/login.ts"],
+  "goal": "Complete the authentication refactor"
 }
 ```
 
-**Behavior:**
-1. Query `session` table, filter by scope (active/archived/all)
-2. Optional project filter
-3. Sort and limit
-4. Return with basic metadata
+When `files` is omitted the draft's file block reads `None specified`.
 
-**Example:**
-```
-User: Show me all archived sessions.
-AI: /session_list scope="archived" orderBy="updated"
-→ 23 archived sessions, most recent first
-```
+**Status:** placeholder. It formats the draft but does **not** create a session
+yet; session creation would go through the SDK's `session.create` + `session.prompt`.
 
 ---
 
 ## Tool 4: session_archive
 
-**Purpose:** Move session to archive (non-destructive grouping).
+**Purpose:** Mark a session archived, non-destructively.
 
-**Signature:**
-```typescript
-session_archive(
-  sessionId: string,
-  reason?: string                  // e.g., "Completed feature; moving to archive"
-): {
-  success: boolean,
-  sessionId: string,
-  archivedAt: string,              // ISO 8601
-  message: string,
+**Args:** `sessionId: string`, `reason?: string`.
+
+**Returns:** `{ success: true, sessionId, archivedAt, message }`.
+
+**Behaviour:**
+
+1. `getSession(sessionId)` — unknown id → `Session not found: <id>`.
+2. Write a record into the plugin's JSON index, **not** into `opencode.db`
+   (the database is opened read-only; see ADR-0002, D2).
+3. Re-archiving an already-indexed session → `Session is already archived: <id>`.
+4. A session OpenCode itself flagged (`time_archived` set) →
+   `Session is already archived by OpenCode: <id>`.
+
+**Index file:** `<project>/.opencode/session-archive.json` — `records` is a map
+keyed by session id, so lookups are O(1):
+```jsonc
+{
+  "version": 1,
+  "records": {
+    "ses_abc123": {
+      "sessionId": "ses_abc123",
+      "archivedAt": "2026-09-16T08:00:00.000Z",
+      "reason": "Feature shipped"
+    }
+  }
 }
 ```
 
-**Behavior:**
-1. Find session by ID
-2. Set `time_archived` in DB (soft-delete, reversible)
-3. Log reason in archive metadata
-4. Return confirmation
-
-**Example:**
-```
-User: Archive this completed debugging session.
-AI: /session_archive "ses_abc123" reason="Resolved the race condition"
-→ Session moved to archive, recoverable anytime
-```
+The path can be overridden with `SESSION_MANAGER_ARCHIVE_INDEX`; otherwise it is
+`<plugin directory>/.opencode/session-archive.json`.
 
 ---
 
 ## Tool 5: session_unarchive
 
-**Purpose:** Restore session from archive.
+**Purpose:** Restore a session archived by this plugin.
 
-**Signature:**
-```typescript
-session_unarchive(
-  sessionId: string
-): {
-  success: boolean,
-  sessionId: string,
-  unarchivedAt: string,            // ISO 8601
-  message: string,
-}
-```
+**Args:** `sessionId: string`.
 
-**Behavior:**
-1. Find archived session by ID
-2. Clear `time_archived` in DB
-3. Return confirmation
+**Returns:** `{ success: true, sessionId, restoredAt, message }`.
+
+**Behaviour:** unknown id → `Session not found: <id>`; not archived →
+`Session is not archived: <id>`; archived by OpenCode itself →
+`Session was archived by OpenCode, not by this plugin: <id>. opencode.db is
+read-only here, so it cannot be restored by the plugin.` Otherwise the record is
+removed from the index.
 
 ---
 
-## Tool 6: session_delete
+## Tool 6: session_export
 
-**Purpose:** Permanently remove session (irreversible).
+**Purpose:** Return a session transcript as Markdown or JSON.
 
-**Signature:**
-```typescript
-session_delete(
-  sessionId: string,
-  force?: boolean                  // Skip confirmation (default: false)
-): {
-  success: boolean,
-  sessionId: string,
-  deletedAt: string,
-  message: string,
-}
-```
+**Args:**
 
-**Behavior:**
-1. Find session by ID
-2. If `force: false`, require confirmation (agent must re-call with `force: true`)
-3. Delete from `session`, `message`, `part` tables (cascade)
-4. Return confirmation
+| Name | Type | Default | Meaning |
+|------|------|---------|---------|
+| `sessionId` | `string` | — | Session to export |
+| `format` | `"markdown" \| "json"` | `"markdown"` | Output format |
+| `includeMetadata` | `boolean` | `true` | Prepend session metadata |
 
-**Example:**
-```
-User: Delete a failed experiment session.
-AI: /session_delete "ses_xyz789"
-→ "Session will be permanently deleted. Call with force=true to confirm."
-AI: /session_delete "ses_xyz789" force=true
-→ Deleted. All messages and parts removed.
-```
+**Returns:** `{ success: true, sessionId, format, content }` — `content` is the
+rendered document as a string. **Nothing is written to disk**; the caller decides
+what to do with it.
 
----
-
-## Tool 7: session_export
-
-**Purpose:** Export transcript to file (Markdown or JSON).
-
-**Signature:**
-```typescript
-session_export(
-  sessionId: string,
-  options?: {
-    format?: "md" | "json",        // (default: "md")
-    outputDir?: string,            // Relative to repo root (default: ".")
-  }
-): {
-  success: boolean,
-  sessionId: string,
-  format: "md" | "json",
-  filepath: string,                // Where the file was written
-  size: number,                    // Bytes
-  lineCount?: number,              // For markdown only
-}
-```
-
-**Behavior:**
-1. Fetch session + all messages/parts
-2. Format as Markdown (frontmatter + conversation body) or JSON (structured)
-3. Write to `outputDir/<sessionId>.<ext>`
-4. Return filepath and metadata
-
-**Formats:**
-
-**Markdown:**
+**Markdown shape:**
 ```markdown
+# Nightly execution plan
+
+**Session ID:** `ses_abc123`
+
+**Created:** 2026-09-15T10:30:00.000Z
+
+**Updated:** 2026-09-15T14:45:00.000Z
+
+**Messages:** 47
+
+**Tokens:** 12500
+
 ---
-sessionId: ses_abc123
-created: 2026-09-15T10:30:00Z
-updated: 2026-09-15T14:45:00Z
-messageCount: 47
-tokens: 12500
----
 
-# Session Summary
+**User**
 
-[Conversation thread...]
+Please implement the sqlite driver
 
-## User
-[message content]
+**Assistant**
 
-## Assistant
-[message content]
-
-### Tool Call
-[tool_name input/output]
+Done: driver added
+with a node:sqlite fallback
 ```
 
-**JSON:**
-```json
+With `includeMetadata: false` the output starts directly at `**User**`.
+
+**JSON shape:**
+```jsonc
 {
+  "metadata": { "id", "title", "created", "updated", "archived", "messageCount", "tokens" },
+  "messages": [ { "role": "user", "content": "…", "created": "…" } ]
+}
+```
+
+Cost is only included when the internal `includeCost` option is set; the tool
+does not expose it yet.
+
+---
+
+## Tool 7: session_analyze
+
+**Purpose:** Report session metrics.
+
+**Args:** `sessionId: string`.
+
+**Returns:**
+```jsonc
+{
+  "success": true,
   "sessionId": "ses_abc123",
-  "created": "2026-09-15T10:30:00Z",
-  "updated": "2026-09-15T14:45:00Z",
-  "messages": [
-    {
-      "id": "msg_001",
-      "role": "user",
-      "content": "...",
-      "timestamp": "2026-09-15T10:30:00Z"
-    },
-    {
-      "id": "msg_002",
-      "role": "assistant",
-      "content": "...",
-      "parts": [...]
-    }
-  ]
-}
-```
-
----
-
-## Tool 8: session_analyze
-
-**Purpose:** Report on session metrics: tokens, cost, tools used, agent chains.
-
-**Signature:**
-```typescript
-session_analyze(
-  sessionId?: string               // Current session if omitted
-): {
-  sessionId: string,
-  title: string,
-  duration: string,                // e.g., "2 hours 15 min"
-  metrics: {
-    messageCount: number,
-    turnCount: number,
-    tokens: {
-      prompt: number,
-      completion: number,
-      total: number,
-    },
-    cost: {
-      usd: number,
-      breakdown: {
-        model: string,
-        perMillionTokens: number,
-      }
-    },
+  "totalMessages": 47,
+  "tokens": {
+    "total": 350,        // input + output + reasoning
+    "input": 100,
+    "output": 200,
+    "reasoning": 50,
+    "cacheRead": 10,
+    "cacheWrite": 5
   },
-  toolUsage: Array<{
-    name: string,
-    callCount: number,
-    avgDuration_ms: number,
-    errorCount: number,
-  }>,
-  agents: Array<{
-    name: string,
-    turnCount: number,
-    averageTokensPerTurn: number,
-  }>,
-  subSessions?: Array<{
-    id: string,
-    title: string,
-    tokens: number,
-    cost: number,
-  }>,  // If this session spawned child sessions
+  "cost": "$1.2345",
+  "toolCalls": 2,
+  "toolsUsed": ["bash", "edit"],          // sorted, distinct
+  "parts": { "text": 3, "tool": 2, "reasoning": 1 },
+  "durationMs": 60000,                    // last message time - first message time
+  "formattedReport": "…human-readable block…"
 }
 ```
 
-**Behavior:**
-1. Fetch session metrics (may come from opencode-telemetry if installed, or estimated)
-2. Aggregate tool usage per tool name
-3. Track agent/model per turn
-4. Detect parent→child session chains (via `sessionId` reference in messages)
-5. Return comprehensive report
-
-**Example:**
-```
-User: How much has this debugging session cost?
-AI: /session_analyze
-→ Session: "Debug race condition in payment flow"
-   Duration: 3 hours
-   Tokens: 45,000 (prompt: 30k, completion: 15k)
-   Cost: $0.58
-   Tools: 15 calls (file_search, code_edit, bash)
-   Models: Claude Haiku (32 turns), Claude Sonnet (8 turns)
-```
+**Behaviour:** every number is **read**, never estimated. Cost and token counts
+come straight from the `session` row (`cost`, `tokens_input`, `tokens_output`,
+`tokens_reasoning`, `tokens_cache_read`, `tokens_cache_write`). Tool calls are
+the parts whose `$.type` is `tool`; `toolsUsed` reads `$.tool` from those parts.
+`parts` is the full `$.type` histogram. There is no price table in this plugin.
 
 ---
 
-## Tool 9: session_read_transcript
+## Tool 8: session_read_transcript
 
-**Purpose:** Fetch full transcript as plain text (for agent context).
+**Purpose:** Fetch a linear transcript for an agent to review.
 
-**Signature:**
-```typescript
-session_read_transcript(
-  sessionId: string,
-  options?: {
-    format?: "plain" | "markdown",  // (default: "plain")
-    maxTokens?: number,             // Truncate if > this (default: unlimited)
-  }
-): {
-  success: boolean,
-  sessionId: string,
-  transcript: string,              // Plain text or markdown
-  truncated: boolean,
-  tokenCount: number,
-}
-```
+**Args:**
 
-**Behavior:**
-1. Fetch all messages from session
-2. Linearize: User → Assistant → User → ...
-3. Optionally truncate to `maxTokens` (from start, not end)
-4. Return as plain text or markdown
+| Name | Type | Default | Meaning |
+|------|------|---------|---------|
+| `sessionId` | `string` | — | Session to read |
+| `limit` | `int > 0` | — | Keep only the **last** N messages |
 
-**Use case:** Agent wants to analyze a past session: `"Use session_read_transcript to review the conversation, then tell me what went wrong."`
+**Returns:** `{ success: true, sessionId, messageCount, transcript }`.
+
+The transcript is messages joined by `\n\n---\n\n`, each rendered as
+`[USER]\n<text>` / `[ASSISTANT]\n<text>`. A message's text is the `\n`-joined
+text parts of that message, in `part.id` order.
 
 ---
 
-## Error Handling
+## Tool 9: session_delete
 
-All tools return structured errors:
+**Purpose:** Permanently remove a session.
 
-```typescript
+**Args:** `sessionId: string`, `force: boolean` (default `false`).
+
+**Returns:** `{ success: true, sessionId, message }`.
+
+**Status: placeholder.** It validates that the session exists and then returns
+`"Session deleted successfully (placeholder — requires write access)"` **without
+deleting anything**. Real deletion must go through `opencode session delete <id>`
+or the SDK's `session.delete`, because `opencode.db` is opened read-only
+(ADR-0002, D2). The `force` argument is accepted but not yet enforced.
+
+---
+
+## Error handling
+
+Tools return errors as JSON rather than throwing:
+
+- `session_list` → `{ error, sessions: [], total: 0 }`
+- `session_search` → `{ error, sessions: [], query }`
+- `session_handoff` → `{ error }`
+- all others → `{ success: false, error }`
+
+`error` is a human-readable message string; there is no error-code enum. Common
+messages:
+
+| Message | Cause |
+|---------|-------|
+| `Session not found: <id>` | Unknown session id |
+| `Session is already archived: <id>` | Already in the plugin index |
+| `Session is already archived by OpenCode: <id>` | `time_archived` set in the DB |
+| `Session is not archived: <id>` | Unarchive on an active session |
+| `OpenCode database not found. Tried: …` | Every probe path missing; set `OPENCODE_DB` |
+| `OpenCode database schema at <path> is not compatible with this plugin (missing tables: …; missing columns: …)` | The drift guard fired at init |
+| `Failed to <action>: <sqlite message>` | Any query error, also logged at `error` |
+
+Every failure is also emitted through the logger (below) before being returned.
+
+---
+
+## Configuration
+
+### `.opencode/session-manager.jsonc`
+
+Optional, read at plugin init from the project directory. JSONC (comments
+allowed). Unknown keys are ignored; a malformed file is ignored rather than fatal.
+
+```jsonc
 {
-  success: false,
-  error: {
-    code: "SESSION_NOT_FOUND" | "INVALID_SESSION_ID" | "ARCHIVE_FULL" | "EXPORT_WRITE_FAILED" | ...,
-    message: string,               // Human-readable
-    details?: object,              // Additional context
-  }
+  // Minimum level emitted. One of: "error" | "warn" | "info" | "debug".
+  // Default: "info". An unrecognised value falls back to "info".
+  "logLevel": "debug",
+
+  // Optional extra append-only file sink. Off by default.
+  // `true`   -> <home>/.local/share/opencode/log/session-manager.log
+  // "<path>" -> used verbatim; `~` is NOT expanded, so give an absolute path.
+  // Parent directories are created on first write.
+  "logFile": true
 }
 ```
 
-**Common codes:**
-- `SESSION_NOT_FOUND` — session ID doesn't exist
-- `INVALID_QUERY` — malformed regex, invalid date format
-- `CONFIRMATION_REQUIRED` — force=true needed
-- `EXPORT_WRITE_FAILED` — disk write error
-- `DB_ERROR` — SQLite error (rare; log + retry advice)
+### Environment variables
+
+| Variable | Effect |
+|----------|--------|
+| `OPENCODE_DB` | First candidate in the DB path probe (ADR-0002, D4) |
+| `XDG_DATA_HOME` | Third candidate: `$XDG_DATA_HOME/opencode/opencode.db` |
+| `SESSION_MANAGER_LOG_LEVEL` | Overrides `logLevel`; env wins over the config file |
+| `SESSION_MANAGER_ARCHIVE_INDEX` | Overrides the archive index path |
+
+### Logging
+
+The primary sink is OpenCode's own log, written through the plugin client:
+
+```ts
+client.app.log({ body: { service: "session-manager", level, message, extra } });
+```
+
+It is fire-and-forget — the plugin never awaits it and never fails because of it.
+When no client is available (module init, tests) the logger falls back to
+**stderr**, never stdout. Values in `message` and in string `extra` fields are
+truncated to 200 characters; transcript bodies, tokens and credentials are never
+logged.
+
+To read the logs:
+
+```bash
+opencode --print-logs --log-level DEBUG          # stream to stderr
+rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
+```
 
 ---
 
-## Notes on Implementation
+## Notes on implementation
 
-1. **Search performance:** Use SQLite FTS (full-text search) if available; fall back to LIKE for compatibility.
-2. **Metrics:** If opencode-telemetry is NOT installed, estimate tokens via message length heuristic (100 tokens ≈ 500 chars).
-3. **Archive metadata:** Store in `.opencode/session-archive/` as JSON files (one per archived session) for quick lookup.
-4. **Handoff draft generation:** Use template + LLM summarization if agent model available; else use heuristics (top 3 recent messages + files).
-5. **Windows path:** Check for `%APPDATA%/ai.opencode.desktop/opencode.db` first; fall back to `~/.local/share/opencode/opencode.db`.
-
+1. **Search:** OpenCode's schema has no FTS table, so search is an indexed `LIKE`
+   over `session.title` and `part` text. `regex`/`fuzzy` are reserved arguments.
+2. **Metrics:** read from the `session` row. The plugin never estimates tokens
+   from message length and never applies a price table.
+3. **Archive metadata:** a single JSON file, `.opencode/session-archive.json`,
+   not one file per session.
+4. **Handoff:** template-based; no LLM summarisation, no session creation yet.
+5. **DB path:** probed, not branched on platform —
+   `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` →
+   `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db`.
+   The last candidate does not exist on a real Windows install; both the Windows
+   CLI and Desktop use the second one.

@@ -6,7 +6,7 @@ You are an assistant for OpenCode session management plugin development.
 
 - **Type:** Comprehensive OpenCode plugin for complete session lifecycle management.
 - **Scope:** 9 features (handoff, search, list, archive, unarchive, delete, export, analyze, read_transcript) in a single, self-contained plugin.
-- **Constraints:** Zero external dependencies, no server, works on both CLI (Bun) and Desktop (Electron/Node), Windows + POSIX path auto-detection.
+- **Constraints:** Minimal external dependencies (`better-sqlite3` only, with a `node:sqlite` fallback), no server, works on both CLI (Bun) and Desktop (Electron/Node), DB path probed at runtime.
 - **Status:** Research complete; Design phase in progress.
 - **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite via `@opencode-ai/sdk`.
 - **Key files:**
@@ -17,9 +17,9 @@ You are an assistant for OpenCode session management plugin development.
 
 ## Mandatory Instructions
 
-- **Never hardcode paths.** Auto-detect Windows (`%APPDATA%/ai.opencode.desktop/opencode.db`) vs POSIX (`~/.local/share/opencode/opencode.db`) at runtime.
+- **Never hardcode paths.** Probe the DB path at runtime, first existing wins: `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` (the real path on every OS) → `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db` (kept last for future-proofing; it does not exist today).
 - **Test both runtimes:** CLI (Bun) and Desktop (Electron/Node) before commit. Use `pnpm test` (runs both).
-- **Zero external dependencies.** No Python, no servers, no other plugins. Only `@opencode-ai/plugin`, `zod`, `jsonc-parser`.
+- **Minimal external dependencies.** No Python, no servers, no other plugins. Runtime deps: `@opencode-ai/plugin`, `zod`, `jsonc-parser`, plus `better-sqlite3` (falls back to the built-in `node:sqlite` when the native module cannot load). Adding anything else needs a new ADR.
 - **No schema mutations.** Read from OpenCode's `session`/`message`/`part` tables; never modify them. Archive metadata is separate.
 - **In-process, synchronous.** All operations complete in the same session, no background servers.
 - **All changes to this file require user approval before commit.**
