@@ -12,6 +12,7 @@
 import { homedir, platform } from "os";
 import { join } from "path";
 import { existsSync } from "fs";
+import { logDebug, logError } from "./logger";
 import type { SqlDatabase } from "./sqlite";
 
 export interface Config {
@@ -75,12 +76,17 @@ export function detectDbPath(): string {
   const hit = candidates.find((candidate) => candidate.exists);
 
   if (hit) {
+    logDebug("resolved opencode database", { path: hit.path, source: hit.source });
     return hit.path;
   }
 
   const tried = candidates
     .map((candidate) => `  - ${candidate.path} (${candidate.source})`)
     .join("\n");
+
+  logError("opencode database not found", {
+    candidates: candidates.map((candidate) => candidate.path).join(", "),
+  });
 
   throw new Error(
     `OpenCode database not found. Tried:\n${tried}\n` +
@@ -177,6 +183,7 @@ export function assertSchema(db: SqlDatabase): void {
   const drift = inspectSchema(db);
 
   if (drift.missingTables.length === 0 && drift.missingColumns.length === 0) {
+    logDebug("schema drift guard passed", { path: db.path, driver: db.driver });
     return;
   }
 
@@ -187,6 +194,12 @@ export function assertSchema(db: SqlDatabase): void {
   if (drift.missingColumns.length > 0) {
     details.push(`missing columns: ${drift.missingColumns.join(", ")}`);
   }
+
+  logError("schema drift detected", {
+    path: db.path,
+    missingTables: drift.missingTables.join(", "),
+    missingColumns: drift.missingColumns.join(", "),
+  });
 
   throw new Error(
     `OpenCode database schema at ${db.path} is not compatible with this plugin ` +

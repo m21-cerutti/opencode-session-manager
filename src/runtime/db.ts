@@ -21,6 +21,7 @@
  */
 
 import { assertSchema, getConfig } from "./config";
+import { logError, logInfo } from "./logger";
 import { openReadOnly, type SqlDatabase } from "./sqlite";
 import type { Session, SessionMessage } from "./types";
 
@@ -52,6 +53,7 @@ export function initDb(): SqlDatabase {
   }
 
   dbInstance = db;
+  logInfo("database ready", { path: db.path, driver: db.driver });
   return dbInstance;
 }
 
@@ -63,9 +65,9 @@ export function closeDb(): void {
 }
 
 function fail(action: string, error: unknown): never {
-  throw new Error(
-    `Failed to ${action}: ${error instanceof Error ? error.message : String(error)}`
-  );
+  const detail = error instanceof Error ? error.message : String(error);
+  logError(`query failed: ${action}`, { detail });
+  throw new Error(`Failed to ${action}: ${detail}`);
 }
 
 /** Raw shape returned by SESSION_COLUMNS. */

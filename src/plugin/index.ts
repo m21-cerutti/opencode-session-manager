@@ -27,6 +27,46 @@ import {
   listArchivedSessionIds,
   __setArchiveIndexPath,
 } from "../runtime/archive";
+import {
+  configureLogger,
+  logDebug,
+  logError,
+  logInfo,
+  truncate,
+  type LogClient,
+} from "../runtime/logger";
+
+/**
+ * Wrap a tool so every invocation is logged with its duration, and every
+ * failure is logged before it propagates. Logging never alters the result.
+ */
+function withLogging<T extends { execute: (...callArgs: never[]) => Promise<unknown> }>(
+  name: string,
+  definition: T
+): T {
+  const original = definition.execute.bind(definition) as (
+    ...callArgs: unknown[]
+  ) => Promise<unknown>;
+
+  const execute = async (...callArgs: unknown[]): Promise<unknown> => {
+    const started = Date.now();
+    logDebug(`tool ${name} invoked`, { args: truncate(callArgs[0]) });
+
+    try {
+      const result = await original(...callArgs);
+      logInfo(`tool ${name} completed`, { durationMs: Date.now() - started });
+      return result;
+    } catch (error) {
+      logError(`tool ${name} failed`, {
+        durationMs: Date.now() - started,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    }
+  };
+
+  return { ...definition, execute } as unknown as T;
+}
 
 /**
  * Tool 1: List sessions with filters
@@ -533,22 +573,31 @@ const session_delete = tool({
 });
 
 // Export the plugin with all 9 tools
-const plugin: Plugin = async ({ directory }) => {
+const plugin: Plugin = async ({ client, directory }) => {
+  // Logs go to OpenCode's own server log via client.app.log; level comes from
+  // .opencode/session-manager.jsonc, overridden by SESSION_MANAGER_LOG_LEVEL.
+  configureLogger({ client: client as unknown as LogClient, directory });
+
   // Archive metadata is plugin-owned and lives beside the project, never in
   // opencode.db (D2).
   __setArchiveIndexPath(join(directory, ".opencode", "session-archive.json"));
 
+  logInfo("plugin initialised", { directory });
+
   return {
     tool: {
-      session_list,
-      session_search,
-      session_handoff,
-      session_archive,
-      session_unarchive,
-      session_export,
-      session_analyze,
-      session_read_transcript,
-      session_delete,
+      session_list: withLogging("session_list", session_list),
+      session_search: withLogging("session_search", session_search),
+      session_handoff: withLogging("session_handoff", session_handoff),
+      session_archive: withLogging("session_archive", session_archive),
+      session_unarchive: withLogging("session_unarchive", session_unarchive),
+      session_export: withLogging("session_export", session_export),
+      session_analyze: withLogging("session_analyze", session_analyze),
+      session_read_transcript: withLogging(
+        "session_read_transcript",
+        session_read_transcript
+      ),
+      session_delete: withLogging("session_delete", session_delete),
     },
   };
 };

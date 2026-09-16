@@ -15,6 +15,8 @@
 
 import { createRequire } from "node:module";
 
+import { logDebug, logError, logWarn } from "./logger";
+
 export type SqliteDriver = "better-sqlite3" | "node:sqlite";
 
 export interface SqlStatement {
@@ -121,6 +123,7 @@ export function openReadOnly(path: string): SqlDatabase {
     const db = openBetterSqlite(path);
     diagnostics.driver = db.driver;
     diagnostics.nativeError = null;
+    logDebug("opened database read-only", { driver: db.driver, path });
     return db;
   } catch (error) {
     nativeError = errorMessage(error);
@@ -130,8 +133,17 @@ export function openReadOnly(path: string): SqlDatabase {
     const db = openNodeSqlite(path);
     diagnostics.driver = db.driver;
     diagnostics.nativeError = nativeError;
+    logWarn("better-sqlite3 unavailable, using node:sqlite fallback", {
+      path,
+      nativeError,
+    });
     return db;
   } catch (error) {
+    logError("no sqlite driver could open the database", {
+      path,
+      nativeError,
+      fallbackError: errorMessage(error),
+    });
     throw new Error(
       `Unable to open ${path} read-only. ` +
         `better-sqlite3 failed: ${nativeError}. ` +

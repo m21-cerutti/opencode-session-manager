@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { getSession } from "./db";
+import { logDebug, logInfo } from "./logger";
 import type { ArchiveRecord } from "./types";
 
 const INDEX_VERSION = 1;
@@ -41,6 +42,7 @@ let indexPathOverride: string | null = null;
  */
 export function __setArchiveIndexPath(path: string | null): void {
   indexPathOverride = path;
+  logDebug("archive index path set", { path: path ?? "(auto)" });
 }
 
 /**
@@ -129,6 +131,7 @@ export function archiveSession(sessionId: string, reason?: string): ArchiveRecor
 
   index.records[sessionId] = record;
   writeArchiveIndex(index);
+  logInfo("session archived", { sessionId, index: getArchiveIndexPath() });
 
   return record;
 }
@@ -153,6 +156,7 @@ export function unarchiveSession(sessionId: string): ArchiveRecord {
 
   delete index.records[sessionId];
   writeArchiveIndex(index);
+  logInfo("session unarchived", { sessionId, index: getArchiveIndexPath() });
 
   return { ...record, restoredAt: new Date().toISOString() };
 }
