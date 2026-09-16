@@ -17,7 +17,7 @@ import { join } from "node:path";
 
 import type { Plugin } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
-import { listSessions, getSession, searchSessions, getSessionMessages } from "../runtime/db";
+import { listSessions, getSession, getSessionMessages } from "../runtime/db";
 import { exportAsMarkdown, exportAsJSON, generateHandoffSummary } from "../runtime/transcript";
 import { analyzeSession, formatMetrics } from "../runtime/metrics";
 import {
@@ -36,6 +36,7 @@ import {
   truncate,
   type LogClient,
 } from "../runtime/logger";
+import { searchSessions as searchSessionsFilter } from "../runtime/search-filter";
 
 /**
  * Wrap a tool so every invocation is logged with its duration, and every
@@ -183,9 +184,7 @@ const session_search = tool({
 
   async execute(args) {
     try {
-      const { sessions, matchCount } = searchSessions(args.query, {
-        limit: args.limit,
-      });
+      const { sessions, matchCount } = searchSessionsFilter(args.query, { limit: args.limit });
 
       return JSON.stringify(
         {
