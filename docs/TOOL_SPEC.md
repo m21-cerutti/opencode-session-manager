@@ -1,9 +1,12 @@
 # Tool Specification — opencode-session-manager
 
-9 tools, complete session lifecycle, single plugin.
+10 tools, complete session lifecycle, single plugin. 9 are implemented in
+`src/plugin/index.ts`; the 10th (`session_get_current_id`) is planned but not
+yet built — see its entry below.
 
 This document describes what the plugin **actually does** as of 2026-09-16
-(`src/plugin/index.ts`). Where a tool is still a placeholder it says so.
+(`src/plugin/index.ts`). Where a tool is still a placeholder or not yet built
+it says so.
 
 **Conventions used below:**
 
@@ -72,6 +75,7 @@ This document describes what the plugin **actually does** as of 2026-09-16
 | `query` | `string` | — | Search string |
 | `regex` | `boolean` | `false` | **Accepted but not yet implemented** |
 | `fuzzy` | `boolean` | `true` | **Accepted but not yet implemented** |
+| `scope` | `"title" \| "content" \| "both"` | — | **Planned, not yet an argument** — restrict the match target (TODO.md IMPL4) |
 | `limit` | `int > 0` | `50` | Maximum sessions returned |
 
 **Returns:**
@@ -97,6 +101,11 @@ text of every part where `json_extract(part.data,'$.type') = 'text'`. There is n
 SQLite FTS table in OpenCode's schema, so `LIKE` over the indexed `part` table is
 the implementation. `matchCount` counts matching **parts**, so one session can
 contribute several matches. Errors return `{ error, sessions: [], query }`.
+
+**Planned (IMPL4, not built yet):** implement `regex` for real pattern matching
+(currently plain `LIKE` regardless of the flag), and add a `scope` arg so a
+caller can search `title` only, `content` (part text) only, or `both` (current,
+implicit behaviour).
 
 ---
 
@@ -312,6 +321,22 @@ or the SDK's `session.delete`, because `opencode.db` is opened read-only
 
 ---
 
+## Tool 10: session_get_current_id
+
+**Purpose:** Return the session ID of the session the agent is currently
+running in.
+
+**Status: not yet built** (TODO.md TOOL10 / IMPL3). Dropped from the original
+9-tool draft, reinstated as a 10th tool. Open before implementation: whether
+the current session ID comes from the SDK's plugin context or an environment
+value — must be confirmed before coding.
+
+**Args:** none planned.
+
+**Returns (planned):** `{ success: true, sessionId }`.
+
+---
+
 ## Error handling
 
 Tools return errors as JSON rather than throwing:
@@ -319,7 +344,7 @@ Tools return errors as JSON rather than throwing:
 - `session_list` → `{ error, sessions: [], total: 0 }`
 - `session_search` → `{ error, sessions: [], query }`
 - `session_handoff` → `{ error }`
-- all others → `{ success: false, error }`
+- all others (including the planned `session_get_current_id`) → `{ success: false, error }`
 
 `error` is a human-readable message string; there is no error-code enum. Common
 messages:
@@ -394,7 +419,8 @@ rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
 ## Notes on implementation
 
 1. **Search:** OpenCode's schema has no FTS table, so search is an indexed `LIKE`
-   over `session.title` and `part` text. `regex`/`fuzzy` are reserved arguments.
+   over `session.title` and `part` text. `regex`/`fuzzy` are reserved arguments;
+   a `scope` arg (`title`/`content`/`both`) is planned but not yet added (IMPL4).
 2. **Metrics:** read from the `session` row. The plugin never estimates tokens
    from message length and never applies a price table.
 3. **Archive metadata:** a single JSON file, `.opencode/session-archive.json`,
