@@ -32,6 +32,7 @@ import {
   logDebug,
   logError,
   logInfo,
+  logWarn,
   truncate,
   type LogClient,
 } from "../runtime/logger";
@@ -528,7 +529,58 @@ const session_read_transcript = tool({
 });
 
 /**
- * Tool 9: Delete session (placeholder — actual deletion requires write access)
+ * Minimal structural view of the SDK client — only what `session_delete` uses.
+ * Declared locally so this module never imports SDK types (same idiom as
+ * `LogClient` in ../runtime/logger.ts).
+ *
+ * The real call is a hey-api `RequestResult` with `responseStyle: "fields"` and
+ * `throwOnError: false`, i.e. it resolves to `{ data, error, request, response }`
+ * where exactly one of `data` / `error` is set. Only `data` and `error` matter.
+ */
+interface SessionDeleteClient {
+  session: {
+    delete: (options: { path: { id: string } }) => Promise<{
+      data?: boolean;
+      error?: unknown;
+    }>;
+  };
+}
+
+/** Set once, inside the plugin factory — the only place the SDK client exists. */
+let sessionClient: SessionDeleteClient | null = null;
+
+/** Attach the SDK client once plugin input is available. */
+function setSessionClient(client: SessionDeleteClient | null): void {
+  sessionClient = client;
+}
+
+/** Best-effort human message out of a 400 `BadRequestError` / 404 `NotFoundError`. */
+function describeDeleteError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (error && typeof error === "object") {
+    const data = (error as { data?: unknown }).data;
+    if (data && typeof data === "object") {
+      const message = (data as { message?: unknown }).message;
+      if (typeof message === "string" && message.length > 0) {
+        return message;
+      }
+    }
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return String(error);
+    }
+  }
+  return String(error);
+}
+
+/**
+ * Tool 9: Delete session, permanently, through the SDK.
+ *
+ * opencode.db stays read-only (ADR 0002, D2): the deletion is performed by
+ * OpenCode itself via `client.session.delete`, never by a DELETE statement here.
  */
 const session_delete = tool({
   description: "Delete a session permanently",
@@ -538,7 +590,7 @@ const session_delete = tool({
       .boolean()
       .optional()
       .default(false)
-      .describe("Skip confirmation (default: false)"),
+      .describe("Must be true to confirm permanent, irreversible deletion"),
   },
 
   async execute(args) {
@@ -547,13 +599,36 @@ const session_delete = tool({
         throw new Error(`Session not found: ${args.sessionId}`);
       }
 
-      // NOTE: Actual deletion requires write access to the database.
-      // For now, return a placeholder response.
+      // Deletion is permanent and irreversible: never act on an unconfirmed call.
+      if (args.force !== true) {
+        throw new Error(
+          `Refusing to delete ${args.sessionId}: pass force:true to confirm permanent deletion`
+        );
+      }
+
+      if (!sessionClient) {
+        throw new Error("SDK client unavailable: the plugin was not initialised");
+      }
+
+      const result = await sessionClient.session.delete({ path: { id: args.sessionId } });
+
+      if (result?.error !== undefined && result.error !== null) {
+        throw new Error(
+          `Delete rejected by OpenCode: ${describeDeleteError(result.error)}`
+        );
+      }
+
+      if (result?.data !== true) {
+        throw new Error(`OpenCode did not delete session ${args.sessionId}`);
+      }
+
+      // Audit trail: the only destructive operation in the plugin.
+      logWarn("session deleted (permanent)", { sessionId: args.sessionId });
 
       return JSON.stringify(
         {
           success: true,
-          message: "Session deleted successfully (placeholder — requires write access)",
+          message: `Session ${args.sessionId} deleted`,
           sessionId: args.sessionId,
         },
         null,
@@ -564,6 +639,7 @@ const session_delete = tool({
         {
           success: false,
           error: error instanceof Error ? error.message : String(error),
+          sessionId: args.sessionId,
         },
         null,
         2
@@ -581,6 +657,10 @@ const plugin: Plugin = async ({ client, directory }) => {
   // Archive metadata is plugin-owned and lives beside the project, never in
   // opencode.db (D2).
   __setArchiveIndexPath(join(directory, ".opencode", "session-archive.json"));
+
+  // session_delete is the only tool that writes, and it writes through OpenCode
+  // itself — never against opencode.db (D2).
+  setSessionClient(client as unknown as SessionDeleteClient);
 
   logInfo("plugin initialised", { directory });
 

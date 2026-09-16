@@ -383,15 +383,20 @@ describe("plugin tools", () => {
       expect(output.error).toContain("Session not found");
     });
 
-    it("is still a placeholder and leaves the database untouched", async () => {
+    it("deletes through the SDK client and never writes to the database", async () => {
       const output = await run("session_delete", {
         sessionId: SESSIONS.beta,
         force: true,
       });
 
       expect(output.success).toBe(true);
-      expect(output.message).toContain("placeholder");
+      expect(output.sessionId).toBe(SESSIONS.beta);
+      expect(output.message).toContain(SESSIONS.beta);
+      expect(output.message).not.toContain("placeholder");
+      expect(fixture.deleted).toContain(SESSIONS.beta);
 
+      // D2: opencode.db is read-only for this plugin. OpenCode performs the
+      // deletion server-side, so the fixture DB is left exactly as it was.
       const listed = await run("session_list", {
         limit: 20,
         offset: 0,
@@ -399,7 +404,68 @@ describe("plugin tools", () => {
         order: "desc",
       });
       expect(listed.total).toBe(4);
-      expect(listed.sessions.map((s: any) => s.id)).toContain(SESSIONS.beta);
+    });
+
+    it("reports an SDK error", async () => {
+      fixture.setDeleteResult({
+        error: { name: "NotFoundError", data: { message: "session is busy" } },
+      });
+
+      try {
+        const output = await run("session_delete", {
+          sessionId: SESSIONS.child,
+          force: true,
+        });
+
+        expect(output.success).toBe(false);
+        expect(output.error).toContain("session is busy");
+        expect(output.sessionId).toBe(SESSIONS.child);
+      } finally {
+        fixture.setDeleteResult({ data: true });
+      }
+    });
+
+    it("refuses to delete without force and never reaches the SDK", async () => {
+      const output = await run("session_delete", { sessionId: SESSIONS.alpha });
+
+      expect(output.success).toBe(false);
+      expect(output.error).toContain("force:true");
+      expect(output.sessionId).toBe(SESSIONS.alpha);
+      expect(fixture.deleted).not.toContain(SESSIONS.alpha);
+    });
+
+    it("fails when the SDK reports it did not delete", async () => {
+      fixture.setDeleteResult({ data: false });
+
+      try {
+        const output = await run("session_delete", {
+          sessionId: SESSIONS.child,
+          force: true,
+        });
+
+        expect(output.success).toBe(false);
+        expect(output.error).toContain("did not delete");
+        expect(output.message).toBeUndefined();
+      } finally {
+        fixture.setDeleteResult({ data: true });
+      }
+    });
+
+    it("fails when the SDK call rejects", async () => {
+      fixture.setDeleteRejection(new Error("fetch failed"));
+
+      try {
+        const output = await run("session_delete", {
+          sessionId: SESSIONS.child,
+          force: true,
+        });
+
+        expect(output.success).toBe(false);
+        expect(output.error).toContain("fetch failed");
+        expect(output.sessionId).toBe(SESSIONS.child);
+      } finally {
+        fixture.setDeleteRejection(null);
+      }
     });
   });
 

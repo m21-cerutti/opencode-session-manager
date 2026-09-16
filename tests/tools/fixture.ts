@@ -88,6 +88,15 @@ export const ALPHA_TOKENS = {
   cacheWrite: 5,
 } as const;
 
+/**
+ * What the mocked `client.session.delete` resolves to. Mirrors the hey-api
+ * "fields" shape the real SDK returns: exactly one of `data` / `error` is set.
+ */
+export interface SessionDeleteResult {
+  data?: boolean;
+  error?: unknown;
+}
+
 export interface Fixture {
   /** Temp directory acting as the project root (holds `.opencode/`). */
   directory: string;
@@ -99,6 +108,12 @@ export interface Fixture {
   tools: Record<string, FixtureTool>;
   /** Every `client.app.log` body the plugin emitted. */
   logs: Array<Record<string, unknown>>;
+  /** Session ids passed to the mocked `client.session.delete`, in call order. */
+  deleted: string[];
+  /** Swap what the mocked `client.session.delete` returns. Defaults to `{ data: true }`. */
+  setDeleteResult(result: SessionDeleteResult): void;
+  /** Make the mocked `client.session.delete` reject instead of resolve (network failure). */
+  setDeleteRejection(error: unknown | null): void;
   cleanup(): void;
 }
 
@@ -313,11 +328,27 @@ export async function createFixture(): Promise<Fixture> {
   __setDb(db);
 
   const logs: Array<Record<string, unknown>> = [];
+  const deleted: string[] = [];
+  const deleteState: { result: SessionDeleteResult; rejection: unknown | null } = {
+    result: { data: true },
+    rejection: null,
+  };
+
   const client = {
     app: {
       log: async (options: { body: Record<string, unknown> }) => {
         logs.push(options.body);
         return { data: true };
+      },
+    },
+    // The real deletion happens server-side; the fixture DB is never mutated.
+    session: {
+      delete: async (options: { path: { id: string } }) => {
+        deleted.push(options.path.id);
+        if (deleteState.rejection !== null) {
+          throw deleteState.rejection;
+        }
+        return deleteState.result;
       },
     },
   };
@@ -331,6 +362,13 @@ export async function createFixture(): Promise<Fixture> {
     db,
     tools,
     logs,
+    deleted,
+    setDeleteResult(result: SessionDeleteResult) {
+      deleteState.result = result;
+    },
+    setDeleteRejection(error: unknown | null) {
+      deleteState.rejection = error;
+    },
     cleanup() {
       __setDb(null);
       __setArchiveIndexPath(null);
