@@ -15,6 +15,7 @@ import {
   ALPHA_TOKENS,
   createFailingDb,
   createFixture,
+  CREATED_SESSION_ID,
   SESSIONS,
   TITLES,
   toolContext,
@@ -134,8 +135,10 @@ describe("plugin tools", () => {
       });
 
       expect(output.instruction).toBe("STOP NOW");
+      expect(output.sessionId).toBe(CREATED_SESSION_ID);
       expect(output.goal).toBe("Finish the archive index");
       expect(output.files).toEqual(["src/runtime/archive.ts", "TODO.md"]);
+      expect(output.draft).toBeDefined();
       expect(output.draft).toContain("Finish the archive index");
       expect(output.draft).toContain("- @src/runtime/archive.ts");
       expect(output.draft).toContain("- @TODO.md");
@@ -144,6 +147,8 @@ describe("plugin tools", () => {
     it("says so when no files are given", async () => {
       const output = await run("session_handoff", { goal: "Ship it" });
 
+      expect(output.sessionId).toBe(CREATED_SESSION_ID);
+      expect(output.draft).toBeDefined();
       expect(output.draft).toContain("None specified");
       expect(output.files).toEqual([]);
     });

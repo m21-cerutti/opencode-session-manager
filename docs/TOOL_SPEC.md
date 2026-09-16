@@ -125,7 +125,8 @@ implicit behaviour).
 ```jsonc
 {
   "instruction": "STOP NOW",
-  "message": "New session opened with draft prompt. Review the draft and hit send when ready.",
+  "message": "New session ses_abc123 created with a draft prompt. Review the draft and send it in that session when ready.",
+  "sessionId": "ses_abc123",
   "draft": "Continuing work on: …\n\nFiles to load:\n- @src/auth/login.ts\n…",
   "files": ["src/auth/login.ts"],
   "goal": "Complete the authentication refactor"
@@ -134,8 +135,12 @@ implicit behaviour).
 
 When `files` is omitted the draft's file block reads `None specified`.
 
-**Status:** placeholder. It formats the draft but does **not** create a session
-yet; session creation would go through the SDK's `session.create` + `session.prompt`.
+**Status:** implemented (IMPL2). Calls the SDK's `session.create` (scoped to
+the project directory via `query.directory`, no `parentID`) to make a real,
+brand-new, empty session — never `session.fork` (copies history) and never
+`session.prompt` (would auto-send the draft). Returns the real `sessionId`
+plus the draft text for manual review and send. `baseBranch` is accepted but
+still unused.
 
 ---
 

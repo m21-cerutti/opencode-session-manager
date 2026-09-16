@@ -237,12 +237,6 @@ const session_handoff = tool({
 
   async execute(args) {
     try {
-      // NOTE: This is a placeholder. In production, this would:
-      // 1. Summarize the current session
-      // 2. Generate a continuation prompt
-      // 3. Create a new session with that prompt as a draft
-      // 4. Return instructions to the user to review and send the draft
-
       const summary = `
 Continuing work on: ${args.goal}
 
@@ -255,11 +249,39 @@ Next steps:
 3. Focus on: ${args.goal}
       `.trim();
 
+      if (!sessionClient) {
+        throw new Error("SDK client unavailable: the plugin was not initialised");
+      }
+
+      if (!projectDirectory) {
+        throw new Error("project directory unavailable: cannot scope new session");
+      }
+
+      // A brand-new, empty session scoped to this project's directory. No
+      // `parentID` is sent: OpenCode nests a session under a parent when one is
+      // given, but never copies its messages, so "no fork of context" here
+      // simply means never using `session.fork` (copies history) or
+      // `session.prompt` (would auto-send this draft) — only `session.create`.
+      const result = await sessionClient.session.create({
+        body: { title: args.goal },
+        query: { directory: projectDirectory },
+      });
+
+      if (result?.error !== undefined && result.error !== null) {
+        throw new Error(`Session creation rejected by OpenCode: ${describeSdkError(result.error)}`);
+      }
+
+      if (!result?.data?.id) {
+        throw new Error("OpenCode did not return a new session id");
+      }
+
+      const sessionId = result.data.id;
+
       return JSON.stringify(
         {
           instruction: "STOP NOW",
-          message:
-            "New session opened with draft prompt. Review the draft and hit send when ready.",
+          message: `New session ${sessionId} created with a draft prompt. Review the draft and send it in that session when ready.`,
+          sessionId,
           draft: summary,
           files: args.files || [],
           goal: args.goal,
@@ -528,33 +550,51 @@ const session_read_transcript = tool({
 });
 
 /**
- * Minimal structural view of the SDK client — only what `session_delete` uses.
- * Declared locally so this module never imports SDK types (same idiom as
- * `LogClient` in ../runtime/logger.ts).
+ * Minimal structural view of the SDK client — only what `session_delete` and
+ * `session_handoff` use. Declared locally so this module never imports SDK
+ * types (same idiom as `LogClient` in ../runtime/logger.ts).
+ *
+ * Verified against `@opencode-ai/sdk` 0.15.31's generated types
+ * (`dist/gen/sdk.gen.d.ts` class `Session`, `dist/gen/types.gen.d.ts`
+ * `SessionCreateData`/`SessionCreateResponses`/`Session`):
+ *   create<ThrowOnError extends boolean = false>(options?: Options<SessionCreateData, ThrowOnError>):
+ *     RequestResult<SessionCreateResponses, SessionCreateErrors, ThrowOnError, "fields">
+ *   type SessionCreateData = { body?: { parentID?: string; title?: string }; query?: { directory?: string } }
+ *   type SessionCreateResponses = { 200: Session }  // Session has at least `id: string`
  *
  * The real call is a hey-api `RequestResult` with `responseStyle: "fields"` and
  * `throwOnError: false`, i.e. it resolves to `{ data, error, request, response }`
  * where exactly one of `data` / `error` is set. Only `data` and `error` matter.
  */
-interface SessionDeleteClient {
+interface SessionClient {
   session: {
     delete: (options: { path: { id: string } }) => Promise<{
       data?: boolean;
+      error?: unknown;
+    }>;
+    create: (options: {
+      body?: { parentID?: string; title?: string };
+      query?: { directory?: string };
+    }) => Promise<{
+      data?: { id: string; projectID: string; directory: string; title: string };
       error?: unknown;
     }>;
   };
 }
 
 /** Set once, inside the plugin factory — the only place the SDK client exists. */
-let sessionClient: SessionDeleteClient | null = null;
+let sessionClient: SessionClient | null = null;
 
 /** Attach the SDK client once plugin input is available. */
-function setSessionClient(client: SessionDeleteClient | null): void {
+function setSessionClient(client: SessionClient | null): void {
   sessionClient = client;
 }
 
+/** The current project's directory, used to scope `session.create` (D2 project-local). */
+let projectDirectory: string | null = null;
+
 /** Best-effort human message out of a 400 `BadRequestError` / 404 `NotFoundError`. */
-function describeDeleteError(error: unknown): string {
+function describeSdkError(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
   }
@@ -613,7 +653,7 @@ const session_delete = tool({
 
       if (result?.error !== undefined && result.error !== null) {
         throw new Error(
-          `Delete rejected by OpenCode: ${describeDeleteError(result.error)}`
+          `Delete rejected by OpenCode: ${describeSdkError(result.error)}`
         );
       }
 
@@ -657,9 +697,10 @@ const plugin: Plugin = async ({ client, directory }) => {
   // opencode.db (D2).
   __setArchiveIndexPath(join(directory, ".opencode", "session-archive.json"));
 
-  // session_delete is the only tool that writes, and it writes through OpenCode
-  // itself — never against opencode.db (D2).
-  setSessionClient(client as unknown as SessionDeleteClient);
+  // session_delete and session_handoff are the only tools that write, and they
+  // write through OpenCode itself — never against opencode.db (D2).
+  setSessionClient(client as unknown as SessionClient);
+  projectDirectory = directory;
 
   logInfo("plugin initialised", { directory });
 

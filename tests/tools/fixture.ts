@@ -88,6 +88,9 @@ export const ALPHA_TOKENS = {
   cacheWrite: 5,
 } as const;
 
+/** Fixed id returned by the mocked `client.session.create` (session_handoff). */
+export const CREATED_SESSION_ID = "ses_handoff_created";
+
 /**
  * What the mocked `client.session.delete` resolves to. Mirrors the hey-api
  * "fields" shape the real SDK returns: exactly one of `data` / `error` is set.
@@ -349,6 +352,22 @@ export async function createFixture(): Promise<Fixture> {
           throw deleteState.rejection;
         }
         return deleteState.result;
+      },
+      // The real creation happens server-side too; always succeeds with a
+      // fixed fake session, same shape as the real SDK's `Session` (id,
+      // projectID, directory, title).
+      create: async (options: {
+        body?: { parentID?: string; title?: string };
+        query?: { directory?: string };
+      }) => {
+        return {
+          data: {
+            id: CREATED_SESSION_ID,
+            projectID: "prj_main",
+            directory: options.query?.directory ?? directory,
+            title: options.body?.title ?? "",
+          },
+        };
       },
     },
   };
