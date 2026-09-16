@@ -6,6 +6,14 @@ export default defineConfig({
     globals: true,
     include: ['tests/**/*.test.ts'],
     exclude: ['node_modules', 'dist'],
+    server: {
+      deps: {
+        // @opencode-ai/plugin ships extensionless relative imports in its ESM
+        // build ("./tool"), which Node cannot resolve. Let Vite transform it
+        // so the tool tests can load the real plugin entry point.
+        inline: ['@opencode-ai/plugin'],
+      },
+    },
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json'],

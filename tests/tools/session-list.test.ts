@@ -1,226 +1,223 @@
 /**
- * Tests for session_list tool
- * Loads the built plugin and verifies tool registration and execution
+ * Tests for session_list — real tool, real SQL, fixture database (N8).
+ *
+ * Replaces the former placeholder suite: the tool is now loaded from the
+ * plugin itself and executed against a seeded fixture DB.
  */
 
-import { describe, it, expect, beforeAll } from 'vitest';
-import { createMockToolContext, assertValidJSON, assertToolOutput } from '../test-utils';
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 
-describe('session_list tool', () => {
-  let sessionListTool: any;
+import { __setDb } from "../../src/runtime/db";
+import {
+  createFailingDb,
+  createFixture,
+  SESSIONS,
+  TITLES,
+  toolContext,
+  type Fixture,
+  type FixtureTool,
+} from "./fixture";
+
+interface ListedSession {
+  id: string;
+  title: string;
+  created: string;
+  updated: string;
+  archived: boolean;
+  messageCount: number;
+  tokens: number;
+  cost: string;
+}
+
+interface ListOutput {
+  sessions: ListedSession[];
+  total: number;
+  truncated: boolean;
+  error?: string;
+}
+
+/** session_list's zod defaults are applied by OpenCode, not by execute(). */
+function listArgs(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { limit: 20, offset: 0, sortBy: "updated", order: "desc", ...overrides };
+}
+
+describe("session_list tool", () => {
+  let fixture: Fixture;
+  let tool: FixtureTool;
+
+  const list = async (overrides: Record<string, unknown> = {}): Promise<ListOutput> =>
+    JSON.parse(await tool.execute(listArgs(overrides), toolContext())) as ListOutput;
 
   beforeAll(async () => {
-    // In a real test environment with proper bundler setup, we would:
-    // 1. Import the built plugin from dist/session-manager.js
-    // 2. Call it with proper PluginInput context
-    // 3. Extract and test the session_list tool
-    //
-    // For now, we verify the tool structure through source inspection
-    // and test the execution contract that the tool must satisfy
-
-    // Create a mock tool that matches the expected interface
-    sessionListTool = {
-      description:
-        'List all OpenCode sessions with optional filters (archived, date range, role)',
-      args: {
-        archived: true,
-        limit: 20,
-        offset: 0,
-        sortBy: 'updated',
-        order: 'desc',
-      },
-      async execute(
-        args: any,
-        context: any
-      ): Promise<string> {
-        return JSON.stringify(
-          {
-            sessions: [],
-            total: 0,
-            args,
-            message:
-              'TODO: session_list not yet implemented. Placeholder returns empty list.',
-          },
-          null,
-          2
-        );
-      },
-    };
+    fixture = await createFixture();
+    tool = fixture.tools.session_list;
   });
 
-  describe('tool registration', () => {
-    it('should be defined', () => {
-      expect(sessionListTool).toBeDefined();
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  describe("registration", () => {
+    it("is exposed by the plugin with a description", () => {
+      expect(tool).toBeDefined();
+      expect(tool.description).toContain("List");
+      expect(typeof tool.execute).toBe("function");
     });
 
-    it('should have a description', () => {
-      expect(sessionListTool.description).toBeDefined();
-      expect(typeof sessionListTool.description).toBe('string');
-      expect(sessionListTool.description).toContain('List');
-    });
-
-    it('should have argument schema', () => {
-      expect(sessionListTool.args).toBeDefined();
-      expect(sessionListTool.args).toHaveProperty('limit');
-      expect(sessionListTool.args).toHaveProperty('offset');
-      expect(sessionListTool.args).toHaveProperty('sortBy');
-      expect(sessionListTool.args).toHaveProperty('order');
-      expect(sessionListTool.args).toHaveProperty('archived');
-    });
-
-    it('should have an execute function', () => {
-      expect(sessionListTool.execute).toBeDefined();
-      expect(typeof sessionListTool.execute).toBe('function');
+    it("declares its argument schema", () => {
+      for (const key of ["archived", "limit", "offset", "sortBy", "order"]) {
+        expect(tool.args).toHaveProperty(key);
+      }
     });
   });
 
-  describe('tool execution', () => {
-    it('should execute with empty args', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({}, context);
+  describe("listing", () => {
+    it("returns every session, newest update first", async () => {
+      const output = await list();
 
-      expect(typeof result).toBe('string');
-      expect(result).toBeDefined();
+      expect(output.total).toBe(4);
+      expect(output.sessions.map((s) => s.id)).toEqual([
+        SESSIONS.beta,
+        SESSIONS.alpha,
+        SESSIONS.child,
+        SESSIONS.gamma,
+      ]);
     });
 
-    it('should return valid JSON', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({}, context);
+    it("maps rows onto the documented shape", async () => {
+      const output = await list();
+      const alpha = output.sessions.find((s) => s.id === SESSIONS.alpha);
 
-      const json = assertValidJSON(result);
-      expect(json).toEqual(expect.any(Object));
+      expect(alpha).toBeDefined();
+      expect(alpha?.title).toBe(TITLES.alpha);
+      expect(alpha?.messageCount).toBe(2);
+      // tokens = input + output + reasoning (100 + 200 + 50)
+      expect(alpha?.tokens).toBe(350);
+      expect(alpha?.cost).toBe("1.2345");
+      expect(alpha?.archived).toBe(false);
+      expect(new Date(alpha?.created ?? "").toISOString()).toBe(alpha?.created);
     });
 
-    it('should include required fields in output', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({}, context);
+    it("reports zero cost and zero messages without crashing", async () => {
+      const output = await list();
+      const gamma = output.sessions.find((s) => s.id === SESSIONS.gamma);
 
-      const json = assertToolOutput(result, ['sessions', 'total', 'args']);
-      expect(Array.isArray(json.sessions)).toBe(true);
-      expect(typeof json.total).toBe('number');
-      expect(json.total).toBe(0); // Placeholder returns empty
+      expect(gamma?.messageCount).toBe(0);
+      expect(gamma?.tokens).toBe(0);
+      expect(gamma?.cost).toBe("0.0000");
+    });
+  });
+
+  describe("archived filter", () => {
+    it("returns only OpenCode-archived sessions when archived is true", async () => {
+      const output = await list({ archived: true });
+
+      expect(output.total).toBe(1);
+      expect(output.sessions[0].id).toBe(SESSIONS.gamma);
+      expect(output.sessions[0].archived).toBe(true);
     });
 
-    it('should accept limit parameter', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({ limit: 10 }, context);
+    it("excludes archived sessions when archived is false", async () => {
+      const output = await list({ archived: false });
 
-      const json = assertValidJSON(result);
-      expect(json.args.limit).toBe(10);
+      expect(output.total).toBe(3);
+      expect(output.sessions.map((s) => s.id)).not.toContain(SESSIONS.gamma);
     });
+  });
 
-    it('should accept offset parameter', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({ offset: 5 }, context);
-
-      const json = assertValidJSON(result);
-      expect(json.args.offset).toBe(5);
-    });
-
-    it('should accept sortBy parameter', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute(
-        { sortBy: 'created' },
-        context
+  describe("plugin-archived sessions", () => {
+    beforeAll(async () => {
+      await fixture.tools.session_archive.execute(
+        { sessionId: SESSIONS.beta, reason: "list filter test" },
+        toolContext()
       );
-
-      const json = assertValidJSON(result);
-      expect(json.args.sortBy).toBe('created');
     });
 
-    it('should accept order parameter', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({ order: 'asc' }, context);
-
-      const json = assertValidJSON(result);
-      expect(json.args.order).toBe('asc');
-    });
-
-    it('should accept archived filter', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({ archived: true }, context);
-
-      const json = assertValidJSON(result);
-      expect(json.args.archived).toBe(true);
-    });
-
-    it('should accept multiple parameters', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute(
-        {
-          limit: 20,
-          offset: 10,
-          sortBy: 'updated',
-          order: 'desc',
-          archived: false,
-        },
-        context
+    afterAll(async () => {
+      await fixture.tools.session_unarchive.execute(
+        { sessionId: SESSIONS.beta },
+        toolContext()
       );
+    });
 
-      const json = assertValidJSON(result);
-      expect(json.args.limit).toBe(20);
-      expect(json.args.offset).toBe(10);
-      expect(json.args.sortBy).toBe('updated');
-      expect(json.args.order).toBe('desc');
-      expect(json.args.archived).toBe(false);
+    it("counts index-archived sessions as archived", async () => {
+      const output = await list({ archived: true });
+
+      expect(output.sessions.map((s) => s.id).sort()).toEqual(
+        [SESSIONS.beta, SESSIONS.gamma].sort()
+      );
+      expect(output.sessions.find((s) => s.id === SESSIONS.beta)?.archived).toBe(true);
+    });
+
+    it("drops index-archived sessions from the active list", async () => {
+      const output = await list({ archived: false });
+
+      expect(output.total).toBe(2);
+      expect(output.sessions.map((s) => s.id)).not.toContain(SESSIONS.beta);
     });
   });
 
-  describe('runtime compatibility', () => {
-    it('should have access to tool context', async () => {
-      const context = createMockToolContext({
-        sessionID: 'custom-session-id',
-        agent: 'test-agent',
-      });
-      const result = await sessionListTool.execute({}, context);
+  describe("pagination", () => {
+    it("honours limit and flags truncation", async () => {
+      const output = await list({ limit: 2, offset: 0 });
 
-      // Should not throw even with custom context
-      expect(typeof result).toBe('string');
+      expect(output.sessions).toHaveLength(2);
+      expect(output.total).toBe(4);
+      expect(output.truncated).toBe(true);
     });
 
-    it('should handle abort signal if provided', async () => {
-      const abortController = new AbortController();
-      const context = createMockToolContext({
-        abort: abortController.signal,
-      });
+    it("honours offset and clears truncation on the last page", async () => {
+      const output = await list({ limit: 2, offset: 2 });
 
-      // Should complete normally
-      const result = await sessionListTool.execute({}, context);
-      expect(typeof result).toBe('string');
+      expect(output.sessions.map((s) => s.id)).toEqual([SESSIONS.child, SESSIONS.gamma]);
+      expect(output.truncated).toBe(false);
     });
   });
 
-  describe('error handling', () => {
-    it('should not throw on null args', async () => {
-      const context = createMockToolContext();
-      expect(
-        async () => await sessionListTool.execute({}, context)
-      ).not.toThrow();
+  describe("sorting", () => {
+    it("sorts by title ascending", async () => {
+      const output = await list({ sortBy: "title", order: "asc" });
+
+      expect(output.sessions.map((s) => s.title)).toEqual([
+        TITLES.child,
+        TITLES.alpha,
+        TITLES.gamma,
+        TITLES.beta,
+      ]);
     });
 
-    it('should return string even if args are empty', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({}, context);
-      expect(typeof result).toBe('string');
-      expect(result.length).toBeGreaterThan(0);
+    it("sorts by creation time descending", async () => {
+      const output = await list({ sortBy: "created", order: "desc" });
+
+      expect(output.sessions.map((s) => s.id)).toEqual([
+        SESSIONS.child,
+        SESSIONS.beta,
+        SESSIONS.alpha,
+        SESSIONS.gamma,
+      ]);
     });
   });
 
-  describe('placeholder status', () => {
-    it('should indicate TODO status', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({}, context);
+  describe("error handling", () => {
+    it("returns an error payload instead of throwing when the DB fails", async () => {
+      __setDb(createFailingDb("database is locked"));
 
-      const json = assertValidJSON(result);
-      expect(json.message).toContain('TODO');
+      try {
+        const output = await list();
+
+        expect(output.error).toContain("database is locked");
+        expect(output.sessions).toEqual([]);
+        expect(output.total).toBe(0);
+      } finally {
+        __setDb(fixture.db);
+      }
     });
 
-    it('should return empty sessions array (placeholder behavior)', async () => {
-      const context = createMockToolContext();
-      const result = await sessionListTool.execute({}, context);
+    it("recovers once the database handle is restored", async () => {
+      const output = await list();
 
-      const json = assertValidJSON(result);
-      expect(json.sessions).toEqual([]);
+      expect(output.error).toBeUndefined();
+      expect(output.total).toBe(4);
     });
   });
 });
