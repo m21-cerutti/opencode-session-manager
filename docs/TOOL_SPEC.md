@@ -1,8 +1,7 @@
 # Tool Specification — opencode-session-manager
 
-10 tools, complete session lifecycle, single plugin. 9 are implemented in
-`src/plugin/index.ts`; the 10th (`session_get_current_id`) is planned but not
-yet built — see its entry below.
+10 tools, complete session lifecycle, single plugin, all implemented in
+`src/plugin/index.ts`.
 
 This document describes what the plugin **actually does** as of 2026-09-16
 (`src/plugin/index.ts`). Where a tool is still a placeholder or not yet built
@@ -331,14 +330,22 @@ or the SDK's `session.delete`, because `opencode.db` is opened read-only
 **Purpose:** Return the session ID of the session the agent is currently
 running in.
 
-**Status: not yet built** (TODO.md TOOL10 / IMPL3). Dropped from the original
-9-tool draft, reinstated as a 10th tool. Open before implementation: whether
-the current session ID comes from the SDK's plugin context or an environment
-value — must be confirmed before coding.
+**Args:** none.
 
-**Args:** none planned.
+**Returns:**
+```jsonc
+{
+  "sessionId": "ses_abc123"
+}
+```
 
-**Returns (planned):** `{ success: true, sessionId }`.
+**Behaviour:** the ID comes straight from the SDK's `ToolContext` — the second
+argument every tool's `execute` receives (`context.sessionID`) — never from an
+environment variable and never from a separate SDK call. Confirmed from
+`@opencode-ai/plugin`'s `dist/tool.d.ts`. Errors return `{ error }`, matching
+the file's convention, though this tool can basically never fail.
+
+**Status:** implemented (IMPL3).
 
 ---
 
@@ -349,7 +356,8 @@ Tools return errors as JSON rather than throwing:
 - `session_list` → `{ error, sessions: [], total: 0 }`
 - `session_search` → `{ error, sessions: [], query }`
 - `session_handoff` → `{ error }`
-- all others (including the planned `session_get_current_id`) → `{ success: false, error }`
+- `session_get_current_id` → `{ error }`
+- all others → `{ success: false, error }`
 
 `error` is a human-readable message string; there is no error-code enum. Common
 messages:

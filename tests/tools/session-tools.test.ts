@@ -48,13 +48,14 @@ describe("plugin tools", () => {
   });
 
   describe("registration", () => {
-    it("exposes all 9 tools", () => {
+    it("exposes all 10 tools", () => {
       expect(Object.keys(fixture.tools).sort()).toEqual(
         [
           "session_analyze",
           "session_archive",
           "session_delete",
           "session_export",
+          "session_get_current_id",
           "session_handoff",
           "session_list",
           "session_read_transcript",

@@ -11,6 +11,7 @@
  * 7. session_export — export as Markdown or JSON
  * 8. session_analyze — get metrics (tokens, cost, tools, skills)
  * 9. session_read_transcript — full transcript for agents
+ * 10. session_get_current_id — current session's own ID
  */
 
 import { join } from "node:path";
@@ -687,7 +688,33 @@ const session_delete = tool({
   },
 });
 
-// Export the plugin with all 9 tools
+/**
+ * Tool 10: Get the current session's own ID.
+ *
+ * The ID comes straight from the SDK's `ToolContext` (the second argument
+ * every tool's `execute` receives), never from an env var or a separate SDK
+ * call — see `@opencode-ai/plugin`'s `tool.d.ts`: `ToolContext.sessionID`.
+ */
+const session_get_current_id = tool({
+  description: "Get the session ID of the session currently running this tool",
+  args: {},
+
+  async execute(_args, context) {
+    try {
+      return JSON.stringify({ sessionId: context.sessionID }, null, 2);
+    } catch (error) {
+      return JSON.stringify(
+        {
+          error: error instanceof Error ? error.message : String(error),
+        },
+        null,
+        2
+      );
+    }
+  },
+});
+
+// Export the plugin with all 10 tools
 const plugin: Plugin = async ({ client, directory }) => {
   // Logs go to OpenCode's own server log via client.app.log; level comes from
   // .opencode/session-manager.jsonc, overridden by SESSION_MANAGER_LOG_LEVEL.
@@ -718,6 +745,7 @@ const plugin: Plugin = async ({ client, directory }) => {
         session_read_transcript
       ),
       session_delete: withLogging("session_delete", session_delete),
+      session_get_current_id: withLogging("session_get_current_id", session_get_current_id),
     },
   };
 };
