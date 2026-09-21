@@ -4,6 +4,7 @@ logs
 npm-debug.log*
 
 # Dependency directory
+node_modules  # symlink ignored
 **/node_modules/**
 _node_modules
 .pnp.cjs
@@ -52,6 +53,7 @@ RELEASE.md
 
 # Tmp
 tmp/
+tmp  # symlink ignored
 
 # Env files
 .env
