@@ -83,7 +83,10 @@ describe('CLI (Bun runtime)', () => {
       // runtime drivers (sqlite/config/db/archive/metrics/transcript). SQLite
       // drivers stay external, so this only tracks plugin code.
       // Raised 30KB -> 45KB when the real DB layer replaced the mock (N-A).
-      expect(stats.size).toBeLessThan(45000);
+      // Raised 45KB -> 90KB when zod and jsonc-parser moved from bare imports
+      // to bundled (tsup noExternal), making the dist self-contained apart
+      // from the host's own @opencode-ai/* API.
+      expect(stats.size).toBeLessThan(90000);
     });
   });
 
