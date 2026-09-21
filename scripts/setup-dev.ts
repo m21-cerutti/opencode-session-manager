@@ -7,7 +7,8 @@
  *
  * Steps:
  * 1. npm link — register this package globally
- * 2. cd ~/.config/opencode && npm link opencode-session-manager — symlink into node_modules
+ * 2. cd ~/.config/opencode && npm link <this plugin + every healthy sibling link>
+ *    — symlink into node_modules without pruning the siblings
  * 3. Write ~/.config/opencode/plugins/<name>.js, a one-line re-export of the
  *    linked package
  * 4. Drop any "<name>@<version>" entry from the config's "plugin" array and
@@ -34,6 +35,7 @@ import {
   readFileSync,
   writeFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   rmSync,
@@ -51,6 +53,46 @@ const config_dir = join(homedir(), ".config", "opencode");
 const config_file = join(config_dir, "opencode.jsonc");
 const plugin_name = pkg.name;
 
+/**
+ * Names of the packages currently symlinked (junctioned, on Windows) into
+ * `node_modules`, scoped packages included. Dangling links - the global link
+ * was removed, or the checkout was deleted - are skipped, because passing one
+ * of those to `npm link` fails the whole command.
+ */
+function linked_packages(node_modules: string): string[] {
+  if (!existsSync(node_modules)) return [];
+
+  const names: string[] = [];
+
+  const collect = (dir: string, prefix = "") => {
+    for (const entry of readdirSync(dir)) {
+      if (entry.startsWith(".")) continue;
+
+      const full = join(dir, entry);
+
+      if (prefix === "" && entry.startsWith("@")) {
+        collect(full, `${entry}/`);
+        continue;
+      }
+
+      let is_link = false;
+      try {
+        is_link = lstatSync(full).isSymbolicLink();
+      } catch {
+        continue;
+      }
+
+      // existsSync follows the link, so this rejects dangling ones too.
+      if (is_link && existsSync(join(full, "package.json"))) {
+        names.push(`${prefix}${entry}`);
+      }
+    }
+  };
+
+  collect(node_modules);
+  return names;
+}
+
 try {
   console.log("Setting up local development environment...\n");
 
@@ -66,7 +108,20 @@ try {
     mkdirSync(config_dir, { recursive: true });
   }
 
-  execSync(`npm link ${plugin_name}`, {
+  // `npm link <pkg>` rewrites the entire dependency tree of the target
+  // directory, and ~/.config/opencode has no package.json declaring the other
+  // linked plugins. npm therefore considers them extraneous and prunes them:
+  // linking one plugin silently unlinks every sibling, whose re-export file in
+  // plugins/ then fails to resolve and is dropped with nothing written to the
+  // log. So re-link every healthy sibling in the same command.
+  const node_modules = join(config_dir, "node_modules");
+  const siblings = linked_packages(node_modules).filter((n) => n !== plugin_name);
+
+  if (siblings.length > 0) {
+    console.log(`  Preserving sibling link(s): ${siblings.join(", ")}`);
+  }
+
+  execSync(`npm link ${[...siblings, plugin_name].join(" ")}`, {
     cwd: config_dir,
     stdio: "inherit",
   });
