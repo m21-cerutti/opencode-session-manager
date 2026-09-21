@@ -119,36 +119,48 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 
 ```
 opencode-session-manager/
-├── src/plugin/
-│   ├── index.ts                # Entry + tool exports
-│   ├── tools/
-│   │   ├── handoff.ts
-│   │   ├── search.ts
-│   │   ├── archive.ts
-│   │   ├── export.ts
-│   │   └── analyze.ts
+├── src/
+│   ├── plugin/
+│   │   └── index.ts            # Entry: all 10 session_* tools, defined inline
 │   └── runtime/
-│       ├── db.ts
-│       ├── session-io.ts
-│       └── markdown-export.ts
+│       ├── archive.ts          # Plugin-owned archive index
+│       ├── config.ts
+│       ├── db.ts               # DB path probing + queries (read-only)
+│       ├── logger.ts
+│       ├── metrics.ts          # session_analyze aggregation
+│       ├── search-filter.ts
+│       ├── sqlite.ts           # better-sqlite3, falls back to node:sqlite
+│       ├── transcript.ts
+│       └── types.ts
 ├── docs/
 │   ├── FEATURES.md
-│   ├── INTEGRATION.md
+│   ├── TOOL_SPEC.md
 │   ├── research_opencode_session_management.md
-│   └── adr/
+│   └── adr/                    # 0001 plugin, 0002 sqlite-vs-cli-vs-api, 0003 dev wiring
 ├── tests/
+│   ├── cli.test.ts
+│   ├── desktop.test.ts
+│   ├── load-plugin.mjs         # runtime-agnostic load probe (LOAD_OK / LOAD_FAIL)
+│   ├── verify-desktop.ps1      # test:desktop — static load + live Desktop tool-list check
+│   ├── test-utils.ts
+│   ├── runtime/logger.test.ts
+│   └── tools/                  # fixture.ts + session-list / session-tools suites
 ├── scripts/
-├── templates/
-├── tmp/
-├── .opencode/
-├── .gitignore
+│   ├── setup-dev.ts            # npm link wiring, preserves sibling plugin links
+│   └── lint_markdown.ps1
+├── templates/adr.md
+├── .opencode/                  # session-archive.json (written by session_archive)
+├── tmp/                        # gitignored scratch
 ├── package.json
+├── pnpm-workspace.yaml
 ├── tsconfig.json
 ├── tsup.config.ts
+├── vitest.config.ts
 ├── opencode.jsonc
 ├── README.md
 ├── AGENTS.md
 ├── TODO.md
 ├── IDEA.md
+├── .gitignore
 └── LICENSE
 ```
