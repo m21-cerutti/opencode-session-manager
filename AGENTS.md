@@ -18,7 +18,7 @@ You are an assistant for OpenCode session management plugin development.
 ## Mandatory Instructions
 
 - **Never hardcode paths.** Probe the DB path at runtime, first existing wins: `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` (the real path on every OS) → `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db` (kept last for future-proofing; it does not exist today).
-- **Test both runtimes:** CLI (Bun) and Desktop (Electron/Node) before commit. Use `pnpm test` (runs both).
+- **Test both runtimes:** CLI (Bun) and Desktop (Electron/Node) before commit. Use `pnpm test` (runs `test:desktop`, which loads the built bundle under Electron/Node and queries the running Desktop server, then `test:vitest`).
 - **Minimal external dependencies.** No Python, no servers, no other plugins. Runtime deps: `@opencode-ai/plugin`, `zod`, `jsonc-parser`, plus `better-sqlite3` (falls back to the built-in `node:sqlite` when the native module cannot load). Adding anything else needs a new ADR.
 - **No schema mutations.** Read from OpenCode's `session`/`message`/`part` tables; never modify them. Archive metadata is separate.
 - **In-process, synchronous.** All operations complete in the same session, no background servers.
@@ -78,12 +78,27 @@ pnpm typecheck
 ### Test (both runtimes)
 
 ```bash
-pnpm test      # runs test:cli && test:desktop
-pnpm test:cli  # Bun (CLI)
-pnpm test:desktop  # Electron/Node (Desktop)
+pnpm test          # the full gate: test:desktop && test:vitest
+pnpm test:desktop  # PowerShell: load dist/ under Electron/Node, then query the running Desktop server
+pnpm test:vitest   # full vitest suite
+pnpm test:cli      # vitest, tests/cli.test.ts only
+pnpm test:watch    # vitest in watch mode
 ```
 
-All tests require PowerShell 7+ on Windows.
+`pnpm test:desktop` requires PowerShell 7+ and a **running** OpenCode Desktop for
+its live check. Skip the live half with:
+
+```bash
+pwsh -NoProfile -File tests/verify-desktop.ps1 -SkipLive
+```
+
+Optional manual greps — diagnostics, not gates (`rg` exits 1 when clean, so they
+are deliberately kept out of `pnpm test`):
+
+```bash
+pnpm check:bun             # Bun-only APIs outside the sqlite adapter
+pnpm check:desktop-syntax  # TS parameter properties (Electron strips types, it does not compile them)
+```
 
 ### Validate config
 
@@ -95,7 +110,9 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 
 - **Build fails:** check `dist/` is clean; remove `tsconfig.tsbuildinfo` if stale.
 - **Test:cli fails:** verify `pnpm build` succeeded; check `~/.config/opencode/plugins/` for stale copies.
-- **Test:desktop fails:** (static) unresolvable import (Electron/Node strip-only TS); (live) check plugin is Option A or B, not Option C.
+- **Test:desktop fails, static 1a/1b `LOAD_FAIL`:** the bundle has an import Node's ESM loader cannot resolve. Check `@opencode-ai/plugin` is `>= 1.18` (0.15 shipped an extensionless re-export that only Bun tolerates) and re-run `pnpm build`.
+- **Test:desktop reports the npm link is missing:** run `pnpm setup:dev`.
+- **Test:desktop fails live with zero `session_*` tools:** Desktop was started before the plugin was linked. Restart Desktop.
 - **DB path errors:** validate with `sqlite3 <path> "SELECT COUNT(*) FROM session"` before assuming path blocker.
 
 ## Project structure
