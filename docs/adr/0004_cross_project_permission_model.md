@@ -77,11 +77,71 @@ tool argument.
 - **Unknown keys warn, never guess.** Unknown top-level keys and unknown tool
   names inside `crossProject.tools` are ignored with a warning naming the
   offending key, so a typo cannot silently grant or revoke access.
-- **Unresolvable current project degrades, not fails.** When the plugin's
-  directory matches no `project.worktree`, `resolveProjectScope` logs a warning
-  and falls back to the historical unscoped behaviour (`projectId: null`) rather
-  than breaking every tool. An explicit *foreign* `projectId` is still gated in
-  that state.
+- **Unresolvable current project degrades per tool class, and never grants.**
+  When the plugin's directory matches no `project.worktree`, `resolveProjectScope`
+  logs a warning and returns the unscoped fallback (`projectId: null`,
+  `unscoped: true`) rather than breaking every tool — but the fallback is not a
+  permission:
+  - `session_list` / `session_search` keep the historical unscoped behaviour and
+    stamp `unscoped: true` on the response. They only widen visibility.
+  - `session_handoff` keeps working too (it reads no existing session, and
+    without `projectId` it creates in the current directory) and stamps
+    `unscoped: true`.
+  - Every `sessionId`-scoped tool **fails closed**: it refuses any session that
+    names an owning project, because under the fallback no project id can be
+    proven to be the current one — not even the one that really is.
+  - A session with a NULL `project_id` is never refused: unattributable data
+    cannot be another project's.
+  - An explicit *foreign* `projectId` is still gated in that state, and is the
+    documented way out of it.
+
+  This bullet is an **amendment**; see [Correction — the fallback was
+  fail-open](#correction--the-fallback-was-fail-open-2026-09-28) for what it
+  originally said and why it changed.
+
+## Correction — the fallback was fail-open (2026-09-28)
+
+This ADR originally recorded the unresolvable-current-project case as a plain
+degradation:
+
+> **Unresolvable current project degrades, not fails.** When the plugin's
+> directory matches no `project.worktree`, `resolveProjectScope` logs a warning
+> and falls back to the historical unscoped behaviour (`projectId: null`) rather
+> than breaking every tool. An explicit *foreign* `projectId` is still gated in
+> that state.
+
+That was written as an availability decision, and the availability reasoning was
+sound for the aggregate tools. It was **wrong for the `sessionId`-scoped tools**:
+`checkSessionInScope` returned `null` (no block) unconditionally whenever
+`scope.projectId === null`, so in a directory OpenCode had not indexed, every
+`sessionId`-scoped tool — `session_export` and the irreversible `session_delete`
+included — would act on **any** project's session with neither
+`crossProject.enabled` nor the per-tool flag set. The default-deny model this ADR
+exists to establish was bypassed, not by a config error but by a state the user
+can walk into: a fresh worktree, a symlinked or UNC path that does not match
+`project.worktree`, a stale `project` row, or a failing lookup.
+
+Two properties made it worse than an ordinary edge case. It is **inducible** —
+anything that perturbs the directory-to-project match reaches it — and it is
+**silent**: a `logWarn` in the server log, nothing in the tool response.
+
+The correction keeps the availability benefit exactly where the risk is only
+visibility, and refuses where data is actually reached: aggregate tools stay
+unscoped and now declare it via `unscoped: true`; `sessionId`-scoped tools fail
+closed with their own message, which names the unresolvable directory as the
+cause rather than blaming a switch. The *reason* for the original decision (never
+break every tool in an un-indexed directory) survives intact — `session_list`,
+`session_search` and `session_handoff` still work there.
+
+Sessions with a NULL `project_id` were, and remain, allowed. They belong to no
+project, so refusing them would protect nobody, and the resolved-scope path has
+always let them through — keeping the two paths symmetric.
+
+The alternative considered and rejected: fail closed on **all** tools under the
+fallback. It is more uniform, but it breaks legitimate, non-disclosing work
+(listing or handing off from an un-indexed worktree) for no security gain, and a
+tool that refuses everything in a state the user cannot diagnose from the
+response invites disabling the plugin.
 
 ## Options Considered
 
@@ -92,6 +152,9 @@ tool argument.
 | An environment variable (`SESSION_MANAGER_CROSS_PROJECT=1`) | Trivial to implement, no parser | Per-process, not per-project; invisible in review; all-or-nothing, so `session_delete` rides along with `session_list` | Rejected |
 | One global boolean, no per-tool flags | Simplest possible mental model | Enabling a cross-project *search* would also enable cross-project *deletion*; the destructive tool needs its own opt-in | Rejected |
 | Keep everything unscoped (status quo) | No breaking change, no new code | Leaks other repositories' conversations into search results; leaves the destructive tool unguarded | Rejected |
+| Unresolvable current project: let every tool through (as first shipped) | Never breaks a tool in an un-indexed directory | The gate is bypassable by walking into the fallback; `session_delete` / `session_export` reach any project | **Rejected on review (finding H1)** |
+| Unresolvable current project: refuse every tool | One rule, no exceptions | Breaks listing and handoff in an un-indexed worktree, which disclose nothing; pushes users to disable the plugin | Rejected |
+| Unresolvable current project: hybrid — aggregates continue (stamped `unscoped`), `sessionId`-scoped tools fail closed | Refuses exactly where another project's data is reached; keeps the availability the fallback existed for; the marker makes the state visible in the response | Two behaviours to document per tool class | **Chosen (amendment)** |
 
 ## Research
 
@@ -120,7 +183,14 @@ tool argument.
   session belonging to another project, with a message naming that project and
   both switches.
 - The destructive tool is now guarded twice over: `crossProject.tools.session_delete`
-  for reach, and its own `force: true` for intent.
+  for reach, and its own `force: true` for intent. Under the unscoped fallback the
+  reach check refuses **before** the `force` check, so `force: true` cannot reach
+  a foreign session there.
+- **Breaking (amendment):** in a directory whose project cannot be resolved, the
+  six `sessionId`-scoped tools now refuse sessions they used to serve. The way
+  forward is to run from an indexed project directory, or to pass `projectId`
+  with both switches on. `session_list`, `session_search` and `session_handoff`
+  are unchanged there, except that their response now carries `unscoped: true`.
 - **Accepted residual risk (existence oracle):** the `sessionId`-scoped tools call
   `getSession()` *before* the scope check, so `Session not found: <id>` versus the
   mismatch message reveals whether an id exists in some other project, and the

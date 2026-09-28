@@ -98,7 +98,10 @@ describe("session_handoff (unscoped fixture)", () => {
     JSON.parse(await runRaw(args));
 
   beforeAll(async () => {
-    fixture = await createFixture();
+    // Deliberately unregistered: the current project is unresolvable. Handoff
+    // reads no existing session, so there is nothing to fail closed on — it
+    // creates in the current directory and marks the response `unscoped`.
+    fixture = await createFixture({ registerProject: false });
   });
 
   afterAll(() => {
@@ -275,7 +278,8 @@ describe("session_handoff (unscoped fixture)", () => {
       const output = await run({ title: "Keys", prompt: "p" });
 
       // No `projectId`: this fixture's directory matches no project row, so
-      // the scope is the unscoped fallback (`projectId: null`).
+      // the scope is the unscoped fallback (`projectId: null`) — reported as
+      // `unscoped: true` instead.
       expect(Object.keys(output).sort()).toEqual([
         "baseBranch",
         "draft",
@@ -283,7 +287,9 @@ describe("session_handoff (unscoped fixture)", () => {
         "message",
         "sessionId",
         "title",
+        "unscoped",
       ]);
+      expect(output.unscoped).toBe(true);
       expect(output.instruction).toBe("STOP NOW");
       expect(output.message).toContain(CREATED_SESSION_ID);
     });
@@ -504,6 +510,8 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     const output = await run({ title: "t", prompt: "p" });
 
     expect(output.projectId).toBe(PROJECTS.main);
+    // The scope resolved, so the response carries no `unscoped` marker.
+    expect(output.unscoped).toBeUndefined();
     expect(fixture.created).toEqual([
       { body: { title: "t" }, query: { directory: fixture.directory } },
     ]);

@@ -41,7 +41,7 @@ explicit opt-in, per tool**:
 | Selecting another project | The optional `projectId` argument on 9 tools |
 | Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>` in `session-manager.jsonc`; both default to `false` |
 | Refusal | Fail-closed, with a message naming the project and both switches to flip |
-| Unresolvable current project | Falls back to unscoped behaviour with a warning — never a hard failure |
+| Unresolvable current project | Warns, then splits: `session_list` / `session_search` / `session_handoff` still run and mark the response `unscoped: true`; the `sessionId`-scoped tools fail closed, since no project can be proven to be the current one. The fallback is not a permission — see [ADR-0004](adr/0004_cross_project_permission_model.md#correction--the-fallback-was-fail-open-2026-09-28) |
 
 So `session_search` no longer leaks another repo's conversations by accident,
 and `session_delete` cannot reach outside the current project unless you turned

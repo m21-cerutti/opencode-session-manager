@@ -25,19 +25,25 @@ import { createFixture, PROJECTS, SESSIONS, toolContext, type Fixture } from "./
 const PAGER = "ses_pager";
 const PAGER_TEXTS = ["M0-first", "M1-second", "M2-third", "M3-fourth", "M4-last"] as const;
 
+/**
+ * A message-less session in the CURRENT project. `SESSIONS.gamma` is also
+ * empty but belongs to another project, so it cannot serve the "no messages"
+ * case without also testing the scope guard.
+ */
+const EMPTY = "ses_empty_current";
+
 function seedPagerSession(dbPath: string): void {
   const handle = new Database(dbPath);
   try {
-    handle
-      .prepare(
-        `INSERT INTO session (id, parent_id, project_id, workspace_id, title,
-                              time_created, time_updated, time_archived, cost,
-                              tokens_input, tokens_output, tokens_reasoning,
-                              tokens_cache_read, tokens_cache_write)
-         VALUES (?, NULL, ?, NULL, 'Pagination fixture', 0, 0, NULL,
-                 0, 0, 0, 0, 0, 0)`
-      )
-      .run(PAGER, PROJECTS.main);
+    const insertSession = handle.prepare(
+      `INSERT INTO session (id, parent_id, project_id, workspace_id, title,
+                            time_created, time_updated, time_archived, cost,
+                            tokens_input, tokens_output, tokens_reasoning,
+                            tokens_cache_read, tokens_cache_write)
+       VALUES (?, NULL, ?, NULL, ?, 0, 0, NULL, 0, 0, 0, 0, 0, 0)`
+    );
+    insertSession.run(PAGER, PROJECTS.main, "Pagination fixture");
+    insertSession.run(EMPTY, PROJECTS.main, "Empty session");
 
     const insertMessage = handle.prepare(
       `INSERT INTO message (id, session_id, time_created, time_updated, data)
@@ -194,7 +200,7 @@ describe("session_read_transcript pagination", () => {
     });
 
     it("reports totalMessages 0 for a session with no messages", async () => {
-      const output = await read({ sessionId: SESSIONS.gamma, offset: 0, limit: 5 });
+      const output = await read({ sessionId: EMPTY, offset: 0, limit: 5 });
 
       expect(output.success).toBe(true);
       expect(output.totalMessages).toBe(0);

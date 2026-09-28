@@ -3,10 +3,18 @@
  *
  * Replaces the former placeholder suite: the tool is now loaded from the
  * plugin itself and executed against a seeded fixture DB.
+ *
+ * This fixture deliberately does NOT register its directory as a project: the
+ * unscoped fallback is what gives `session_list` the whole-database view these
+ * listing/sorting/pagination assertions need. `session_list` keeps that
+ * fallback by design (it only widens visibility) — the `sessionId`-scoped tools
+ * do not, which is why the two archive calls below go through the runtime
+ * helper instead of `session_archive`.
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 
+import { archiveSession, unarchiveSession } from "../../src/runtime/archive";
 import { __setDb } from "../../src/runtime/db";
 import {
   createFailingDb,
@@ -49,7 +57,7 @@ describe("session_list tool", () => {
     JSON.parse(await tool.execute(listArgs(overrides), toolContext())) as ListOutput;
 
   beforeAll(async () => {
-    fixture = await createFixture();
+    fixture = await createFixture({ registerProject: false });
     tool = fixture.tools.session_list;
   });
 
@@ -126,18 +134,16 @@ describe("session_list tool", () => {
   });
 
   describe("plugin-archived sessions", () => {
-    beforeAll(async () => {
-      await fixture.tools.session_archive.execute(
-        { sessionId: SESSIONS.beta, reason: "list filter test" },
-        toolContext()
-      );
+    // Straight at the archive index: `session_archive` is a sessionId-scoped
+    // tool, so it (correctly) refuses to act while the current project is
+    // unresolvable. What is under test here is how session_list READS the
+    // index, not how the entry got there.
+    beforeAll(() => {
+      archiveSession(SESSIONS.beta, "list filter test");
     });
 
-    afterAll(async () => {
-      await fixture.tools.session_unarchive.execute(
-        { sessionId: SESSIONS.beta },
-        toolContext()
-      );
+    afterAll(() => {
+      unarchiveSession(SESSIONS.beta);
     });
 
     it("counts index-archived sessions as archived", async () => {

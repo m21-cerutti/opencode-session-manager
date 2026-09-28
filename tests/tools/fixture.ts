@@ -162,10 +162,14 @@ export interface FixtureOptions {
    * Register the fixture directory as `prj_main`'s `worktree`, so the plugin's
    * "current project" resolves to `PROJECTS.main`.
    *
-   * Default `false`: the fixture directory matches no project row, the current
-   * project is unresolvable, and every tool takes the documented UNSCOPED
-   * fallback — which is exactly the pre-scoping behaviour the older suites
-   * assert.
+   * Default `true` — normal operation, the scope every tool is designed for.
+   *
+   * Pass `false` to get the UNSCOPED FALLBACK: the fixture directory matches no
+   * project row and the current project is unresolvable. That state is NOT a
+   * permission — `session_list` / `session_search` / `session_handoff` still run
+   * (and stamp `unscoped: true`), while every `sessionId`-scoped tool refuses
+   * any session that names an owning project. Only opt in when the fallback
+   * itself is what the suite is testing.
    */
   registerProject?: boolean;
   /**
@@ -408,7 +412,7 @@ export function asSqlDatabase(handle: Database.Database, path: string): SqlDatab
  * Call `cleanup()` in `afterAll`.
  */
 export async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
-  const { registerProject = false, settings } = options;
+  const { registerProject = true, settings } = options;
 
   const directory = mkdtempSync(join(tmpdir(), "session-manager-tools-"));
   const dbPath = join(directory, "fixture.db");

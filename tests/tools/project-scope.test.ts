@@ -15,6 +15,10 @@
  * fixture redirects HOME/USERPROFILE — see fixture.ts).
  */
 
+import Database from "better-sqlite3";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { checkSessionInScope, resolveProjectScope } from "../../src/plugin/index";
@@ -22,6 +26,7 @@ import { crossProjectDeniedMessage } from "../../src/runtime/settings";
 import type { Session } from "../../src/runtime/types";
 import {
   createFixture,
+  PROJECT_PATHS,
   PROJECTS,
   SESSIONS,
   TITLES,
@@ -58,6 +63,37 @@ function session(id: string, projectId?: string): Session {
 }
 
 const UNKNOWN_PROJECT = "prj_does_not_exist";
+
+/** A session whose `project_id` is NULL — no project owns it. */
+const ORPHAN = "ses_orphan";
+
+/**
+ * Add a session with `project_id IS NULL` through a second connection on the
+ * fixture DB (the injected handle reads the same file). The seeded fixture has
+ * no such row, and it is the one session the fail-closed guard must let
+ * through: unattributable data cannot belong to "another project".
+ */
+function seedOrphanSession(dbPath: string, id: string): void {
+  const handle = new Database(dbPath);
+  try {
+    handle
+      .prepare(
+        `INSERT INTO session (id, parent_id, project_id, workspace_id, title,
+                              time_created, time_updated, time_archived, cost,
+                              tokens_input, tokens_output, tokens_reasoning,
+                              tokens_cache_read, tokens_cache_write)
+         VALUES (?, NULL, NULL, NULL, 'Orphan session', 0, 0, NULL, 0, 0, 0, 0, 0, 0)`
+      )
+      .run(id);
+  } finally {
+    handle.close();
+  }
+}
+
+/** `<project>/.opencode/exports` — `session_export`'s default target. */
+function defaultExportDir(projectDirectory: string): string {
+  return join(projectDirectory, ".opencode", "exports");
+}
 
 // ---------------------------------------------------------------------------
 // A — current project resolvable, cross-project at its defaults (denied)
@@ -165,6 +201,12 @@ describe("project scoping (defaults: cross-project denied)", () => {
       expect(output.sessions.map((s: any) => s.id)).not.toContain(SESSIONS.gamma);
     });
 
+    it("does not flag `unscoped` when the scope resolved", async () => {
+      const output = await run("session_list", listArgs());
+
+      expect(output.unscoped).toBeUndefined();
+    });
+
     it("refuses a foreign projectId", async () => {
       const output = await run("session_list", listArgs({ projectId: PROJECTS.other }));
 
@@ -182,11 +224,12 @@ describe("project scoping (defaults: cross-project denied)", () => {
       expect(output.sessions).toEqual([]);
     });
 
-    it("still finds hits inside the current project", async () => {
+    it("still finds hits inside the current project, without the `unscoped` flag", async () => {
       const output = await run("session_search", searchArgs("Nightly"));
 
       expect(output.totalSessions).toBe(1);
       expect(output.sessions[0].id).toBe(SESSIONS.alpha);
+      expect(output.unscoped).toBeUndefined();
     });
 
     it("refuses a foreign projectId", async () => {
@@ -400,7 +443,9 @@ describe("project scoping (cross-project enabled for some tools)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// C — current project unresolvable: unscoped fallback, never a hard failure
+// C — current project unresolvable (finding H1): the fallback is NOT a
+//     permission. Aggregate tools stay unscoped and say so; every
+//     `sessionId`-scoped tool fails closed on an attributable session.
 // ---------------------------------------------------------------------------
 
 describe("project scoping (current project unresolvable)", () => {
@@ -412,16 +457,25 @@ describe("project scoping (current project unresolvable)", () => {
   ): Promise<Record<string, any>> =>
     JSON.parse(await fixture.tools[name].execute(args, toolContext()));
 
+  /** `<project>/.opencode/exports` — where a fallback export would land. */
+  const exportDir = (): string => join(fixture.directory, ".opencode", "exports");
+
   beforeAll(async () => {
     fixture = await createFixture({ registerProject: false });
+    // A session no project owns: `session.project_id IS NULL`.
+    seedOrphanSession(fixture.dbPath, ORPHAN);
   });
 
   afterAll(() => {
     fixture.cleanup();
   });
 
-  it("falls back to an unscoped result instead of failing", () => {
-    expect(resolveProjectScope("session_list")).toEqual({ ok: true, projectId: null });
+  it("falls back to an unscoped result, marked as such, instead of failing", () => {
+    expect(resolveProjectScope("session_list")).toEqual({
+      ok: true,
+      projectId: null,
+      unscoped: true,
+    });
   });
 
   it("logs a warning about the fallback", () => {
@@ -433,29 +487,158 @@ describe("project scoping (current project unresolvable)", () => {
     );
   });
 
-  it("does not block any session in the unscoped fallback", () => {
-    expect(
-      checkSessionInScope("session_export", session(SESSIONS.gamma, PROJECTS.other), {
-        projectId: null,
-      })
-    ).toBeNull();
-  });
+  describe("checkSessionInScope fails closed", () => {
+    it("refuses a session that names an owning project", () => {
+      const message = checkSessionInScope(
+        "session_export",
+        session(SESSIONS.gamma, PROJECTS.other),
+        { projectId: null }
+      );
 
-  it("session_list returns sessions from every project", async () => {
-    const output = await run("session_list", listArgs());
-
-    expect(output.total).toBe(4);
-    expect(output.sessions.map((s: any) => s.id)).toContain(SESSIONS.gamma);
-  });
-
-  it("session_export serves a session of any project", async () => {
-    const output = await run("session_export", {
-      sessionId: SESSIONS.gamma,
-      format: "json",
-      includeMetadata: true,
+      expect(message).not.toBeNull();
+      expect(message).toContain(SESSIONS.gamma);
+      expect(message).toContain(PROJECTS.other);
     });
 
-    expect(output.success).toBe(true);
+    it("refuses the current project's own sessions too — it cannot prove they are", () => {
+      // The whole point: under the fallback `prj_main` is no more provable than
+      // `prj_other`, so neither may pass.
+      expect(
+        checkSessionInScope("session_delete", session(SESSIONS.alpha, PROJECTS.main), {
+          projectId: null,
+        })
+      ).not.toBeNull();
+    });
+
+    it("blames the unresolvable directory, not a missing switch", () => {
+      const message = checkSessionInScope(
+        "session_export",
+        session(SESSIONS.gamma, PROJECTS.other),
+        { projectId: null }
+      );
+
+      expect(message).toContain("the current project could not be resolved from");
+      expect(message).toContain(fixture.directory);
+      // Both ways forward, in that order of preference.
+      expect(message).toContain("Run the tool from a directory OpenCode has indexed");
+      expect(message).toContain(`projectId: "${PROJECTS.other}"`);
+      expect(message).toContain("crossProject.enabled");
+      expect(message).toContain("crossProject.tools.session_export");
+      // NOT the ordinary cross-project mismatch text.
+      expect(message).not.toContain("not the resolved scope");
+    });
+
+    it("names the calling tool in the refusal", () => {
+      const message = checkSessionInScope(
+        "session_analyze",
+        session(SESSIONS.gamma, PROJECTS.other),
+        { projectId: null }
+      );
+
+      expect(message).toContain("Refusing session_analyze on session");
+      expect(message).toContain("crossProject.tools.session_analyze");
+    });
+
+    it("still passes a session with no project_id: nobody's data to leak", () => {
+      expect(
+        checkSessionInScope("session_export", session(ORPHAN, undefined), {
+          projectId: null,
+        })
+      ).toBeNull();
+    });
+  });
+
+  describe("aggregate tools keep the fallback, stamped", () => {
+    it("session_list returns sessions from every project and flags `unscoped`", async () => {
+      const output = await run("session_list", listArgs());
+
+      expect(output.error).toBeUndefined();
+      expect(output.unscoped).toBe(true);
+      // 4 seeded + the orphan added by this suite.
+      expect(output.total).toBe(5);
+      expect(output.sessions.map((s: any) => s.id)).toContain(SESSIONS.gamma);
+    });
+
+    it("session_search searches every project and flags `unscoped`", async () => {
+      const output = await run("session_search", searchArgs("research"));
+
+      expect(output.unscoped).toBe(true);
+      expect(output.sessions.map((s: any) => s.id)).toEqual([SESSIONS.gamma]);
+    });
+
+    it("session_handoff still creates in the current directory, flagged `unscoped`", async () => {
+      const output = await run("session_handoff", { title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.unscoped).toBe(true);
+      // No project id could be resolved, so none is reported.
+      expect(output.projectId).toBeUndefined();
+      expect(fixture.created.at(-1)?.query?.directory).toBe(fixture.directory);
+    });
+  });
+
+  describe("sessionId-scoped tools fail closed", () => {
+    it("session_export refuses a foreign session, writes no file, creates no directory", async () => {
+      const output = await run("session_export", {
+        sessionId: SESSIONS.gamma,
+        format: "json",
+        includeMetadata: true,
+      });
+
+      expect(output.success).toBe(false);
+      expect(output.error).toContain("the current project could not be resolved from");
+      expect(output.path).toBeUndefined();
+      expect(output.content).toBeUndefined();
+      expect(existsSync(exportDir())).toBe(false);
+      expect(existsSync(defaultExportDir(PROJECT_PATHS.other))).toBe(false);
+    });
+
+    it("session_delete refuses a foreign session and never reaches the SDK", async () => {
+      const output = await run("session_delete", {
+        sessionId: SESSIONS.gamma,
+        force: true,
+      });
+
+      expect(output.success).toBe(false);
+      expect(output.error).toContain("Refusing session_delete on session");
+      expect(output.error).toContain("the current project could not be resolved from");
+      expect(fixture.deleted).toEqual([]);
+    });
+
+    it("session_delete refuses BEFORE the force check, so force:true is irrelevant", async () => {
+      const unforced = await run("session_delete", { sessionId: SESSIONS.gamma });
+
+      expect(unforced.success).toBe(false);
+      expect(unforced.error).toContain("the current project could not be resolved from");
+      expect(unforced.error).not.toContain("force:true");
+      expect(fixture.deleted).toEqual([]);
+    });
+
+    it("refuses every read-only sessionId-scoped tool as well", async () => {
+      for (const tool of [
+        "session_analyze",
+        "session_read_transcript",
+        "session_archive",
+        "session_unarchive",
+      ]) {
+        const output = await run(tool, { sessionId: SESSIONS.gamma });
+
+        expect(output.success, tool).toBe(false);
+        expect(output.error, tool).toContain(`Refusing ${tool} on session`);
+        expect(output.transcript, tool).toBeUndefined();
+      }
+      // Nothing was archived either: the index file was never created.
+      expect(
+        existsSync(join(fixture.directory, ".opencode", "session-archive.json"))
+      ).toBe(false);
+    });
+
+    it("still serves a session with no project_id", async () => {
+      const output = await run("session_read_transcript", { sessionId: ORPHAN });
+
+      expect(output.success).toBe(true);
+      expect(output.totalMessages).toBe(0);
+    });
   });
 
   it("still denies an explicit foreign projectId", async () => {

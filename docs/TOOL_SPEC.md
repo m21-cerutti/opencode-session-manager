@@ -64,11 +64,44 @@ Nine tools (`session_list`, `session_search`, `session_handoff`,
 `session_get_current_id` and `session_list_projects` take no `projectId`:
 the first is context-only, the second is cross-project by definition.
 
-**Unscoped fallback.** If the current project cannot be resolved — the
-directory is not indexed by OpenCode yet, or the `project` lookup fails — the
-plugin logs a warning and falls back to today's **unscoped** behaviour
-(`projectId: null`, no filter) instead of failing the call. An explicit foreign
-`projectId` is still gated in that state.
+### Unresolvable current project — the fallback is not a permission
+
+If the current project cannot be resolved — the directory is not indexed by
+OpenCode yet, a symlinked or UNC path does not match `project.worktree`, a stale
+`project` row, or the lookup itself fails — `resolveProjectScope` logs a warning
+and returns the **unscoped fallback** (`projectId: null`) instead of failing
+every call. That state is inducible, so what each tool class does with it
+differs:
+
+| Tool class | Behaviour under the fallback |
+| --- | --- |
+| `session_list`, `session_search` | Still run, unfiltered (every project). The response carries `"unscoped": true`. Wider visibility, no foreign write and no foreign session content by id. |
+| `session_handoff` | Still runs. It reads no existing session, and without `projectId` it creates in the **current** directory, so there is nothing to refuse. The response carries `"unscoped": true`, and `projectId` is omitted. |
+| `session_archive`, `session_unarchive`, `session_export`, `session_analyze`, `session_read_transcript`, `session_delete` | **Fail closed.** Any session that names an owning project is refused, including sessions of what *would* be the current project — under the fallback that ownership cannot be proven either way. |
+| `session_list_projects` | Unaffected: it never had a current-project default and is fully gated on both switches. |
+
+A session whose `project_id` is NULL is **not** refused, under any scope: it is
+not attributable to a project, so it cannot be another project's data.
+
+An explicit foreign `projectId` is still gated in this state — and it is the way
+out of it, when both switches for that tool are on.
+
+The refusal message (returned as `{ success: false, error: … }`) is:
+
+```
+Refusing <tool> on session <sessionId>: the current project could not be resolved
+from <directory>, so this session's owning project <sessionProjectId> cannot be
+confirmed as the current one. Run the tool from a directory OpenCode has indexed
+as a project, or target the session explicitly with projectId: "<sessionProjectId>"
+— that is a cross-project call and needs crossProject.enabled plus
+crossProject.tools.<tool> in .opencode/session-manager.jsonc.
+```
+
+**The `unscoped` response field.** Emitted as `"unscoped": true` by
+`session_list`, `session_search` and `session_handoff`, **only** in this state.
+When the current project resolves, the key is absent (never `false`). It is a
+diagnostic, not data: a caller that sees it is looking at unfiltered results and
+should expect every `sessionId`-scoped tool to refuse.
 
 ### Behaviour change 1 — `session_list` / `session_search` default to the current project
 
@@ -92,8 +125,9 @@ Session <sessionId> belongs to project <sessionProjectId>, not the resolved scop
 ```
 
 It is returned as `{ success: false, error: … }`, like every other failure of
-those tools. Two cases never block: the unscoped fallback (`projectId: null`),
-and a session whose own `project_id` is NULL in the database.
+those tools. One case never blocks: a session whose own `project_id` is NULL in
+the database. The unscoped fallback does **not** pass — it refuses with its own
+message, see [Unresolvable current project](#unresolvable-current-project--the-fallback-is-not-a-permission).
 
 `session_handoff` is scoped the same way, but has no session to check: with an
 allowed `projectId` it creates the new session **in that project's `worktree`
@@ -140,7 +174,10 @@ is present).
     }
   ],
   "total": 2781,                       // total matching rows, before limit/offset
-  "truncated": true                    // offset + limit < total
+  "truncated": true,                   // offset + limit < total
+  "unscoped": true                     // present ONLY when the current project
+                                       // could not be resolved: no project
+                                       // filter was applied at all
 }
 ```
 
@@ -188,7 +225,9 @@ is present).
     }
   ],
   "totalSessions": 1,
-  "query": "sqlite"
+  "query": "sqlite",
+  "unscoped": true             // present ONLY when the current project could
+                               // not be resolved: every project was searched
 }
 ```
 
@@ -290,12 +329,15 @@ worktree, not a linked one.
   "draft": "Complete the authentication refactor in @src/auth/login.ts\n\nBase branch: main",
   "title": "Auth refactor",           // echo of the `title` arg
   "baseBranch": "main",               // string, or null when none resolved
-  "projectId": "prj_abc"              // present only when a project scope resolved
+  "projectId": "prj_abc",             // present only when a project scope resolved
+  "unscoped": true                    // the mutually exclusive other case: the
+                                      // current project could not be resolved
 }
 ```
 
-`projectId` is omitted from the response in the unscoped fallback (the current
-project could not be resolved — see [The `projectId` argument](#the-projectid-argument)).
+`projectId` is omitted from the response in the unscoped fallback, which reports
+`unscoped: true` instead — the session is then created in the current directory
+(see [Unresolvable current project](#unresolvable-current-project--the-fallback-is-not-a-permission)).
 Errors return `{ error }` and nothing else.
 
 **Behaviour:**
@@ -720,6 +762,7 @@ messages:
 | `Session creation rejected by OpenCode: <message>` / `OpenCode did not return a new session id`                 | `session_handoff`'s `session.create` failed |
 | `SDK client unavailable: the plugin was not initialised`                                                        | `session_delete` / `session_handoff` with no SDK client captured at init |
 | `Session <id> belongs to project <a>, not the resolved scope <b>. …`                                            | A `sessionId`-scoped tool got a session from another project |
+| `Refusing <tool> on session <id>: the current project could not be resolved from <directory>, …`                | A `sessionId`-scoped tool ran while the current project was unresolvable — it fails closed on any session that names an owning project |
 | `Branch "<branch>" does not exist in <directory>`                                                               | `session_handoff` with a `baseBranch` that is not a local branch |
 | `Cannot validate baseBranch "<branch>": <directory> is not a git repository, or git is not installed`            | `session_handoff` with a `baseBranch` in a non-repo directory, or without git |
 

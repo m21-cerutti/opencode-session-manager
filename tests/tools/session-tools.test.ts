@@ -5,11 +5,15 @@
  * scoping rules have theirs (project-scope.test.ts). Together the three files
  * cover all 11 tools. No test touches the real opencode.db.
  *
- * This fixture does NOT register its directory as a project, so the current
- * project is unresolvable and every tool takes the unscoped fallback — the
- * behaviour these pre-scoping assertions were written against.
+ * This fixture registers its directory as `PROJECTS.main` (the `createFixture`
+ * default), so the current project resolves and the `sessionId`-scoped tools
+ * run their normal in-scope path. Every session used here therefore belongs to
+ * `PROJECTS.main` — including `DELTA`, seeded below as the in-project stand-in
+ * for the empty, OpenCode-archived `SESSIONS.gamma` (which belongs to another
+ * project and is refused, as project-scope.test.ts asserts).
  */
 
+import Database from "better-sqlite3";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -21,6 +25,7 @@ import {
   createFailingDb,
   createFixture,
   CREATED_SESSION_ID,
+  PROJECTS,
   SESSIONS,
   TITLES,
   toolContext,
@@ -28,6 +33,28 @@ import {
 } from "./fixture";
 
 const UNKNOWN = "ses_does_not_exist";
+
+/** Empty and archived by OpenCode itself, but in the CURRENT project. */
+const DELTA = "ses_delta";
+
+/** Add DELTA through a second connection; the injected handle reads the file. */
+function seedDelta(dbPath: string): void {
+  const handle = new Database(dbPath);
+  try {
+    handle
+      .prepare(
+        `INSERT INTO session (id, parent_id, project_id, workspace_id, title,
+                              time_created, time_updated, time_archived, cost,
+                              tokens_input, tokens_output, tokens_reasoning,
+                              tokens_cache_read, tokens_cache_write)
+         VALUES (?, NULL, ?, NULL, 'Empty archived session', 1, 2, 3,
+                 NULL, NULL, NULL, NULL, NULL, NULL)`
+      )
+      .run(DELTA, PROJECTS.main);
+  } finally {
+    handle.close();
+  }
+}
 
 describe("plugin tools", () => {
   let fixture: Fixture;
@@ -46,6 +73,7 @@ describe("plugin tools", () => {
 
   beforeAll(async () => {
     fixture = await createFixture();
+    seedDelta(fixture.dbPath);
   });
 
   afterAll(() => {
@@ -191,7 +219,7 @@ describe("plugin tools", () => {
     });
 
     it("refuses a session OpenCode already archived", async () => {
-      const output = await run("session_archive", { sessionId: SESSIONS.gamma });
+      const output = await run("session_archive", { sessionId: DELTA });
 
       expect(output.success).toBe(false);
       expect(output.error).toContain("already archived by OpenCode");
@@ -244,7 +272,7 @@ describe("plugin tools", () => {
     });
 
     it("cannot unarchive what OpenCode archived", async () => {
-      const output = await run("session_unarchive", { sessionId: SESSIONS.gamma });
+      const output = await run("session_unarchive", { sessionId: DELTA });
 
       expect(output.success).toBe(false);
       expect(output.error).toContain("archived by OpenCode");
@@ -301,7 +329,7 @@ describe("plugin tools", () => {
     });
 
     it("exports an empty session", async () => {
-      const output = await exportSession(SESSIONS.gamma, { format: "json" });
+      const output = await exportSession(DELTA, { format: "json" });
 
       expect(output.success).toBe(true);
       expect(JSON.parse(output.content).messages).toEqual([]);
@@ -349,7 +377,7 @@ describe("plugin tools", () => {
     });
 
     it("handles a session with no messages", async () => {
-      const output = await run("session_analyze", { sessionId: SESSIONS.gamma });
+      const output = await run("session_analyze", { sessionId: DELTA });
 
       expect(output.success).toBe(true);
       expect(output.toolCalls).toBe(0);
@@ -392,7 +420,7 @@ describe("plugin tools", () => {
 
     it("returns an empty transcript for a session with no messages", async () => {
       const output = await run("session_read_transcript", {
-        sessionId: SESSIONS.gamma,
+        sessionId: DELTA,
       });
 
       expect(output.success).toBe(true);

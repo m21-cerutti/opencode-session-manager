@@ -168,6 +168,10 @@ const session_list = tool({
           })),
           total,
           truncated: args.offset + args.limit < total,
+          // The current project could not be resolved, so this list spans
+          // EVERY project. Aggregate tools keep that fallback (a visibility
+          // annoyance, not a breach) but say so — see ADR-0004.
+          ...(scope.unscoped === true ? { unscoped: true } : {}),
         },
         null,
         2
@@ -249,6 +253,8 @@ const session_search = tool({
           })),
           totalSessions: sessions.length,
           query: args.query,
+          // As in session_list: results span every project, and say so.
+          ...(scope.unscoped === true ? { unscoped: true } : {}),
         },
         null,
         2
@@ -379,6 +385,10 @@ const session_handoff = tool({
           title: args.title,
           baseBranch: resolvedBaseBranch,
           ...(scope.projectId !== null ? { projectId: scope.projectId } : {}),
+          // Nothing to fail closed on here (handoff reads no existing session,
+          // and without an explicit projectId it creates in the CURRENT
+          // directory), but the caller still learns the project is unknown.
+          ...(scope.unscoped === true ? { unscoped: true } : {}),
         },
         null,
         2
@@ -878,7 +888,7 @@ function setSessionClient(client: SessionClient | null): void {
 let projectDirectory: string | null = null;
 
 export type ProjectScopeResult =
-  | { ok: true; projectId: string | null }
+  | { ok: true; projectId: string | null; unscoped?: true }
   | { ok: false; error: string };
 
 /**
@@ -886,9 +896,12 @@ export type ProjectScopeResult =
  *
  * - No `requestedProjectId`: scope to the current project (the directory the
  *   plugin was loaded in). If the current project can't be resolved (not
- *   indexed by OpenCode yet, unusual directory, DB error, ...), fall back to
- *   today's unscoped behaviour (`projectId: null`) instead of failing the
- *   tool, and log a warning.
+ *   indexed by OpenCode yet, unusual directory, DB error, ...), return the
+ *   unscoped fallback (`projectId: null`, `unscoped: true`) instead of failing
+ *   the tool, and log a warning. `unscoped: true` is the marker every caller
+ *   must react to: the aggregate tools (`session_list`, `session_search`) and
+ *   `session_handoff` stamp it on their response, and `checkSessionInScope`
+ *   FAILS CLOSED on it — the fallback is not a permission (see ADR-0004).
  * - `requestedProjectId` equal to the current project: always allowed.
  * - `requestedProjectId` different from the current project: allowed only
  *   when `isCrossProjectAllowed(toolName, ...)` — i.e. the tool's
@@ -921,6 +934,7 @@ export function resolveProjectScope(
         tool: toolName,
         directory: projectDirectory,
       });
+      return { ok: true, projectId: null, unscoped: true };
     }
     return { ok: true, projectId: currentProjectId };
   }
@@ -970,10 +984,41 @@ function sessionProjectMismatchMessage(
 }
 
 /**
+ * Clear, actionable message for a `sessionId`-scoped tool called while the
+ * current project could not be resolved (the unscoped fallback). Deliberately
+ * different from `sessionProjectMismatchMessage`: the cause is the unresolvable
+ * directory, not a missing switch, so the message leads with that and offers
+ * both ways forward.
+ */
+function unresolvedProjectRefusalMessage(
+  toolName: string,
+  sessionId: string,
+  sessionProjectId: string,
+  directory: string | null
+): string {
+  return (
+    `Refusing ${toolName} on session ${sessionId}: the current project could not be resolved ` +
+    `from ${directory ?? "(unknown directory)"}, so this session's owning project ` +
+    `${sessionProjectId} cannot be confirmed as the current one. Run the tool from a directory ` +
+    `OpenCode has indexed as a project, or target the session explicitly with ` +
+    `projectId: "${sessionProjectId}" — that is a cross-project call and needs ` +
+    `crossProject.enabled plus crossProject.tools.${toolName} in ` +
+    `.opencode/session-manager.jsonc.`
+  );
+}
+
+/**
  * Fail-closed guard for `sessionId`-scoped tools: refuses when the loaded
- * session belongs to a different project than the resolved scope. A `null`
- * scope (unscoped fallback) or an unknown `session.projectId` never blocks —
- * only a known, different project id does.
+ * session cannot be proven to belong to the resolved scope.
+ *
+ * Three cases:
+ * - Scope resolved, session's project differs -> refuse (mismatch message).
+ * - Scope UNRESOLVED (`projectId: null`, the unscoped fallback) and the session
+ *   names an owning project -> refuse. The fallback is inducible (un-indexed
+ *   worktree, symlinked or UNC path, stale `project` row), so treating it as
+ *   permission would let any project's session through with neither switch set.
+ * - Session with no `project_id` at all -> never blocks, under any scope: it is
+ *   not attributable to a project, so it cannot be "another project's" data.
  *
  * Exported for the same reason as `resolveProjectScope` (unit tests).
  */
@@ -982,10 +1027,18 @@ export function checkSessionInScope(
   session: Session,
   scope: { projectId: string | null }
 ): string | null {
-  if (scope.projectId === null) {
+  if (session.projectId === undefined) {
     return null;
   }
-  if (session.projectId === undefined || session.projectId === scope.projectId) {
+  if (scope.projectId === null) {
+    return unresolvedProjectRefusalMessage(
+      toolName,
+      session.id,
+      session.projectId,
+      projectDirectory
+    );
+  }
+  if (session.projectId === scope.projectId) {
     return null;
   }
   return sessionProjectMismatchMessage(toolName, session.id, session.projectId, scope.projectId);
