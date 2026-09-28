@@ -149,9 +149,11 @@ function seedDatedSessions(dbPath: string): void {
 function invalidBoundaryMessage(argName: string, value: string): string {
   return (
     `Invalid ${argName} "${value}": expected an ISO 8601 date or date-time string ` +
-    `(e.g. "2026-09-01", "2026-09-01T10:00:00Z" or "2026-09-01T10:00:00+02:00"). ` +
-    `The date and the time must be separated by "T", never a space, and a value ` +
-    `with no timezone designator is read as UTC.`
+    `naming a REAL calendar date (e.g. "2026-09-01", "2026-09-01T10:00:00Z" or ` +
+    `"2026-09-01T10:00:00+02:00"). The date and the time must be separated by "T", ` +
+    `never a space, a value with no timezone designator is read as UTC, and an ` +
+    `out-of-range calendar date such as "2026-02-30" or "2026-04-31" is rejected, ` +
+    `never rolled into the next month.`
   );
 }
 
@@ -168,6 +170,14 @@ const REJECTED_VALUES = [
   "01-09-2026",
   // ISO 8601 "basic" offset (no colon) — not in the ECMA-262 format either.
   "2026-09-01T10:00:00+0200",
+  // GAP B: shape-valid, range-invalid. Date.parse silently rolls these into
+  // the next month instead of failing — see parseDateBoundary rule 3.
+  "2026-02-30",
+  "2026-04-31",
+  // 2026 is NOT a leap year; Feb 29 rolls into March 1.
+  "2026-02-29",
+  // June has 30 days.
+  "2026-06-31",
 ];
 
 // ---------------------------------------------------------------------------
@@ -243,6 +253,18 @@ describe("parseDateBoundary", () => {
     it("accepts fractional seconds", () => {
       expect(parseDateBoundary("createdAfter", "2026-09-01T10:00:00.123Z")).toBe(
         Date.UTC(2026, 8, 1, 10, 0, 0) + 123
+      );
+    });
+
+    it("accepts a real leap day (2024-02-29) and resolves to the right instant", () => {
+      expect(parseDateBoundary("createdAfter", "2024-02-29")).toBe(Date.UTC(2024, 1, 29, 0, 0, 0));
+    });
+
+    it("an offset that shifts the instant onto a DIFFERENT UTC calendar day is still accepted", () => {
+      // The calendar-date check validates "2026-02-15" as WRITTEN, not the
+      // instant the offset resolves to (2026-02-14T23:00:00Z).
+      expect(parseDateBoundary("createdAfter", "2026-02-15T01:00:00+02:00")).toBe(
+        Date.UTC(2026, 1, 14, 23, 0, 0)
       );
     });
 
@@ -747,6 +769,21 @@ describe("date-range filtering", () => {
       }
     });
 
+    it("rejects an out-of-range calendar date before running ANY query", async () => {
+      __setDb(createFailingDb("QUERY-SHOULD-NOT-HAVE-RUN"));
+
+      try {
+        const output = await list({ createdAfter: "2026-02-30" });
+
+        expect(output.error).toBe(invalidBoundaryMessage("createdAfter", "2026-02-30"));
+        expect(output.error).not.toContain("QUERY-SHOULD-NOT-HAVE-RUN");
+        expect(output.sessions).toEqual([]);
+        expect(output.total).toBe(0);
+      } finally {
+        __setDb(fixture.db);
+      }
+    });
+
     it("recovers on the next valid call", async () => {
       const output = await list({ limit: 50, createdAfter: "2026-01-01" });
 
@@ -1022,6 +1059,20 @@ describe("date-range filtering", () => {
         expect(output.error).toBe(
           invalidBoundaryMessage("createdAfter", "2026-09-01 10:00:00")
         );
+        expect(output.error).not.toContain("QUERY-SHOULD-NOT-HAVE-RUN");
+        expect(output.sessions).toEqual([]);
+      } finally {
+        __setDb(fixture.db);
+      }
+    });
+
+    it("rejects an out-of-range calendar date before running ANY query", async () => {
+      __setDb(createFailingDb("QUERY-SHOULD-NOT-HAVE-RUN"));
+
+      try {
+        const output = await search({ createdAfter: "2026-04-31" });
+
+        expect(output.error).toBe(invalidBoundaryMessage("createdAfter", "2026-04-31"));
         expect(output.error).not.toContain("QUERY-SHOULD-NOT-HAVE-RUN");
         expect(output.sessions).toEqual([]);
       } finally {

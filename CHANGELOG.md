@@ -78,7 +78,9 @@ the prompt. Five of the seven commits change existing behaviour — read
     `T` separator (`"2026-09-01 10:00:00"`), `"2026/09/01"` and `"Sep 1 2026"`,
     all of which `Date.parse` would have read as **local** time — is rejected
     with `Invalid <arg> "<value>": expected an ISO 8601 date or date-time
-    string …`, raised before any query runs.
+    string …`, raised before any query runs. An out-of-range calendar date
+    (e.g. `"2026-02-30"`, `"2026-04-31"`) is rejected the same way instead of
+    being silently rolled into the next month.
   - An **inverted** range (`createdAfter` later than `createdBefore`) is not an
     error: it returns an empty result.
   - The bounds `AND` onto the existing project scope, `archived` filter and

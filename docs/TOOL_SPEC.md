@@ -214,7 +214,7 @@ four arguments with identical semantics.
 | Rule | Behaviour |
 | --- | --- |
 | **Inclusive** | `*After` is `>=`, `*Before` is `<=`. A session whose timestamp equals the bound is **returned**. |
-| **Accepted syntax** | ISO 8601 only: `YYYY-MM-DD`, optionally `T` + `HH:MM`, optional `:SS`, optional fractional seconds, optional `Z` / `z` / `±HH:MM`. |
+| **Accepted syntax** | ISO 8601 only: `YYYY-MM-DD`, optionally `T` + `HH:MM`, optional `:SS`, optional fractional seconds, optional `Z` / `z` / `±HH:MM`, and the `YYYY-MM-DD` must name a calendar date that exists (`"2026-02-30"` and `"2026-04-31"` are rejected, not rolled into the next month). |
 | **No timezone means UTC** | `"2026-09-01"` is `2026-09-01T00:00:00Z`, and `"2026-09-01T10:00:00"` is `2026-09-01T10:00:00Z`. The host's timezone never changes a result. |
 | **Explicit offsets are honoured** | `"2026-09-01T10:00:00+02:00"` is `08:00:00Z`, i.e. a genuinely different boundary from the bare form. |
 | **Space separator is REJECTED** | `"2026-09-01 10:00:00"` is an error, not a date. |
@@ -852,7 +852,7 @@ messages:
 | `OpenCode database not found. Tried: …`                                                                         | Every probe path missing; set `OPENCODE_DB` |
 | `OpenCode database schema at <path> is not compatible with this plugin (missing tables: …; missing columns: …)` | The drift guard fired at init               |
 | `Failed to <action>: <sqlite message>`                                                                          | Any query error, also logged at `error`     |
-| `Invalid <arg> "<value>": expected an ISO 8601 date or date-time string (e.g. "2026-09-01", "2026-09-01T10:00:00Z" or "2026-09-01T10:00:00+02:00"). The date and the time must be separated by "T", never a space, and a value with no timezone designator is read as UTC.` | A `createdAfter` / `createdBefore` / `updatedAfter` / `updatedBefore` value that is not strict ISO 8601 (`session_list`, `session_search`). Raised **before** any query — see [Date-range filtering](#date-range-filtering) |
+| `Invalid <arg> "<value>": expected an ISO 8601 date or date-time string naming a REAL calendar date (e.g. "2026-09-01", "2026-09-01T10:00:00Z" or "2026-09-01T10:00:00+02:00"). The date and the time must be separated by "T", never a space, a value with no timezone designator is read as UTC, and an out-of-range calendar date such as "2026-02-30" or "2026-04-31" is rejected, never rolled into the next month.` | A `createdAfter` / `createdBefore` / `updatedAfter` / `updatedBefore` value that is not strict ISO 8601, or whose calendar date does not exist (`session_list`, `session_search`). Raised **before** any query — see [Date-range filtering](#date-range-filtering) |
 | `Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and "crossProject.tools.<tool>" …`   | A foreign `projectId`, or `session_list_projects`, with the gate closed |
 | `Unknown project id: <id>`                                                                                      | Access granted, but no `project` row has that id |
 | `Failed to verify project id <id>: <message>`                                                                   | Access granted, but the `project` lookup itself failed |

@@ -140,7 +140,7 @@ const ISO_DATE_BOUNDARY =
  * already epoch ms — see module header).
  *
  * Timezone determinism is the whole point of this helper: the same argument
- * must select the same sessions on every machine. Two rules get it there.
+ * must select the same sessions on every machine. Three rules get it there.
  *
  * 1. **Non-ISO input is rejected, never repaired.** `Date.parse` only
  *    guarantees UTC-anchored behaviour for the ECMA-262 Date Time String
@@ -157,27 +157,54 @@ const ISO_DATE_BOUNDARY =
  *    offset (`"2026-09-01T10:00:00"`) as LOCAL, so a trailing `Z` is appended
  *    in that one case. Values that already carry `Z` / `z` / `±HH:MM` are
  *    passed through untouched, offset included.
+ * 3. **The calendar date must exist, not just look right.** `ISO_DATE_BOUNDARY`
+ *    only checks digit SHAPE, and `Date.parse` silently rolls an out-of-range
+ *    day into the next month (`"2026-02-30"` parses as `2026-03-02T00:00:00Z`)
+ *    instead of failing — the same "loud error beats a wrong-looking window"
+ *    problem as rule 1, one level down. The fix re-parses just the `YYYY-MM-DD`
+ *    prefix of the input as UTC midnight and requires the result's own
+ *    `YYYY-MM-DD` to round-trip back to that same prefix; a rollover changes
+ *    the prefix, so it is caught. This check is deliberately done on the
+ *    DATE PREFIX ALONE, never on the full parsed instant: a value carrying an
+ *    explicit offset (e.g. `"2026-02-15T01:00:00+02:00"`) legitimately
+ *    resolves to a different UTC calendar day (`2026-02-14T23:00:00Z`), and
+ *    checking the full instant would wrongly reject that — the prefix is the
+ *    calendar date the caller WROTE, independent of what the offset later
+ *    does to the instant.
  *
  * `argName` is used only to word the thrown error; callers (the tool layer)
  * pass the caller-facing arg name (`createdAfter`, `updatedBefore`, ...) so
  * the error names the exact offending argument.
  *
- * Throws on any unparsable `value`; never returns `NaN`.
+ * Throws on any unparsable `value` or nonexistent calendar date; never
+ * returns `NaN`.
  */
 export function parseDateBoundary(argName: string, value: string): number {
   const hasTime = value.includes("T");
   const hasDesignator = /(?:[Zz]|[+-]\d{2}:\d{2})$/.test(value);
+  const shapeOk = ISO_DATE_BOUNDARY.test(value);
 
-  const ms = ISO_DATE_BOUNDARY.test(value)
-    ? Date.parse(hasTime && !hasDesignator ? `${value}Z` : value)
-    : Number.NaN;
+  const ms = shapeOk ? Date.parse(hasTime && !hasDesignator ? `${value}Z` : value) : Number.NaN;
 
-  if (Number.isNaN(ms)) {
+  // Rule 3: the YYYY-MM-DD the caller wrote must survive a UTC-midnight
+  // round trip. Short-circuited behind `shapeOk && !Number.isNaN(ms)` so
+  // `datePrefix` is only ever built from digit-shape input that already
+  // parsed — `new Date(NaN).toISOString()` throws, and a garbage prefix like
+  // "not-a-dat" would parse to NaN here too, so this line never runs on it.
+  const datePrefix = value.slice(0, 10);
+  const validCalendarDate =
+    shapeOk &&
+    !Number.isNaN(ms) &&
+    new Date(Date.parse(`${datePrefix}T00:00:00Z`)).toISOString().startsWith(datePrefix);
+
+  if (!validCalendarDate) {
     throw new Error(
       `Invalid ${argName} "${value}": expected an ISO 8601 date or date-time string ` +
-        `(e.g. "2026-09-01", "2026-09-01T10:00:00Z" or "2026-09-01T10:00:00+02:00"). ` +
-        `The date and the time must be separated by "T", never a space, and a value ` +
-        `with no timezone designator is read as UTC.`
+        `naming a REAL calendar date (e.g. "2026-09-01", "2026-09-01T10:00:00Z" or ` +
+        `"2026-09-01T10:00:00+02:00"). The date and the time must be separated by "T", ` +
+        `never a space, a value with no timezone designator is read as UTC, and an ` +
+        `out-of-range calendar date such as "2026-02-30" or "2026-04-31" is rejected, ` +
+        `never rolled into the next month.`
     );
   }
   return ms;
