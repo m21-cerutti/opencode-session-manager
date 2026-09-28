@@ -256,7 +256,18 @@ Full argument tables, response shapes and exact error strings:
 ## Feature explanations
 
 ### Prepare session for later work
-Open a new session pre-loaded with a prompt draft + file references. Useful for: pausing work and resuming later with full context, handing off to a colleague.
+Open a new session pre-loaded with a prompt draft. Useful for: pausing work and resuming later with full context, handing off to a colleague.
+
+**In this plugin (`session_handoff`, Phase 4a):** you pass a `title` (the new
+session's name) and a `prompt`, and the prompt **is** the draft — reproduced
+verbatim, whitespace and markdown included, no generated template and no LLM
+summarisation. `@file` references go in the prompt itself (there is no separate
+`files` argument). The only text ever appended is one `Base branch: <branch>`
+line: either the `baseBranch` you pass (validated to already exist — never
+created, never checked out) or the branch currently checked out in the project's
+main worktree; outside a git repo or on a detached HEAD it is left out. The
+session is really created (empty, no forked history) but never sent: you review
+the draft and send it yourself.
 
 ### Read/search sessions
 Find sessions by keyword, date, role, or content. Useful for: locating a past conversation, reviewing what you did last week.

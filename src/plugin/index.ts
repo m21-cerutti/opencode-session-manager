@@ -31,6 +31,7 @@ import {
   listSessions,
 } from "../runtime/db";
 import { exportAsMarkdown, exportAsJSON, generateHandoffSummary } from "../runtime/transcript";
+import { branchExists, getMainWorktreeBranch, isGitRepo } from "../runtime/git";
 import { analyzeSession, formatMetrics } from "../runtime/metrics";
 import {
   archiveSession,
@@ -271,15 +272,16 @@ const session_handoff = tool({
   description:
     "Prepare a new session for future work with an editable draft prompt and file references",
   args: {
-    goal: tool.schema.string().describe("Goal for the next session (e.g., 'Add dark mode')"),
-    files: tool.schema
-      .array(tool.schema.string())
-      .optional()
-      .describe("Files to include in the draft (@file references)"),
+    title: tool.schema.string().describe("Title for the created session"),
+    prompt: tool.schema.string().describe("Handoff prompt, used verbatim as the base of the draft"),
     baseBranch: tool.schema
       .string()
       .optional()
-      .describe("Base branch for context (default: HEAD)"),
+      .describe(
+        "Base branch to record on the draft. When given, it must already exist locally " +
+          "(validated, never created or checked out). When omitted, the branch currently " +
+          "checked out in the project's main worktree is used instead."
+      ),
     projectId: tool.schema
       .string()
       .optional()
@@ -288,18 +290,6 @@ const session_handoff = tool({
 
   async execute(args) {
     try {
-      const summary = `
-Continuing work on: ${args.goal}
-
-Files to load:
-${args.files?.map((f) => `- @${f}`).join("\n") || "None specified"}
-
-Next steps:
-1. Review the files above
-2. Continue from where we left off
-3. Focus on: ${args.goal}
-      `.trim();
-
       if (!sessionClient) {
         throw new Error("SDK client unavailable: the plugin was not initialised");
       }
@@ -326,13 +316,45 @@ Next steps:
         targetDirectory = target.path;
       }
 
+      // Resolve baseBranch: an explicit branch must already exist (validated,
+      // never created/switched); omitted means "whatever the project's main
+      // worktree currently has checked out". Both git helpers are read-only
+      // and never throw — see runtime/git.ts.
+      let resolvedBaseBranch: string | null;
+      if (args.baseBranch !== undefined) {
+        if (!isGitRepo(targetDirectory)) {
+          throw new Error(
+            `Cannot validate baseBranch "${args.baseBranch}": ${targetDirectory} is not a git ` +
+              "repository, or git is not installed"
+          );
+        }
+        if (!branchExists(targetDirectory, args.baseBranch)) {
+          throw new Error(`Branch "${args.baseBranch}" does not exist in ${targetDirectory}`);
+        }
+        resolvedBaseBranch = args.baseBranch;
+      } else {
+        resolvedBaseBranch = getMainWorktreeBranch(targetDirectory);
+        if (resolvedBaseBranch === null) {
+          logDebug(
+            "session_handoff: base branch unresolved (not a git repo, git unavailable, or " +
+              "detached HEAD); draft will not include one",
+            { directory: targetDirectory }
+          );
+        }
+      }
+
+      const draft =
+        resolvedBaseBranch !== null
+          ? `${args.prompt}\n\nBase branch: ${resolvedBaseBranch}`
+          : args.prompt;
+
       // A brand-new, empty session scoped to the target project's directory.
       // No `parentID` is sent: OpenCode nests a session under a parent when
       // one is given, but never copies its messages, so "no fork of context"
       // here simply means never using `session.fork` (copies history) or
       // `session.prompt` (would auto-send this draft) — only `session.create`.
       const result = await sessionClient.session.create({
-        body: { title: args.goal },
+        body: { title: args.title },
         query: { directory: targetDirectory },
       });
 
@@ -351,9 +373,10 @@ Next steps:
           instruction: "STOP NOW",
           message: `New session ${sessionId} created with a draft prompt. Review the draft and send it in that session when ready.`,
           sessionId,
-          draft: summary,
-          files: args.files || [],
-          goal: args.goal,
+          draft,
+          title: args.title,
+          baseBranch: resolvedBaseBranch,
+          ...(scope.projectId !== null ? { projectId: scope.projectId } : {}),
         },
         null,
         2

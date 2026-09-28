@@ -212,42 +212,104 @@ denied `projectId`, return `{ error, sessions: [], query }`.
 
 ## Tool 3: session_handoff
 
-**Purpose:** Produce a draft prompt so a fresh session can continue the work.
+**Purpose:** Create a fresh, empty session with a title you choose, carrying a
+draft prompt you wrote, for you to review and send by hand.
+
+> **BREAKING CHANGE (Phase 4a).** `goal` is replaced by **two** required args:
+> `title` (the created session's title) and `prompt` (the draft text). There is
+> no alias — a call with `goal` is missing both required args.
+> **`files` is removed entirely**, with no replacement: put `@file` references
+> inside `prompt` yourself. The plugin no longer generates any template text
+> ("Continuing work on", "Files to load", "Next steps" are gone), and the
+> response no longer contains `goal` or `files`.
 
 **Args:**
 
-| Name         | Type        | Default | Meaning                           |
-| ------------ | ----------- | ------- | --------------------------------- |
-| `goal`       | `string`    | —       | Goal for the next session         |
-| `files`      | `string[]?` | —       | Files to reference as `@file`     |
-| `baseBranch` | `string?`   | —       | **Accepted but currently unused** |
+| Name         | Type        | Default | Meaning                                                                                                                                             |
+| ------------ | ----------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `title`      | `string`    | —       | **Required.** Title of the created session. Passed as `session.create`'s `body.title`; never derived from `prompt`.                                   |
+| `prompt`     | `string`    | —       | **Required.** The draft, used **verbatim** — see below.                                                                                              |
+| `baseBranch` | `string?`   | the main worktree's current branch | A branch that must **already exist** locally. Validated, never created and never checked out. A missing branch is a hard error. |
 | `projectId`  | `string?`   | current project | Project the NEW session is created in. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
+
+Both `title` and `prompt` are plain required strings in the tool's zod schema:
+OpenCode rejects the call before `execute` runs when either is missing. Unknown
+keys (such as the removed `goal` / `files`) are **stripped** by zod's default
+object behaviour, so a stale caller is not hard-failed — the values are simply
+dropped and never reach the tool.
+
+**The draft is the prompt, verbatim.**
+
+```
+draft = prompt                                    // no base branch resolved
+draft = prompt + "\n\nBase branch: " + branch     // a base branch resolved
+```
+
+Nothing else is added, removed, trimmed, re-indented or reflowed. Leading and
+trailing whitespace, blank lines, tabs and markdown survive byte for byte. The
+only text the plugin ever appends is the single `Base branch:` line above.
+
+**`baseBranch` resolution.** Every git call is read-only
+(`src/runtime/git.ts`): `git rev-parse`, `git worktree list --porcelain`,
+`git branch --show-current`. Nothing is ever created, switched, fetched or
+mutated.
+
+| `baseBranch` | Directory / repo state | Result |
+| --- | --- | --- |
+| given | branch exists in the target directory's repo | `draft` gets `\n\nBase branch: <branch>`, response `baseBranch: "<branch>"` |
+| given | repo reachable, branch **does not** exist | **Hard error:** `Branch "<branch>" does not exist in <directory>` — no session is created |
+| given | directory is **not** a git repository | **Hard error:** `Cannot validate baseBranch "<branch>": <directory> is not a git repository, or git is not installed` — no session is created |
+| given | `git` binary missing / not on PATH / timing out | Same hard error as above: the helper reports `false` for both, so the message names the two possible causes together |
+| omitted | main worktree has a branch checked out | That branch is appended, exactly as if it had been passed |
+| omitted | main worktree HEAD is **detached** | **Silent skip:** `draft` is the bare prompt, `baseBranch: null`, no error, one `debug` log line |
+| omitted | not a git repository, or `git` unavailable, or the worktree listing cannot be parsed | **Silent skip**, same as detached HEAD |
+
+The asymmetry is intentional: an explicit `baseBranch` is a caller promise worth
+failing on, while the default is a convenience worth degrading quietly. The
+`debug` line is `session_handoff: base branch unresolved (not a git repo, git
+unavailable, or detached HEAD); draft will not include one`.
+
+Resolution always runs against the **target** directory — the current project's
+directory, or the foreign project's `worktree` when an allowed `projectId` is
+given — and, when `baseBranch` is omitted, against that repo's **main**
+worktree, not a linked one.
 
 **Returns:**
 ```jsonc
 {
   "instruction": "STOP NOW",
   "message": "New session ses_abc123 created with a draft prompt. Review the draft and send it in that session when ready.",
-  "sessionId": "ses_abc123",
-  "draft": "Continuing work on: …\n\nFiles to load:\n- @src/auth/login.ts\n…",
-  "files": ["src/auth/login.ts"],
-  "goal": "Complete the authentication refactor"
+  "sessionId": "ses_abc123",          // the real id from session.create
+  "draft": "Complete the authentication refactor in @src/auth/login.ts\n\nBase branch: main",
+  "title": "Auth refactor",           // echo of the `title` arg
+  "baseBranch": "main",               // string, or null when none resolved
+  "projectId": "prj_abc"              // present only when a project scope resolved
 }
 ```
 
-When `files` is omitted the draft's file block reads `None specified`.
+`projectId` is omitted from the response in the unscoped fallback (the current
+project could not be resolved — see [The `projectId` argument](#the-projectid-argument)).
+Errors return `{ error }` and nothing else.
 
-**Status:** implemented (IMPL2). Calls the SDK's `session.create` (scoped to
-the project directory via `query.directory`, no `parentID`) to make a real,
-brand-new, empty session — never `session.fork` (copies history) and never
-`session.prompt` (would auto-send the draft). Returns the real `sessionId`
-plus the draft text for manual review and send. `baseBranch` is accepted but
-still unused.
+**Behaviour:**
 
-With an **allowed** `projectId`, the target project's `project.worktree` is
-looked up and passed as `query.directory`, so the new session is created in
-that project rather than the current one. The SDK has no `projectId` parameter
-on `session.create`; the directory is the only scoping mechanism.
+1. Resolve the project scope. A denied or unknown `projectId` fails the call
+   before any git or SDK work happens.
+2. With an **allowed** foreign `projectId`, look up that project's
+   `project.worktree` and use it as the target directory (the SDK has no
+   `projectId` parameter on `session.create`; `query.directory` is the only
+   scoping mechanism).
+3. Resolve `baseBranch` per the table above.
+4. Build `draft` from `prompt` (+ the base-branch line).
+5. `session.create({ body: { title }, query: { directory } })` — a real,
+   brand-new, EMPTY session. No `parentID`; never `session.fork` (copies
+   history) and never `session.prompt` (would auto-send the draft).
+6. Return the draft for manual review and send. The plugin never sends it.
+
+**Status:** implemented (Phase 4a). Covered by
+`tests/tools/session-handoff.test.ts` (schema, verbatim draft, the whole
+`baseBranch` table against a mocked `runtime/git`, scoping) and
+`tests/runtime/git.test.ts` (the git helpers against throwaway repositories).
 
 ---
 
@@ -552,6 +614,8 @@ messages:
 | `Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and "crossProject.tools.<tool>" …`   | A foreign `projectId`, or `session_list_projects`, with the gate closed |
 | `Unknown project id: <id>`                                                                                      | Access granted, but no `project` row has that id |
 | `Session <id> belongs to project <a>, not the resolved scope <b>. …`                                            | A `sessionId`-scoped tool got a session from another project |
+| `Branch "<branch>" does not exist in <directory>`                                                               | `session_handoff` with a `baseBranch` that is not a local branch |
+| `Cannot validate baseBranch "<branch>": <directory> is not a git repository, or git is not installed`            | `session_handoff` with a `baseBranch` in a non-repo directory, or without git |
 
 Every failure is also emitted through the logger (below) before being returned.
 
@@ -629,7 +693,9 @@ rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
    from message length and never applies a price table.
 3. **Archive metadata:** a single JSON file, `.opencode/session-archive.json`,
    not one file per session.
-4. **Handoff:** template-based; no LLM summarisation, no session creation yet.
+4. **Handoff:** no template and no LLM summarisation — the caller's `prompt` is
+   the draft, verbatim, plus at most one `Base branch:` line. The session is
+   really created (`session.create`), but never sent.
 5. **DB path:** probed, not branched on platform —
    `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` →
    `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db`.

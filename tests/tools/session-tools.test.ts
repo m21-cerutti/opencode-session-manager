@@ -134,30 +134,51 @@ describe("plugin tools", () => {
     });
   });
 
+  /**
+   * Smoke coverage only, and deliberately environment-agnostic: `git` is NOT
+   * mocked in this file, so whether a base branch resolves depends on where
+   * the fixture's temp directory lives. The exhaustive contract — schema,
+   * verbatim draft, the whole `baseBranch` table, scoping — is in
+   * session-handoff.test.ts, which mocks `src/runtime/git.ts`.
+   */
   describe("session_handoff", () => {
-    it("builds a draft from the goal and file list", async () => {
+    const PROMPT = "Finish the archive index.\n\n- keep @src/runtime/archive.ts read-only";
+
+    it("creates a session titled after `title` and drafts the prompt verbatim", async () => {
       const output = await run("session_handoff", {
-        goal: "Finish the archive index",
-        files: ["src/runtime/archive.ts", "TODO.md"],
+        title: "Archive index",
+        prompt: PROMPT,
       });
 
       expect(output.instruction).toBe("STOP NOW");
       expect(output.sessionId).toBe(CREATED_SESSION_ID);
-      expect(output.goal).toBe("Finish the archive index");
-      expect(output.files).toEqual(["src/runtime/archive.ts", "TODO.md"]);
-      expect(output.draft).toBeDefined();
-      expect(output.draft).toContain("Finish the archive index");
-      expect(output.draft).toContain("- @src/runtime/archive.ts");
-      expect(output.draft).toContain("- @TODO.md");
+      expect(output.title).toBe("Archive index");
+      expect(fixture.created.at(-1)).toEqual({
+        body: { title: "Archive index" },
+        query: { directory: fixture.directory },
+      });
+
+      // The prompt is the start of the draft, byte for byte. The only thing
+      // that may follow is the resolved base branch.
+      expect(output.draft.startsWith(PROMPT)).toBe(true);
+      expect(output.draft).toBe(
+        output.baseBranch === null ? PROMPT : `${PROMPT}\n\nBase branch: ${output.baseBranch}`
+      );
     });
 
-    it("says so when no files are given", async () => {
-      const output = await run("session_handoff", { goal: "Ship it" });
+    it("drops the old template and the removed `goal` / `files` args", async () => {
+      const output = await run("session_handoff", {
+        title: "Ship it",
+        prompt: "Ship it.",
+        goal: "stale",
+        files: ["TODO.md"],
+      });
 
-      expect(output.sessionId).toBe(CREATED_SESSION_ID);
-      expect(output.draft).toBeDefined();
-      expect(output.draft).toContain("None specified");
-      expect(output.files).toEqual([]);
+      expect(output.goal).toBeUndefined();
+      expect(output.files).toBeUndefined();
+      for (const fragment of ["Continuing work on", "Files to load", "Next steps", "None specified"]) {
+        expect(output.draft).not.toContain(fragment);
+      }
     });
   });
 
@@ -483,7 +504,7 @@ describe("plugin tools", () => {
 
   describe("logging wiring", () => {
     it("logs plugin init and every tool invocation", async () => {
-      await run("session_handoff", { goal: "log check" });
+      await run("session_handoff", { title: "log check", prompt: "log check" });
 
       const messages = fixture.logs.map((entry) => entry.message);
       expect(messages).toContain("plugin initialised");

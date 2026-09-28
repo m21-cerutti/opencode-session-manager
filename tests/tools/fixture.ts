@@ -125,6 +125,12 @@ export const ALPHA_TOKENS = {
 /** Fixed id returned by the mocked `client.session.create` (session_handoff). */
 export const CREATED_SESSION_ID = "ses_handoff_created";
 
+/** One recorded `client.session.create` call, exactly as the plugin made it. */
+export interface SessionCreateCall {
+  body?: { parentID?: string; title?: string };
+  query?: { directory?: string };
+}
+
 /**
  * What the mocked `client.session.delete` resolves to. Mirrors the hey-api
  * "fields" shape the real SDK returns: exactly one of `data` / `error` is set.
@@ -166,6 +172,8 @@ export interface Fixture {
   logs: Array<Record<string, unknown>>;
   /** Session ids passed to the mocked `client.session.delete`, in call order. */
   deleted: string[];
+  /** Every `client.session.create` call the plugin made, in call order. */
+  created: SessionCreateCall[];
   /** Swap what the mocked `client.session.delete` returns. Defaults to `{ data: true }`. */
   setDeleteResult(result: SessionDeleteResult): void;
   /** Make the mocked `client.session.delete` reject instead of resolve (network failure). */
@@ -415,6 +423,7 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
 
   const logs: Array<Record<string, unknown>> = [];
   const deleted: string[] = [];
+  const created: SessionCreateCall[] = [];
   const deleteState: { result: SessionDeleteResult; rejection: unknown | null } = {
     result: { data: true },
     rejection: null,
@@ -439,10 +448,8 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
       // The real creation happens server-side too; always succeeds with a
       // fixed fake session, same shape as the real SDK's `Session` (id,
       // projectID, directory, title).
-      create: async (options: {
-        body?: { parentID?: string; title?: string };
-        query?: { directory?: string };
-      }) => {
+      create: async (options: SessionCreateCall) => {
+        created.push(options);
         return {
           data: {
             id: CREATED_SESSION_ID,
@@ -465,6 +472,7 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
     tools,
     logs,
     deleted,
+    created,
     setDeleteResult(result: SessionDeleteResult) {
       deleteState.result = result;
     },
