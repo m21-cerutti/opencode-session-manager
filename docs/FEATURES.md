@@ -21,6 +21,14 @@ Detailed breakdown of what each public solution provides. See `research_opencode
 
 `*` = via `read_session` tool; `--` = not applicable
 
+**This plugin is not a column above** — the matrix rates the *public ecosystem*.
+Its own coverage is in [README.md § Feature coverage](../README.md#feature-coverage).
+One row needs splitting when read against this plugin: **"Date/role filtering"**
+bundles two features that shipped separately here. Date filtering is
+implemented; **message-author (role) filtering is not provided** — see
+[Date filtering](#date-filtering) and
+[Message-author (role) filtering](#message-author-role-filtering) below.
+
 ---
 
 ## This plugin — project scoping (Phase 3a)
@@ -294,6 +302,10 @@ reports `totalMessages` (counted before slicing) and the applied `offset`, so an
 agent can page to the end without a probe call; an offset past the end returns an
 empty transcript, not an error.
 
+Of the four axes named above, **keyword, content and date** are all supported by
+`session_search` / `session_list`; **role is not** — see
+[Message-author (role) filtering](#message-author-role-filtering).
+
 ### Export transcripts
 Save a session's conversation to a structured file (Markdown, JSON). Useful for: archiving, sharing, analyzing outside OpenCode.
 
@@ -331,8 +343,32 @@ successful deletion leaves a `warn` line in the log as an audit trail.
 ### Analyze metrics
 Report on tokens, cost, tool calls per session or across chains. Useful for: cost tracking, identifying expensive patterns, debugging model behavior.
 
-### Date/role filtering
-Narrow searches to a date range or by who initiated the message (user vs assistant). Useful for: finding that bug-fix session from "last Tuesday", or all assistant-generated messages.
+### Date filtering
+Narrow searches to a date range. Useful for: finding that bug-fix session from "last Tuesday".
+
+**In this plugin (`session_list` / `session_search`):** four optional arguments
+on both tools — `createdAfter`, `createdBefore` (on `session.time_created`) and
+`updatedAfter`, `updatedBefore` (on `session.time_updated`). Bounds are
+**inclusive** (`>=` / `<=`), values are **ISO 8601** (`"2026-09-01"`,
+`"2026-09-01T10:00:00Z"`, `"2026-09-01T10:00:00+02:00"`), and a value carrying
+**no timezone designator is read as UTC** so the same argument selects the same
+sessions on every machine. A space instead of the `T` separator is **rejected**,
+not reinterpreted — that is the one spelling `Date.parse` would silently have
+read as host-local time. An inverted range returns an empty result rather than
+an error, the bounds `AND` onto the existing project scope / `archived` filter /
+pagination, and `session_list`'s `total` counts the filtered rows. Both search
+paths honour them: the terms go into SQL, so the `LIKE` query and the regex
+pre-filter narrow identically.
+
+### Message-author (role) filtering
+Narrow results by who initiated the message (user vs assistant). Useful for: pulling all assistant-generated messages.
+
+**Not provided in this plugin.** It was bundled with date filtering in the
+original "Date/role filtering" item and then **dropped deliberately** — not
+deferred — when the date half shipped. No tool takes a `role` argument, and
+none is planned. What the plugin does give you is the raw material:
+`session_read_transcript` and `session_export` report each message's `role`, so
+an author filter is applied to their output rather than to the query.
 
 ### Global cross-project view
 See and operate on sessions from all projects, not just the current one. Useful for: fleet management, archiving across projects.

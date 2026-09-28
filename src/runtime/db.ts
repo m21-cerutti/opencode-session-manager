@@ -125,6 +125,65 @@ const ORDER_FIELDS = {
 } as const;
 
 /**
+ * The ONLY shapes a date boundary may take: a calendar date `YYYY-MM-DD`,
+ * optionally followed by `T` + `HH:MM`, optional `:SS`, optional fractional
+ * seconds, and an optional `Z` / `±HH:MM` timezone designator.
+ *
+ * Deliberately a WHITELIST, not a blacklist — see `parseDateBoundary`.
+ */
+const ISO_DATE_BOUNDARY =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$/;
+
+/**
+ * Parse an ISO 8601 date or date-time string into epoch milliseconds, for
+ * comparison against the `time_created` / `time_updated` columns (both
+ * already epoch ms — see module header).
+ *
+ * Timezone determinism is the whole point of this helper: the same argument
+ * must select the same sessions on every machine. Two rules get it there.
+ *
+ * 1. **Non-ISO input is rejected, never repaired.** `Date.parse` only
+ *    guarantees UTC-anchored behaviour for the ECMA-262 Date Time String
+ *    Format; for anything else it falls back to an implementation-defined
+ *    parser that reads the value as LOCAL time. On V8 that silently swallows
+ *    `"2026-09-01 10:00:00"` (space instead of `T`), `"2026/09/01"` and
+ *    `"Sep 1 2026"`, each landing on a different instant per host timezone.
+ *    Normalizing the space-separated form alone would leave the rest of that
+ *    class open, so `ISO_DATE_BOUNDARY` gates the value first and everything
+ *    outside it throws — a loud, actionable error beats a window that looks
+ *    right and is not.
+ * 2. **No timezone designator means UTC.** `Date.parse` already reads a bare
+ *    date (`"2026-09-01"`) as UTC midnight, but reads a date-time with no
+ *    offset (`"2026-09-01T10:00:00"`) as LOCAL, so a trailing `Z` is appended
+ *    in that one case. Values that already carry `Z` / `z` / `±HH:MM` are
+ *    passed through untouched, offset included.
+ *
+ * `argName` is used only to word the thrown error; callers (the tool layer)
+ * pass the caller-facing arg name (`createdAfter`, `updatedBefore`, ...) so
+ * the error names the exact offending argument.
+ *
+ * Throws on any unparsable `value`; never returns `NaN`.
+ */
+export function parseDateBoundary(argName: string, value: string): number {
+  const hasTime = value.includes("T");
+  const hasDesignator = /(?:[Zz]|[+-]\d{2}:\d{2})$/.test(value);
+
+  const ms = ISO_DATE_BOUNDARY.test(value)
+    ? Date.parse(hasTime && !hasDesignator ? `${value}Z` : value)
+    : Number.NaN;
+
+  if (Number.isNaN(ms)) {
+    throw new Error(
+      `Invalid ${argName} "${value}": expected an ISO 8601 date or date-time string ` +
+        `(e.g. "2026-09-01", "2026-09-01T10:00:00Z" or "2026-09-01T10:00:00+02:00"). ` +
+        `The date and the time must be separated by "T", never a space, and a value ` +
+        `with no timezone designator is read as UTC.`
+    );
+  }
+  return ms;
+}
+
+/**
  * List sessions with filters.
  */
 export function listSessions(options: {
@@ -141,6 +200,14 @@ export function listSessions(options: {
    * so this module never depends on the archive layer.
    */
   archivedIds?: string[];
+  /** Epoch ms, inclusive lower bound on `s.time_created`. */
+  createdAfter?: number;
+  /** Epoch ms, inclusive upper bound on `s.time_created`. */
+  createdBefore?: number;
+  /** Epoch ms, inclusive lower bound on `s.time_updated`. */
+  updatedAfter?: number;
+  /** Epoch ms, inclusive upper bound on `s.time_updated`. */
+  updatedBefore?: number;
 }): { sessions: Session[]; total: number } {
   const db = initDb();
   const {
@@ -151,6 +218,10 @@ export function listSessions(options: {
     orderBy = "updated",
     order = "desc",
     archivedIds = [],
+    createdAfter,
+    createdBefore,
+    updatedAfter,
+    updatedBefore,
   } = options;
 
   const conditions: string[] = ["1=1"];
@@ -176,6 +247,22 @@ export function listSessions(options: {
   if (projectId !== undefined) {
     conditions.push("s.project_id = ?");
     params.push(projectId);
+  }
+  if (createdAfter !== undefined) {
+    conditions.push("s.time_created >= ?");
+    params.push(createdAfter);
+  }
+  if (createdBefore !== undefined) {
+    conditions.push("s.time_created <= ?");
+    params.push(createdBefore);
+  }
+  if (updatedAfter !== undefined) {
+    conditions.push("s.time_updated >= ?");
+    params.push(updatedAfter);
+  }
+  if (updatedBefore !== undefined) {
+    conditions.push("s.time_updated <= ?");
+    params.push(updatedBefore);
   }
 
   const whereClause = conditions.join(" AND ");

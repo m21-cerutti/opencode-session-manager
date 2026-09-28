@@ -157,6 +157,13 @@ is present).
 | `sortBy`   | `"created" \| "updated" \| "title"` | `"updated"` | Sort field                                                   |
 | `order`    | `"asc" \| "desc"`                   | `"desc"`    | Sort direction                                               |
 | `projectId`| `string?`                           | current project | Project to scope to. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
+| `createdAfter`  | `string?` (ISO 8601)           | —           | Keep sessions created **at or after** this instant — see [Date-range filtering](#date-range-filtering) |
+| `createdBefore` | `string?` (ISO 8601)           | —           | Keep sessions created **at or before** this instant |
+| `updatedAfter`  | `string?` (ISO 8601)           | —           | Keep sessions updated **at or after** this instant |
+| `updatedBefore` | `string?` (ISO 8601)           | —           | Keep sessions updated **at or before** this instant |
+
+There is **no** role / message-author filter, on this tool or any other — see
+[Not provided: role / message-author filtering](#not-provided-role--message-author-filtering).
 
 **Returns:**
 ```jsonc
@@ -191,8 +198,48 @@ is present).
    **or** the id is in the plugin index — the SQL applies the index ids as an
    `IN (…)` / `NOT IN (…)` clause so both notions of archived filter correctly.
 4. `messageCount` is a correlated `COUNT(*)` over `message`.
-5. On any database error, and on a denied `projectId`, the tool returns
-   `{ error, sessions: [], total: 0 }`.
+5. The date bounds are applied as extra `AND` terms on the **same** `WHERE`
+   clause the `COUNT(*)` uses, so `total` — and therefore `truncated` — count
+   the **date-filtered** rows, not the whole project.
+6. On any database error, on a rejected date bound, and on a denied
+   `projectId`, the tool returns `{ error, sessions: [], total: 0 }`.
+
+### Date-range filtering
+
+`createdAfter` / `createdBefore` filter `session.time_created`;
+`updatedAfter` / `updatedBefore` filter `session.time_updated`. Both columns
+are epoch **milliseconds**. `session_list` and `session_search` accept the same
+four arguments with identical semantics.
+
+| Rule | Behaviour |
+| --- | --- |
+| **Inclusive** | `*After` is `>=`, `*Before` is `<=`. A session whose timestamp equals the bound is **returned**. |
+| **Accepted syntax** | ISO 8601 only: `YYYY-MM-DD`, optionally `T` + `HH:MM`, optional `:SS`, optional fractional seconds, optional `Z` / `z` / `±HH:MM`. |
+| **No timezone means UTC** | `"2026-09-01"` is `2026-09-01T00:00:00Z`, and `"2026-09-01T10:00:00"` is `2026-09-01T10:00:00Z`. The host's timezone never changes a result. |
+| **Explicit offsets are honoured** | `"2026-09-01T10:00:00+02:00"` is `08:00:00Z`, i.e. a genuinely different boundary from the bare form. |
+| **Space separator is REJECTED** | `"2026-09-01 10:00:00"` is an error, not a date. |
+| **Independent** | The four bounds combine as a plain `AND`. A creation window and an update window can be applied at once. |
+| **Inverted range is not an error** | `createdAfter` later than `createdBefore` simply matches nothing: an empty result, no `error` key. |
+| **Composes** | The bounds are `AND`ed onto the existing project scope, `archived` filter and `LIMIT`/`OFFSET`. A date window can never widen the project scope. |
+
+**Why a space is rejected rather than repaired.** `Date.parse` is only
+specified to anchor to UTC for the ECMA-262 Date Time String Format. For
+anything else it falls back to an implementation-defined parser that reads the
+value as **local** time — on V8 that silently accepts `"2026-09-01 10:00:00"`,
+`"2026/09/01"` and `"Sep 1 2026"`, each landing on a different instant per
+host. Normalizing only the space-separated form would leave the rest of that
+class open, so the argument is validated against a strict ISO 8601 shape and
+everything outside it is refused with the error below. The value is parsed
+**before any query runs**, so a bad bound never reaches the database.
+
+### Not provided: role / message-author filtering
+
+Filtering by who wrote a message (`user` vs `assistant`) is **not implemented**
+and is not planned — it was dropped deliberately when the date half shipped.
+There is no `role` argument on any tool. The transcript tools
+(`session_read_transcript`, `session_export`) expose each message's `role` in
+their output, so filtering by author is something a caller does downstream, not
+something this plugin's queries do.
 
 ---
 
@@ -210,6 +257,13 @@ is present).
 | `scope` | `"title" \| "content" \| "both"` | `"both"` | Restrict the match target: session title only, text parts only, or both (IMPL4)                                        |
 | `limit` | `int > 0`                        | `50`     | Maximum sessions returned                                                                                              |
 | `projectId` | `string?`                    | current project | Project to scope to. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
+| `createdAfter`  | `string?` (ISO 8601)     | —        | Keep sessions created **at or after** this instant — see [Date-range filtering](#date-range-filtering) |
+| `createdBefore` | `string?` (ISO 8601)     | —        | Keep sessions created **at or before** this instant |
+| `updatedAfter`  | `string?` (ISO 8601)     | —        | Keep sessions updated **at or after** this instant |
+| `updatedBefore` | `string?` (ISO 8601)     | —        | Keep sessions updated **at or before** this instant |
+
+There is **no** role / message-author filter — see
+[Not provided: role / message-author filtering](#not-provided-role--message-author-filtering).
 
 **Returns:**
 ```jsonc
@@ -250,9 +304,17 @@ Both paths are restricted to the resolved project scope, which now defaults to
 the **current project** — see
 [Behaviour change 1](#behaviour-change-1--session_list--session_search-default-to-the-current-project).
 
+The four date bounds are applied on **both** paths: they are extra `AND` terms
+on the `WHERE` clause that selects candidates, so the `LIKE` query and the
+regex pre-filter narrow identically. Semantics and accepted syntax are the same
+as `session_list`'s — see [Date-range filtering](#date-range-filtering). Because
+the date terms run in SQL, the regex path also scans fewer rows when a window is
+given.
+
 `matchCount` counts matching **parts** (0 when `scope: "title"`, since content
-isn't searched), so one session can contribute several matches. Errors, and a
-denied `projectId`, return `{ error, sessions: [], query }`.
+isn't searched), so one session can contribute several matches. Errors, a
+rejected date bound and a denied `projectId` all return
+`{ error, sessions: [], query }`.
 
 ---
 
@@ -790,6 +852,7 @@ messages:
 | `OpenCode database not found. Tried: …`                                                                         | Every probe path missing; set `OPENCODE_DB` |
 | `OpenCode database schema at <path> is not compatible with this plugin (missing tables: …; missing columns: …)` | The drift guard fired at init               |
 | `Failed to <action>: <sqlite message>`                                                                          | Any query error, also logged at `error`     |
+| `Invalid <arg> "<value>": expected an ISO 8601 date or date-time string (e.g. "2026-09-01", "2026-09-01T10:00:00Z" or "2026-09-01T10:00:00+02:00"). The date and the time must be separated by "T", never a space, and a value with no timezone designator is read as UTC.` | A `createdAfter` / `createdBefore` / `updatedAfter` / `updatedBefore` value that is not strict ISO 8601 (`session_list`, `session_search`). Raised **before** any query — see [Date-range filtering](#date-range-filtering) |
 | `Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and "crossProject.tools.<tool>" …`   | A foreign `projectId`, or `session_list_projects`, with the gate closed |
 | `Unknown project id: <id>`                                                                                      | Access granted, but no `project` row has that id |
 | `Failed to verify project id <id>: <message>`                                                                   | Access granted, but the `project` lookup itself failed |

@@ -30,6 +30,7 @@ import {
   getSessionMessages,
   listProjects,
   listSessions,
+  parseDateBoundary,
 } from "../runtime/db";
 import { exportAsMarkdown, exportAsJSON, generateHandoffSummary } from "../runtime/transcript";
 import { branchExists, getMainWorktreeBranch, isGitRepo } from "../runtime/git";
@@ -96,7 +97,8 @@ function withLogging<T extends { execute: (...callArgs: never[]) => Promise<unkn
  */
 const session_list = tool({
   description:
-    "List all OpenCode sessions with optional filters (archived, date range, role)",
+    "List all OpenCode sessions with optional filters (archived, created/updated date range, " +
+    "project scope)",
   args: {
     archived: tool.schema
       .boolean()
@@ -132,10 +134,55 @@ const session_list = tool({
       .string()
       .optional()
       .describe("Project ID to scope to (defaults to the current project)"),
+    createdAfter: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions created at or after this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
+    createdBefore: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions created at or before this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
+    updatedAfter: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions updated at or after this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
+    updatedBefore: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions updated at or before this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
   },
 
   async execute(args) {
     try {
+      const createdAfter =
+        args.createdAfter !== undefined
+          ? parseDateBoundary("createdAfter", args.createdAfter)
+          : undefined;
+      const createdBefore =
+        args.createdBefore !== undefined
+          ? parseDateBoundary("createdBefore", args.createdBefore)
+          : undefined;
+      const updatedAfter =
+        args.updatedAfter !== undefined
+          ? parseDateBoundary("updatedAfter", args.updatedAfter)
+          : undefined;
+      const updatedBefore =
+        args.updatedBefore !== undefined
+          ? parseDateBoundary("updatedBefore", args.updatedBefore)
+          : undefined;
+
       const scope = resolveProjectScope("session_list", args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
@@ -152,6 +199,10 @@ const session_list = tool({
         orderBy: args.sortBy as "created" | "updated" | "title",
         order: args.order as "asc" | "desc",
         archivedIds,
+        createdAfter,
+        createdBefore,
+        updatedAfter,
+        updatedBefore,
       });
 
       return JSON.stringify(
@@ -224,10 +275,55 @@ const session_search = tool({
       .string()
       .optional()
       .describe("Project ID to scope to (defaults to the current project)"),
+    createdAfter: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions created at or after this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
+    createdBefore: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions created at or before this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
+    updatedAfter: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions updated at or after this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
+    updatedBefore: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "Only include sessions updated at or before this ISO 8601 date or date-time " +
+          "(inclusive; no timezone means UTC)"
+      ),
   },
 
   async execute(args) {
     try {
+      const createdAfter =
+        args.createdAfter !== undefined
+          ? parseDateBoundary("createdAfter", args.createdAfter)
+          : undefined;
+      const createdBefore =
+        args.createdBefore !== undefined
+          ? parseDateBoundary("createdBefore", args.createdBefore)
+          : undefined;
+      const updatedAfter =
+        args.updatedAfter !== undefined
+          ? parseDateBoundary("updatedAfter", args.updatedAfter)
+          : undefined;
+      const updatedBefore =
+        args.updatedBefore !== undefined
+          ? parseDateBoundary("updatedBefore", args.updatedBefore)
+          : undefined;
+
       const scope = resolveProjectScope("session_search", args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
@@ -238,6 +334,10 @@ const session_search = tool({
         regex: args.regex,
         scope: args.scope,
         projectId: scope.projectId ?? undefined,
+        createdAfter,
+        createdBefore,
+        updatedAfter,
+        updatedBefore,
       });
 
       return JSON.stringify(

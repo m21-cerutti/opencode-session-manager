@@ -218,10 +218,28 @@ export function searchSessions(
     projectId?: string;
     regex?: boolean;
     scope?: SearchScope;
+    /** Epoch ms, inclusive lower bound on `s.time_created`. */
+    createdAfter?: number;
+    /** Epoch ms, inclusive upper bound on `s.time_created`. */
+    createdBefore?: number;
+    /** Epoch ms, inclusive lower bound on `s.time_updated`. */
+    updatedAfter?: number;
+    /** Epoch ms, inclusive upper bound on `s.time_updated`. */
+    updatedBefore?: number;
   }
 ): { sessions: Session[]; matchCount: Map<string, number> } {
   const db = initDb();
-  const { limit = 100, archived, projectId, regex = false, scope = "both" } = options ?? {};
+  const {
+    limit = 100,
+    archived,
+    projectId,
+    regex = false,
+    scope = "both",
+    createdAfter,
+    createdBefore,
+    updatedAfter,
+    updatedBefore,
+  } = options ?? {};
 
   const conditions: string[] = ["1=1"];
   const params: unknown[] = [];
@@ -232,6 +250,22 @@ export function searchSessions(
   if (projectId !== undefined) {
     conditions.push("s.project_id = ?");
     params.push(projectId);
+  }
+  if (createdAfter !== undefined) {
+    conditions.push("s.time_created >= ?");
+    params.push(createdAfter);
+  }
+  if (createdBefore !== undefined) {
+    conditions.push("s.time_created <= ?");
+    params.push(createdBefore);
+  }
+  if (updatedAfter !== undefined) {
+    conditions.push("s.time_updated >= ?");
+    params.push(updatedAfter);
+  }
+  if (updatedBefore !== undefined) {
+    conditions.push("s.time_updated <= ?");
+    params.push(updatedBefore);
   }
 
   const whereClause = conditions.join(" AND ");

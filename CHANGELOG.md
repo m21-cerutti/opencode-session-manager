@@ -64,6 +64,32 @@ the prompt. Five of the seven commits change existing behaviour — read
 - **`unscoped: true` response marker** (`d0de215`) on `session_list`,
   `session_search` and `session_handoff`, stamped when the current project
   could not be resolved from the working directory.
+- **Date-range filtering on `session_list` and `session_search`**: four new
+  optional arguments on each — `createdAfter`, `createdBefore` (filtering
+  `session.time_created`) and `updatedAfter`, `updatedBefore` (filtering
+  `session.time_updated`). Purely additive; omitting them keeps the previous
+  behaviour exactly.
+  - Bounds are **inclusive** (`>=` / `<=`): a session whose timestamp equals
+    the bound is returned.
+  - Values are **ISO 8601** — `"2026-09-01"`, `"2026-09-01T10:00:00Z"`,
+    `"2026-09-01T10:00:00+02:00"`. A value with **no timezone designator is
+    read as UTC**, so the same argument selects the same sessions on every
+    host. Anything outside strict ISO 8601 — notably a space instead of the
+    `T` separator (`"2026-09-01 10:00:00"`), `"2026/09/01"` and `"Sep 1 2026"`,
+    all of which `Date.parse` would have read as **local** time — is rejected
+    with `Invalid <arg> "<value>": expected an ISO 8601 date or date-time
+    string …`, raised before any query runs.
+  - An **inverted** range (`createdAfter` later than `createdBefore`) is not an
+    error: it returns an empty result.
+  - The bounds `AND` onto the existing project scope, `archived` filter and
+    pagination. `session_list`'s `total` / `truncated` describe the
+    **date-filtered** count, and a date window can never widen the project
+    scope. Both `session_search` paths (`LIKE` and regex) honour them.
+  - New exported helper `parseDateBoundary()` in `src/runtime/db.ts`.
+    Tests: `tests/tools/date-filters.test.ts`.
+  - **Message-author (`role`) filtering was dropped deliberately** and is not
+    part of this change. `session_list`'s tool description, which still
+    advertised a `role` filter that never existed, was corrected.
 - **ADR-0004 — cross-project permission model**
   (`docs/adr/0004_cross_project_permission_model.md`, `74095c6`, extended in
   `d0de215`).
@@ -102,8 +128,10 @@ the prompt. Five of the seven commits change existing behaviour — read
   count is standardised to 11 everywhere, and the README lost a fictional
   architecture tree, a stale hello-world block and a false "auto-export on
   idle" claim (moved to `IDEA.md` as a future direction).
-- **Test suite** now 332 vitest tests over 13 files (`pnpm test:vitest`,
-  verified 2026-09-28), up from 302 at `d0de215`.
+- **Test suite** now 441 vitest tests over 14 files (`pnpm test:vitest`,
+  verified 2026-09-29), up from 302 at `d0de215` and 332 at `5fc68ad`. The
+  latest jump is `tests/tools/date-filters.test.ts` (109 cases) covering the
+  new date-range arguments.
 
 ### Fixed
 
