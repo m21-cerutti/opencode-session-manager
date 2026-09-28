@@ -3,20 +3,24 @@
  *
  * Builds a throwaway SQLite file that mirrors the OpenCode schema verified in
  * TODO.md Phase 2 ("Ground truth"), injects it into the runtime via
- * `__setDb`, and boots the real plugin to obtain its 9 tools.
+ * `__setDb`, and boots the real plugin to obtain its tools.
  *
- * The live `opencode.db` is NEVER opened by these tests.
+ * The live `opencode.db` is NEVER opened by these tests, and neither is the
+ * developer's real `~/.config/opencode/session-manager.jsonc`: `createFixture`
+ * redirects HOME/USERPROFILE at a throwaway directory for the lifetime of the
+ * fixture, so the cross-project defaults under test are the schema defaults.
  */
 
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import plugin from "../../src/plugin/index";
 import { __setArchiveIndexPath } from "../../src/runtime/archive";
 import { __setDb } from "../../src/runtime/db";
 import { resetLogger } from "../../src/runtime/logger";
+import { resetSettingsCache } from "../../src/runtime/settings";
 import type { SqlDatabase } from "../../src/runtime/sqlite";
 
 /**
@@ -56,10 +60,40 @@ CREATE TABLE part (
   time_created INTEGER NOT NULL,
   data         TEXT NOT NULL
 );
+
+CREATE TABLE project (
+  id           TEXT PRIMARY KEY,
+  worktree     TEXT NOT NULL,
+  time_created INTEGER NOT NULL,
+  time_updated INTEGER NOT NULL
+);
 `;
 
 /** Epoch MILLISECONDS, like the real schema. */
 const T0 = 1_700_000_000_000;
+
+/** Project ids seeded into the fixture `project` table. */
+export const PROJECTS = {
+  /** Owns alpha, beta and child. Its `worktree` is the fixture directory when
+   *  `createFixture({ registerProject: true })`. */
+  main: "prj_main",
+  /** Owns gamma only — the "other project" in every cross-project test. */
+  other: "prj_other",
+  /** Has no sessions at all, so its `lastActivity` is null. */
+  empty: "prj_empty",
+} as const;
+
+/**
+ * `worktree` values for the projects that are never the current one.
+ * Absolute and platform-normalized so the comparison in
+ * `getProjectIdForDirectory` is deterministic on Windows and POSIX alike.
+ */
+export const PROJECT_PATHS = {
+  other: resolve("/session-manager-fixture/other-project"),
+  empty: resolve("/session-manager-fixture/empty-project"),
+  /** Used as `prj_main.worktree` when the fixture directory is NOT registered. */
+  unregisteredMain: resolve("/session-manager-fixture/main-project"),
+} as const;
 
 export const SESSIONS = {
   /** Active, two messages, tool + reasoning parts, non-zero cost. */
@@ -100,6 +134,25 @@ export interface SessionDeleteResult {
   error?: unknown;
 }
 
+export interface FixtureOptions {
+  /**
+   * Register the fixture directory as `prj_main`'s `worktree`, so the plugin's
+   * "current project" resolves to `PROJECTS.main`.
+   *
+   * Default `false`: the fixture directory matches no project row, the current
+   * project is unresolvable, and every tool takes the documented UNSCOPED
+   * fallback — which is exactly the pre-scoping behaviour the older suites
+   * assert.
+   */
+  registerProject?: boolean;
+  /**
+   * Written verbatim to `<directory>/.opencode/session-manager.jsonc` before
+   * the plugin boots. An object is JSON-stringified. Omit for schema defaults
+   * (cross-project disabled).
+   */
+  settings?: Record<string, unknown> | string;
+}
+
 export interface Fixture {
   /** Temp directory acting as the project root (holds `.opencode/`). */
   directory: string;
@@ -107,7 +160,7 @@ export interface Fixture {
   dbPath: string;
   /** The injected handle, so error-path tests can restore it. */
   db: SqlDatabase;
-  /** The 9 plugin tools, keyed by tool name. */
+  /** The plugin tools, keyed by tool name. */
   tools: Record<string, FixtureTool>;
   /** Every `client.app.log` body the plugin emitted. */
   logs: Array<Record<string, unknown>>;
@@ -126,8 +179,16 @@ export interface FixtureTool {
   execute(args: unknown, context: unknown): Promise<string>;
 }
 
-function seed(db: Database.Database): void {
+function seed(db: Database.Database, mainWorktree: string): void {
   db.exec(FIXTURE_SCHEMA);
+
+  const insertProject = db.prepare(
+    `INSERT INTO project (id, worktree, time_created, time_updated)
+     VALUES (?, ?, ?, ?)`
+  );
+  insertProject.run(PROJECTS.main, mainWorktree, T0, T0 + 900_000);
+  insertProject.run(PROJECTS.other, PROJECT_PATHS.other, T0, T0 + 100_000);
+  insertProject.run(PROJECTS.empty, PROJECT_PATHS.empty, T0, T0);
 
   const insertSession = db.prepare(
     `INSERT INTO session (id, parent_id, project_id, workspace_id, title,
@@ -298,8 +359,9 @@ function seed(db: Database.Database): void {
 
 /**
  * Wrap a better-sqlite3 handle in the runtime's `SqlDatabase` shape.
+ * Exported so other suites can build their own throwaway databases.
  */
-function asSqlDatabase(handle: Database.Database, path: string): SqlDatabase {
+export function asSqlDatabase(handle: Database.Database, path: string): SqlDatabase {
   return {
     driver: "better-sqlite3",
     path,
@@ -320,12 +382,33 @@ function asSqlDatabase(handle: Database.Database, path: string): SqlDatabase {
  * Build the fixture DB, inject it, and boot the plugin.
  * Call `cleanup()` in `afterAll`.
  */
-export async function createFixture(): Promise<Fixture> {
+export async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
+  const { registerProject = false, settings } = options;
+
   const directory = mkdtempSync(join(tmpdir(), "session-manager-tools-"));
   const dbPath = join(directory, "fixture.db");
 
+  // Isolate the GLOBAL settings file: `loadSettings` resolves
+  // `~/.config/opencode/session-manager.jsonc` from HOME/USERPROFILE at call
+  // time, so an empty fake home guarantees the defaults under test.
+  const fakeHome = join(directory, "home");
+  mkdirSync(fakeHome, { recursive: true });
+  const envBackup = { home: process.env.HOME, userProfile: process.env.USERPROFILE };
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+
+  if (settings !== undefined) {
+    mkdirSync(join(directory, ".opencode"), { recursive: true });
+    writeFileSync(
+      join(directory, ".opencode", "session-manager.jsonc"),
+      typeof settings === "string" ? settings : JSON.stringify(settings, null, 2),
+      "utf8"
+    );
+  }
+  resetSettingsCache();
+
   const handle = new Database(dbPath);
-  seed(handle);
+  seed(handle, registerProject ? directory : PROJECT_PATHS.unregisteredMain);
 
   const db = asSqlDatabase(handle, dbPath);
   __setDb(db);
@@ -392,6 +475,17 @@ export async function createFixture(): Promise<Fixture> {
       __setDb(null);
       __setArchiveIndexPath(null);
       resetLogger();
+      resetSettingsCache();
+      if (envBackup.home === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = envBackup.home;
+      }
+      if (envBackup.userProfile === undefined) {
+        delete process.env.USERPROFILE;
+      } else {
+        process.env.USERPROFILE = envBackup.userProfile;
+      }
       handle.close();
       rmSync(directory, { recursive: true, force: true });
     },
@@ -415,7 +509,7 @@ export function createFailingDb(message = "disk I/O error"): SqlDatabase {
   };
 }
 
-/** Minimal tool context; none of the 9 tools read it. */
+/** Minimal tool context; only `session_get_current_id` reads it. */
 export function toolContext(): unknown {
   return {
     sessionID: "ses_test",

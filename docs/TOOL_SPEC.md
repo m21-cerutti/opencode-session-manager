@@ -1,6 +1,6 @@
 # Tool Specification — opencode-session-manager
 
-10 tools, complete session lifecycle, single plugin, all implemented in
+11 tools, complete session lifecycle, single plugin, all implemented in
 `src/plugin/index.ts`.
 
 This document describes what the plugin **actually does** as of 2026-09-16
@@ -44,9 +44,61 @@ See [README — Configuration](../README.md#configuration-optional) for both fil
 locations, the merge rule (project wins per key, `crossProject.tools` merges
 entry by entry) and a fully commented example.
 
-**Status:** the settings module and its tests are in place. Wiring the tools to
-it lands in later phases, so the per-tool sections below do not yet describe
-project filtering or denial behaviour.
+### The `projectId` argument
+
+Nine tools (`session_list`, `session_search`, `session_handoff`,
+`session_archive`, `session_unarchive`, `session_export`, `session_analyze`,
+`session_read_transcript`, `session_delete`) take an optional
+`projectId: string`. It **selects** a project; it never **grants** access:
+
+| `projectId` | Result |
+| --- | --- |
+| omitted | Scoped to the current project (the directory the plugin was loaded in). |
+| equal to the current project's id | Always allowed. |
+| a different project's id | Allowed **only** when both switches are on for that tool; otherwise the canonical denial message above. |
+| a different project's id that does not exist (and access is granted) | `Unknown project id: <id>` |
+
+`session_get_current_id` and `session_list_projects` take no `projectId`:
+the first is context-only, the second is cross-project by definition.
+
+**Unscoped fallback.** If the current project cannot be resolved — the
+directory is not indexed by OpenCode yet, or the `project` lookup fails — the
+plugin logs a warning and falls back to today's **unscoped** behaviour
+(`projectId: null`, no filter) instead of failing the call. An explicit foreign
+`projectId` is still gated in that state.
+
+### Behaviour change 1 — `session_list` / `session_search` default to the current project
+
+Both tools used to return sessions from **every** project. They now filter to
+the current project unless an allowed `projectId` says otherwise. To get the
+old behaviour for another project, enable `crossProject.enabled` plus that
+tool's flag and pass `projectId` explicitly.
+
+### Behaviour change 2 — the `sessionId`-scoped tools refuse foreign sessions
+
+`session_archive`, `session_unarchive`, `session_export`, `session_analyze`,
+`session_read_transcript` and `session_delete` load the session first, then
+refuse it when it belongs to a project other than the resolved scope. The exact
+message is:
+
+```
+Session <sessionId> belongs to project <sessionProjectId>, not the resolved scope
+<scopeProjectId>. Pass projectId: "<sessionProjectId>" to target it explicitly
+(requires crossProject.enabled and crossProject.tools.<tool> in
+.opencode/session-manager.jsonc when it differs from the current project).
+```
+
+It is returned as `{ success: false, error: … }`, like every other failure of
+those tools. Two cases never block: the unscoped fallback (`projectId: null`),
+and a session whose own `project_id` is NULL in the database.
+
+`session_handoff` is scoped the same way, but has no session to check: with an
+allowed `projectId` it creates the new session **in that project's `worktree`
+directory** (the SDK's `session.create` has no `projectId` parameter, only
+`query.directory`).
+
+**Status:** implemented in Phase 3a. Covered by
+`tests/tools/project-scope.test.ts` and `tests/runtime/db-projects.test.ts`.
 
 ---
 
@@ -63,6 +115,7 @@ project filtering or denial behaviour.
 | `offset`   | `int >= 0`                          | `0`         | Rows to skip                                                 |
 | `sortBy`   | `"created" \| "updated" \| "title"` | `"updated"` | Sort field                                                   |
 | `order`    | `"asc" \| "desc"`                   | `"desc"`    | Sort direction                                               |
+| `projectId`| `string?`                           | current project | Project to scope to. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
 
 **Returns:**
 ```jsonc
@@ -87,11 +140,15 @@ project filtering or denial behaviour.
 **Behaviour:**
 
 1. Read the plugin's archive index (`listArchivedSessionIds()`).
-2. Query the `session` table. "Archived" means `session.time_archived IS NOT NULL`
+2. Resolve the project scope (`projectId` or the current project) and add
+   `s.project_id = ?` to the query. **This is a behaviour change** — see
+   [Behaviour change 1](#behaviour-change-1--session_list--session_search-default-to-the-current-project).
+3. Query the `session` table. "Archived" means `session.time_archived IS NOT NULL`
    **or** the id is in the plugin index — the SQL applies the index ids as an
    `IN (…)` / `NOT IN (…)` clause so both notions of archived filter correctly.
-3. `messageCount` is a correlated `COUNT(*)` over `message`.
-4. On any database error the tool returns `{ error, sessions: [], total: 0 }`.
+4. `messageCount` is a correlated `COUNT(*)` over `message`.
+5. On any database error, and on a denied `projectId`, the tool returns
+   `{ error, sessions: [], total: 0 }`.
 
 ---
 
@@ -108,6 +165,7 @@ project filtering or denial behaviour.
 | `fuzzy` | `boolean`                        | `true`   | **Accepted but not yet implemented**                                                                                   |
 | `scope` | `"title" \| "content" \| "both"` | `"both"` | Restrict the match target: session title only, text parts only, or both (IMPL4)                                        |
 | `limit` | `int > 0`                        | `50`     | Maximum sessions returned                                                                                              |
+| `projectId` | `string?`                    | current project | Project to scope to. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
 
 **Returns:**
 ```jsonc
@@ -142,9 +200,13 @@ fetches candidate sessions (using only the `archived`/`projectId` filters),
 then tests the regex in JS against `title` and/or part text per `scope`. An
 invalid pattern throws and is returned as `{ error, sessions: [], query }`.
 
+Both paths are restricted to the resolved project scope, which now defaults to
+the **current project** — see
+[Behaviour change 1](#behaviour-change-1--session_list--session_search-default-to-the-current-project).
+
 `matchCount` counts matching **parts** (0 when `scope: "title"`, since content
-isn't searched), so one session can contribute several matches. Errors return
-`{ error, sessions: [], query }`.
+isn't searched), so one session can contribute several matches. Errors, and a
+denied `projectId`, return `{ error, sessions: [], query }`.
 
 ---
 
@@ -159,6 +221,7 @@ isn't searched), so one session can contribute several matches. Errors return
 | `goal`       | `string`    | —       | Goal for the next session         |
 | `files`      | `string[]?` | —       | Files to reference as `@file`     |
 | `baseBranch` | `string?`   | —       | **Accepted but currently unused** |
+| `projectId`  | `string?`   | current project | Project the NEW session is created in. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
 
 **Returns:**
 ```jsonc
@@ -181,23 +244,32 @@ brand-new, empty session — never `session.fork` (copies history) and never
 plus the draft text for manual review and send. `baseBranch` is accepted but
 still unused.
 
+With an **allowed** `projectId`, the target project's `project.worktree` is
+looked up and passed as `query.directory`, so the new session is created in
+that project rather than the current one. The SDK has no `projectId` parameter
+on `session.create`; the directory is the only scoping mechanism.
+
 ---
 
 ## Tool 4: session_archive
 
 **Purpose:** Mark a session archived, non-destructively.
 
-**Args:** `sessionId: string`, `reason?: string`.
+**Args:** `sessionId: string`, `reason?: string`, `projectId?: string`
+(current project by default — see
+[The `projectId` argument](#the-projectid-argument)).
 
 **Returns:** `{ success: true, sessionId, archivedAt, message }`.
 
 **Behaviour:**
 
 1. `getSession(sessionId)` — unknown id → `Session not found: <id>`.
-2. Write a record into the plugin's JSON index, **not** into `opencode.db`
+2. Project check — a session of another project is refused, see
+   [Behaviour change 2](#behaviour-change-2--the-sessionid-scoped-tools-refuse-foreign-sessions).
+3. Write a record into the plugin's JSON index, **not** into `opencode.db`
    (the database is opened read-only; see ADR-0002, D2).
-3. Re-archiving an already-indexed session → `Session is already archived: <id>`.
-4. A session OpenCode itself flagged (`time_archived` set) →
+4. Re-archiving an already-indexed session → `Session is already archived: <id>`.
+5. A session OpenCode itself flagged (`time_archived` set) →
    `Session is already archived by OpenCode: <id>`.
 
 **Index file:** `<project>/.opencode/session-archive.json` — `records` is a map
@@ -224,11 +296,15 @@ The path can be overridden with `SESSION_MANAGER_ARCHIVE_INDEX`; otherwise it is
 
 **Purpose:** Restore a session archived by this plugin.
 
-**Args:** `sessionId: string`.
+**Args:** `sessionId: string`, `projectId?: string` (current project by default
+— see [The `projectId` argument](#the-projectid-argument)).
 
 **Returns:** `{ success: true, sessionId, restoredAt, message }`.
 
-**Behaviour:** unknown id → `Session not found: <id>`; not archived →
+**Behaviour:** unknown id → `Session not found: <id>`; a session of another
+project → refused, see
+[Behaviour change 2](#behaviour-change-2--the-sessionid-scoped-tools-refuse-foreign-sessions);
+not archived →
 `Session is not archived: <id>`; archived by OpenCode itself →
 `Session was archived by OpenCode, not by this plugin: <id>. opencode.db is
 read-only here, so it cannot be restored by the plugin.` Otherwise the record is
@@ -247,6 +323,7 @@ removed from the index.
 | `sessionId`       | `string`               | —            | Session to export        |
 | `format`          | `"markdown" \| "json"` | `"markdown"` | Output format            |
 | `includeMetadata` | `boolean`              | `true`       | Prepend session metadata |
+| `projectId`       | `string?`              | current project | Project to scope to; a session of another project is refused — see [The `projectId` argument](#the-projectid-argument) |
 
 **Returns:** `{ success: true, sessionId, format, content }` — `content` is the
 rendered document as a string. **Nothing is written to disk**; the caller decides
@@ -294,7 +371,9 @@ does not expose it yet.
 
 **Purpose:** Report session metrics.
 
-**Args:** `sessionId: string`.
+**Args:** `sessionId: string`, `projectId?: string` (current project by default;
+a session of another project is refused — see
+[The `projectId` argument](#the-projectid-argument)).
 
 **Returns:**
 
@@ -338,6 +417,7 @@ the parts whose `$.type` is `tool`; `toolsUsed` reads `$.tool` from those parts.
 | ----------- | --------- | ------- | --------------------------------- |
 | `sessionId` | `string`  | —       | Session to read                   |
 | `limit`     | `int > 0` | —       | Keep only the **last** N messages |
+| `projectId` | `string?` | current project | Project to scope to; a session of another project is refused — see [The `projectId` argument](#the-projectid-argument) |
 
 **Returns:** `{ success: true, sessionId, messageCount, transcript }`.
 
@@ -351,7 +431,9 @@ text parts of that message, in `part.id` order.
 
 **Purpose:** Permanently remove a session.
 
-**Args:** `sessionId: string`, `force: boolean` (default `false`).
+**Args:** `sessionId: string`, `force: boolean` (default `false`),
+`projectId?: string` (current project by default; a session of another project
+is refused — see [The `projectId` argument](#the-projectid-argument)).
 
 **Returns:** `{ success: true, sessionId, message }`.
 
@@ -387,6 +469,64 @@ the file's convention, though this tool can basically never fail.
 
 ---
 
+## Tool 11: session_list_projects
+
+**Purpose:** List every project OpenCode knows about, with each project's last
+activity — the lookup table for the `projectId` argument of the other tools.
+
+**Args:** none. There is deliberately no `projectId`: the tool is cross-project
+by definition.
+
+**Gating:** fully gated, with no "current project" fallback. It returns data
+only when **both** `crossProject.enabled` **and**
+`crossProject.tools.session_list_projects` are `true`. Its per-tool flag is the
+only one that ships as `true` (see `DEFAULT_TOOL_FLAGS` in
+`src/runtime/settings.ts`), so in practice turning on `crossProject.enabled` is
+enough — but either switch alone denies.
+
+**Returns:**
+
+```jsonc
+{
+  "success": true,
+  "projects": [
+    {
+      "id": "prj_abc123",
+      "path": "C:\\Projects\\AI\\opencode-session-manager", // project.worktree
+      "lastActivity": 1758000000000                         // epoch ms, or null
+    }
+  ],
+  "currentProjectId": "prj_abc123"   // null when the current directory matches no project
+}
+```
+
+**Behaviour:**
+
+1. `listProjects()` — one read-only query:
+   `SELECT p.id, p.worktree, MAX(s.time_updated) AS last_activity FROM project p
+   LEFT JOIN session s ON s.project_id = p.id GROUP BY p.id ORDER BY last_activity DESC`.
+2. Ordering is **most recently active first**. `project` has no last-activity
+   column of its own, so it is derived from the project's sessions. A project
+   with no sessions gets `lastActivity: null` and sorts **last** (SQLite already
+   puts NULLs last under `DESC`).
+3. `path` is `project.worktree` verbatim, exactly as OpenCode stored it.
+4. `currentProjectId` is resolved by matching the plugin's directory against
+   `project.worktree`, path-normalized (absolute, trailing separator stripped,
+   case-insensitive) so Windows separator/case differences do not cause a miss.
+
+**Error shape:** `{ success: false, error }`, with no `projects` key. When the
+gate refuses, `error` is the canonical denial message:
+
+```
+Cross-project access is disabled for session_list_projects. Enable
+"crossProject.enabled" and "crossProject.tools.session_list_projects" in
+.opencode/session-manager.jsonc (or ~/.config/opencode/session-manager.jsonc).
+```
+
+**Status:** implemented (Phase 3a).
+
+---
+
 ## Error handling
 
 Tools return errors as JSON rather than throwing:
@@ -395,7 +535,7 @@ Tools return errors as JSON rather than throwing:
 - `session_search` → `{ error, sessions: [], query }`
 - `session_handoff` → `{ error }`
 - `session_get_current_id` → `{ error }`
-- all others → `{ success: false, error }`
+- all others (including `session_list_projects`) → `{ success: false, error }`
 
 `error` is a human-readable message string; there is no error-code enum. Common
 messages:
@@ -409,6 +549,9 @@ messages:
 | `OpenCode database not found. Tried: …`                                                                         | Every probe path missing; set `OPENCODE_DB` |
 | `OpenCode database schema at <path> is not compatible with this plugin (missing tables: …; missing columns: …)` | The drift guard fired at init               |
 | `Failed to <action>: <sqlite message>`                                                                          | Any query error, also logged at `error`     |
+| `Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and "crossProject.tools.<tool>" …`   | A foreign `projectId`, or `session_list_projects`, with the gate closed |
+| `Unknown project id: <id>`                                                                                      | Access granted, but no `project` row has that id |
+| `Session <id> belongs to project <a>, not the resolved scope <b>. …`                                            | A `sessionId`-scoped tool got a session from another project |
 
 Every failure is also emitted through the logger (below) before being returned.
 

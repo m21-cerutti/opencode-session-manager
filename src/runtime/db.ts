@@ -20,10 +20,12 @@
  * recompute them from messages.
  */
 
+import { resolve as resolvePath, sep } from "node:path";
+
 import { assertSchema, getConfig } from "./config";
 import { logError, logInfo } from "./logger";
 import { openReadOnly, type SqlDatabase } from "./sqlite";
-import type { Session, SessionMessage } from "./types";
+import type { ProjectSummary, Session, SessionMessage } from "./types";
 
 let dbInstance: SqlDatabase | null = null;
 
@@ -450,5 +452,83 @@ export function searchSessions(
     return { sessions: rows.map(toSession), matchCount };
   } catch (error) {
     return fail("search sessions", error);
+  }
+}
+
+/**
+ * Normalize a filesystem path for comparison: resolve to an absolute path
+ * (also handles `project.worktree` rows that use forward slashes on
+ * Windows — `path.resolve` accepts either separator and normalizes to the
+ * platform's own), strip a trailing separator, and lowercase. Lowercasing
+ * makes the compare case-insensitive everywhere, matching Windows semantics
+ * (the platform this plugin is primarily verified on); harmless on
+ * case-sensitive filesystems since it is only used for equality checks here.
+ */
+function normalizePathForCompare(path: string): string {
+  const resolved = resolvePath(path);
+  const trimmed = resolved.length > 1 && resolved.endsWith(sep) ? resolved.slice(0, -sep.length) : resolved;
+  return trimmed.toLowerCase();
+}
+
+/** Raw shape of a `project` row used by listProjects / getProjectIdForDirectory. */
+interface ProjectRow {
+  id: string;
+  worktree: string;
+  last_activity: number | null;
+}
+
+/**
+ * List every project known to OpenCode, with each project's last activity
+ * derived from its sessions (`project` has no last-activity column of its
+ * own — see tmp/research_project_schema_and_sdk.md section 4).
+ * Sorted by last activity, most recent first; projects with no sessions
+ * (`lastActivity: null`) sort last (SQLite's default NULL-ordering already
+ * puts NULLs last under DESC, so no explicit NULLS LAST clause is needed).
+ */
+export function listProjects(): ProjectSummary[] {
+  const db = initDb();
+
+  try {
+    const rows = db
+      .prepare(
+        `SELECT p.id, p.worktree, MAX(s.time_updated) AS last_activity
+           FROM project p
+      LEFT JOIN session s ON s.project_id = p.id
+          GROUP BY p.id
+          ORDER BY last_activity DESC`
+      )
+      .all() as ProjectRow[];
+
+    return rows.map((row) => ({
+      id: row.id,
+      path: row.worktree,
+      lastActivity: row.last_activity ?? null,
+    }));
+  } catch (error) {
+    return fail("list projects", error);
+  }
+}
+
+/**
+ * Resolve the `project.id` whose `worktree` matches `directory`, or `null`
+ * when no project matches. Comparison is path-normalized (see
+ * `normalizePathForCompare`) so Windows path-separator/case differences
+ * between `directory` (as OpenCode passes it to the plugin) and the stored
+ * `worktree` value don't cause a false miss.
+ */
+export function getProjectIdForDirectory(directory: string): string | null {
+  const db = initDb();
+
+  try {
+    const rows = db.prepare(`SELECT id, worktree FROM project`).all() as Array<{
+      id: string;
+      worktree: string;
+    }>;
+
+    const target = normalizePathForCompare(directory);
+    const match = rows.find((row) => normalizePathForCompare(row.worktree) === target);
+    return match ? match.id : null;
+  } catch (error) {
+    return fail("resolve project id for directory", error);
   }
 }

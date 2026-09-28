@@ -68,6 +68,12 @@ export interface SearchOptions {
   };
 }
 
+export interface ProjectSummary {
+  id: string;
+  path: string; // project.worktree
+  lastActivity: number | null; // UNIX epoch ms, MAX(session.time_updated); null if no sessions
+}
+
 export interface SearchResult {
   id: string;
   title: string;

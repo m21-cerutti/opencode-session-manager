@@ -1,8 +1,13 @@
 /**
- * Tests for the remaining 8 plugin tools against a fixture database (N8).
+ * Tests for the remaining plugin tools against a fixture database (N8).
  *
- * session_list has its own suite (session-list.test.ts). Together the two
- * files cover all 9 tools. No test touches the real opencode.db.
+ * session_list has its own suite (session-list.test.ts) and the project
+ * scoping rules have theirs (project-scope.test.ts). Together the three files
+ * cover all 11 tools. No test touches the real opencode.db.
+ *
+ * This fixture does NOT register its directory as a project, so the current
+ * project is unresolvable and every tool takes the unscoped fallback — the
+ * behaviour these pre-scoping assertions were written against.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -48,7 +53,7 @@ describe("plugin tools", () => {
   });
 
   describe("registration", () => {
-    it("exposes all 10 tools", () => {
+    it("exposes all 11 tools", () => {
       expect(Object.keys(fixture.tools).sort()).toEqual(
         [
           "session_analyze",
@@ -58,6 +63,7 @@ describe("plugin tools", () => {
           "session_get_current_id",
           "session_handoff",
           "session_list",
+          "session_list_projects",
           "session_read_transcript",
           "session_search",
           "session_unarchive",

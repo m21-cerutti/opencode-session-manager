@@ -79,14 +79,19 @@ describe('CLI (Bun runtime)', () => {
       const fs = require('fs');
       const stats = fs.statSync('dist/session-manager.js');
 
-      // Budget, not a minification check: the bundle carries 9 tools plus the
-      // runtime drivers (sqlite/config/db/archive/metrics/transcript). SQLite
-      // drivers stay external, so this only tracks plugin code.
+      // Budget, not a minification check: the bundle carries 11 tools plus the
+      // runtime drivers (sqlite/config/db/archive/metrics/transcript/settings).
+      // SQLite drivers stay external, so this only tracks plugin code.
       // Raised 30KB -> 45KB when the real DB layer replaced the mock (N-A).
       // Raised 45KB -> 90KB when zod and jsonc-parser moved from bare imports
       // to bundled (tsup noExternal), making the dist self-contained apart
       // from the host's own @opencode-ai/* API.
-      expect(stats.size).toBeLessThan(90000);
+      // Raised 90KB -> 230KB (Phase 3a): the 90KB figure was an estimate that
+      // was never re-measured — bundling zod v3 unminified alone costs ~150KB,
+      // and the build has been ~209KB since settings.ts landed. The budget is
+      // back to what it is for: catching an unexpected jump, not the known
+      // cost of the vendored dependencies.
+      expect(stats.size).toBeLessThan(230000);
     });
   });
 

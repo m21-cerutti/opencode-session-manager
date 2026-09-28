@@ -23,6 +23,47 @@ Detailed breakdown of what each public solution provides. See `research_opencode
 
 ---
 
+## This plugin — project scoping (Phase 3a)
+
+The matrix above rates "Global cross-project view" as a binary. In practice the
+ecosystem splits into two camps: tools that only ever see the current project,
+and tools that silently see **everything** (Archive-Session-Manager,
+opencode-history-search, the GUI). Neither is what you want when an agent is
+driving: the first cannot answer "what did I do in the other repo?", the second
+lets a stray `session_delete` hit a project you were not working in.
+
+This plugin implements a third option — **scoped by default, cross-project on
+explicit opt-in, per tool**:
+
+| Aspect | Behaviour |
+|---|---|
+| Default scope | The current project (the directory OpenCode loaded the plugin in), resolved by matching that directory against `project.worktree` |
+| Selecting another project | The optional `projectId` argument on 9 tools |
+| Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>` in `session-manager.jsonc`; both default to `false` |
+| Refusal | Fail-closed, with a message naming the project and both switches to flip |
+| Unresolvable current project | Falls back to unscoped behaviour with a warning — never a hard failure |
+
+So `session_search` no longer leaks another repo's conversations by accident,
+and `session_delete` cannot reach outside the current project unless you turned
+its flag on yourself.
+
+### New tool: `session_list_projects`
+
+The discovery half of the feature: it returns every project OpenCode knows
+about as `{ id, path, lastActivity }`, most recently active first (projects
+with no sessions last, `lastActivity: null`), plus `currentProjectId`. It takes
+no arguments and is the source of the ids every `projectId` argument expects.
+
+Because it is cross-project by definition it has no "current project" fallback:
+it is gated outright, and its per-tool flag is the only one that ships as
+`true` — so enabling `crossProject.enabled` is enough to turn it on, and either
+switch alone still denies.
+
+Full argument tables, response shapes and exact error strings:
+[TOOL_SPEC.md](TOOL_SPEC.md#project-scope-and-settings).
+
+---
+
 ## Solution Profiles
 
 ### opencode-handoff (joshuadavidthomas) — 167★ / 1,511 dl/mo

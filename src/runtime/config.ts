@@ -131,6 +131,7 @@ export const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   ],
   message: ["id", "session_id", "time_created", "time_updated", "data"],
   part: ["id", "message_id", "session_id", "time_created", "data"],
+  project: ["id", "worktree", "time_created", "time_updated"],
 };
 
 export interface SchemaDrift {
