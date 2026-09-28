@@ -3,9 +3,10 @@
 11 tools, complete session lifecycle, single plugin, all implemented in
 `src/plugin/index.ts`.
 
-This document describes what the plugin **actually does** as of 2026-09-16
-(`src/plugin/index.ts`). Where a tool is still a placeholder or not yet built
-it says so.
+This document describes what the plugin **actually does** as of 2026-09-28
+(`src/plugin/index.ts`). All 11 tools are implemented; where an *argument* is
+accepted but not yet honoured, it says so (today: only `session_search`'s
+`fuzzy`).
 
 **Conventions used below:**
 
@@ -42,7 +43,9 @@ project directory, absolute paths are used verbatim.
 
 See [README — Configuration](../README.md#configuration-optional) for both file
 locations, the merge rule (project wins per key, `crossProject.tools` merges
-entry by entry) and a fully commented example.
+entry by entry) and a fully commented example. The reasoning behind the
+default-deny model, and the options rejected on the way to it, are recorded in
+[ADR-0004](adr/0004_cross_project_permission_model.md).
 
 ### The `projectId` argument
 
@@ -98,7 +101,11 @@ directory** (the SDK's `session.create` has no `projectId` parameter, only
 `query.directory`).
 
 **Status:** implemented in Phase 3a. Covered by
-`tests/tools/project-scope.test.ts` and `tests/runtime/db-projects.test.ts`.
+`tests/tools/project-scope.test.ts`, `tests/runtime/db-projects.test.ts`,
+`tests/runtime/settings.test.ts` (the loader, merge order and fail-closed
+parsing) and `tests/runtime/db-schema.test.ts` (a live, read-only drift alarm
+over the `session`/`message`/`part`/`project` tables, skipped when no database
+is present).
 
 ---
 
@@ -431,8 +438,9 @@ All are returned as `{ success: false, error }`, with no `path` and no `content`
 | --- | --- |
 | Unknown session | `Session not found: <id>` |
 | Session of another project | The scope message in [Behaviour change 2](#behaviour-change-2--the-sessionid-scoped-tools-refuse-foreign-sessions) — checked **before** any directory or file is created |
+| Project directory unresolvable | `Project directory unavailable for export` |
 | Directory cannot be created | `Failed to create export directory <dir>: <reason>` |
-| File cannot be written | `Failed to write export to <path>: <reason>` |
+| File cannot be written | `Failed to write export to <path>: <reason>` — including the 100th `-N` collision attempt |
 
 A failed export leaves nothing behind: the write is a single `writeFileSync`, so
 there is no partial file, and a failed `mkdir` creates no directory.
@@ -572,13 +580,31 @@ text parts of that message, in `part.id` order.
 `projectId?: string` (current project by default; a session of another project
 is refused — see [The `projectId` argument](#the-projectid-argument)).
 
-**Returns:** `{ success: true, sessionId, message }`.
+**Returns:** `{ success: true, sessionId, message }` — `message` is
+`Session <sessionId> deleted`.
 
-**Status: placeholder.** It validates that the session exists and then returns
-`"Session deleted successfully (placeholder — requires write access)"` **without
-deleting anything**. Real deletion must go through `opencode session delete <id>`
-or the SDK's `session.delete`, because `opencode.db` is opened read-only
-(ADR-0002, D2). The `force` argument is accepted but not yet enforced.
+**Status: implemented.** The deletion is real and irreversible. `opencode.db`
+stays **read-only** in this plugin (ADR-0002, D2), so the row is not deleted
+here: the tool calls the SDK's `client.session.delete({ path: { id } })` and lets
+OpenCode itself perform the write.
+
+**Behaviour, in order:**
+
+1. `getSession(sessionId)` — unknown id → `Session not found: <id>`.
+2. Project scope, then the foreign-session check — see
+   [Behaviour change 2](#behaviour-change-2--the-sessionid-scoped-tools-refuse-foreign-sessions).
+3. **`force` is enforced.** Anything other than `force: true` aborts with
+   `Refusing to delete <id>: pass force:true to confirm permanent deletion`,
+   before any SDK call. The default is `false`, so a bare
+   `session_delete(sessionId)` never deletes.
+4. `SDK client unavailable: the plugin was not initialised` when no client was
+   captured at init.
+5. The SDK result is checked twice: a non-null `result.error` →
+   `Delete rejected by OpenCode: <message>`; a `result.data` that is not exactly
+   `true` → `OpenCode did not delete session <id>`. Only a literal `true`
+   counts as success.
+6. Success is logged at **`warn`** with the session id — deliberately, as the
+   plugin's only destructive operation leaves an audit line.
 
 ---
 
@@ -688,6 +714,11 @@ messages:
 | `Failed to <action>: <sqlite message>`                                                                          | Any query error, also logged at `error`     |
 | `Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and "crossProject.tools.<tool>" …`   | A foreign `projectId`, or `session_list_projects`, with the gate closed |
 | `Unknown project id: <id>`                                                                                      | Access granted, but no `project` row has that id |
+| `Failed to verify project id <id>: <message>`                                                                   | Access granted, but the `project` lookup itself failed |
+| `Refusing to delete <id>: pass force:true to confirm permanent deletion`                                        | `session_delete` called without `force: true` |
+| `Delete rejected by OpenCode: <message>` / `OpenCode did not delete session <id>`                               | The SDK refused the delete, or did not confirm it with `true` |
+| `Session creation rejected by OpenCode: <message>` / `OpenCode did not return a new session id`                 | `session_handoff`'s `session.create` failed |
+| `SDK client unavailable: the plugin was not initialised`                                                        | `session_delete` / `session_handoff` with no SDK client captured at init |
 | `Session <id> belongs to project <a>, not the resolved scope <b>. …`                                            | A `sessionId`-scoped tool got a session from another project |
 | `Branch "<branch>" does not exist in <directory>`                                                               | `session_handoff` with a `baseBranch` that is not a local branch |
 | `Cannot validate baseBranch "<branch>": <directory> is not a git repository, or git is not installed`            | `session_handoff` with a `baseBranch` in a non-repo directory, or without git |
@@ -702,6 +733,12 @@ Every failure is also emitted through the logger (below) before being returned.
 
 Optional, read at plugin init from the project directory. JSONC (comments
 allowed). Unknown keys are ignored; a malformed file is ignored rather than fatal.
+
+`logLevel` and `logFile` are read by the logger (`readLoggerConfig` in
+`src/runtime/logger.ts`), which consults the **project** file only — unlike
+`crossProject` / `export`, they are **not** merged from
+`~/.config/opencode/session-manager.jsonc`. Use `SESSION_MANAGER_LOG_LEVEL` for a
+machine-wide level.
 
 ```jsonc
 {

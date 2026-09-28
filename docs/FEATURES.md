@@ -60,7 +60,9 @@ it is gated outright, and its per-tool flag is the only one that ships as
 switch alone still denies.
 
 Full argument tables, response shapes and exact error strings:
-[TOOL_SPEC.md](TOOL_SPEC.md#project-scope-and-settings).
+[TOOL_SPEC.md](TOOL_SPEC.md#project-scope-and-settings). The decision itself,
+including the four alternatives that were rejected:
+[ADR-0004](adr/0004_cross_project_permission_model.md).
 
 ---
 
@@ -298,8 +300,22 @@ appended instead. No `.gitignore` entry is added on your behalf; adding
 ### Archive sessions
 Move sessions to an "archive" area (logical grouping, usually in the DB). Useful for: organizing, reducing clutter, keeping production sessions clean.
 
+**In this plugin (`session_archive` / `session_unarchive`):** the archive state
+lives in the plugin's own JSON index (`.opencode/session-archive.json`), never in
+`opencode.db`, which is opened read-only. `session_list` treats both notions of
+archived as one, so a session OpenCode itself flagged still filters correctly —
+but it cannot be *un*archived by this plugin, and the tool says so instead of
+failing silently.
+
 ### Delete sessions
 Permanently remove a session. Useful for: cleanup, removing failed experiments, freeing storage.
+
+**In this plugin (`session_delete`):** real, irreversible deletion, performed by
+OpenCode through the SDK (`client.session.delete`) rather than by a SQL statement
+— the database stays read-only here. Three guards apply: the call is refused
+unless `force: true` is passed explicitly, a session outside the current project
+is refused unless `crossProject.tools.session_delete` is turned on, and every
+successful deletion leaves a `warn` line in the log as an audit trail.
 
 ### Analyze metrics
 Report on tokens, cost, tool calls per session or across chains. Useful for: cost tracking, identifying expensive patterns, debugging model behavior.
@@ -312,6 +328,10 @@ See and operate on sessions from all projects, not just the current one. Useful 
 
 ### Zero-config auto-export
 Export transcripts automatically on `session.idle` without any user action. Useful for: passive audit trails, vault integration (Obsidian, Logseq).
+
+**Not implemented in this plugin.** It registers no event hooks at all —
+`session_export` is on-demand only. Listed here because the matrix above rates
+the ecosystem on it.
 
 ### CLI interface
 Command-line tools or shell commands (not just agent-facing tools). Useful for: automation, scripting, headless environments.

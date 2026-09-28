@@ -5,12 +5,13 @@ You are an assistant for OpenCode session management plugin development.
 ## Project facts (high signal)
 
 - **Type:** Comprehensive OpenCode plugin for complete session lifecycle management.
-- **Scope:** 9 features (handoff, search, list, archive, unarchive, delete, export, analyze, read_transcript) in a single, self-contained plugin.
+- **Scope:** 11 tools (handoff, search, list, archive, unarchive, delete, export, analyze, read_transcript, get_current_id, list_projects) in a single, self-contained plugin.
 - **Constraints:** Minimal external dependencies (`better-sqlite3` only, with a `node:sqlite` fallback), no server, works on both CLI (Bun) and Desktop (Electron/Node), DB path probed at runtime.
-- **Status:** Research complete; Design phase in progress.
-- **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite via `@opencode-ai/sdk`.
+- **Status:** All 11 tools implemented; 291 vitest tests passing. Publish phase (PUB1–PUB6) open.
+- **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite read-only via `better-sqlite3` / `node:sqlite`; session writes (create, delete) via the SDK client from `@opencode-ai/plugin`.
 - **Key files:**
   - `README.md` — feature overview, installation, tools reference
+  - `docs/TOOL_SPEC.md` — the detailed tool contract (args, returns, exact error strings)
   - `docs/research_opencode_session_management.md` — why we built this (vs. ecosystem approach)
   - `TODO.md` — phase tracking (Design → Runtime → Tools → Testing → Publish)
   - `IDEA.md` — future directions (templates, health checks, session merge, etc.)
@@ -20,7 +21,8 @@ You are an assistant for OpenCode session management plugin development.
 - **Never hardcode paths.** Probe the DB path at runtime, first existing wins: `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` (the real path on every OS) → `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db` (kept last for future-proofing; it does not exist today).
 - **Test both runtimes:** CLI (Bun) and Desktop (Electron/Node) before commit. Use `pnpm test` (runs `test:desktop`, which loads the built bundle under Electron/Node and queries the running Desktop server, then `test:vitest`).
 - **Minimal external dependencies.** No Python, no servers, no other plugins. Runtime deps: `@opencode-ai/plugin`, `zod`, `jsonc-parser`, plus `better-sqlite3` (falls back to the built-in `node:sqlite` when the native module cannot load). Adding anything else needs a new ADR.
-- **No schema mutations.** Read from OpenCode's `session`/`message`/`part` tables; never modify them. Archive metadata is separate.
+- **No schema mutations.** Read from OpenCode's `session`/`message`/`part`/`project` tables; never modify them. Archive metadata is separate.
+- **Cross-project access is default-deny (ADR-0004).** Tools are scoped to the current project; reaching another one needs `crossProject.enabled` **and** that tool's flag in `session-manager.jsonc`. A new tool must be added to `TOOL_NAMES`/`DEFAULT_TOOL_FLAGS` in `src/runtime/settings.ts`, or it can never be granted cross-project access.
 - **In-process, synchronous.** All operations complete in the same session, no background servers.
 - **All changes to this file require user approval before commit.**
 
@@ -121,14 +123,16 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 opencode-session-manager/
 ├── src/
 │   ├── plugin/
-│   │   └── index.ts            # Entry: all 10 session_* tools, defined inline
+│   │   └── index.ts            # Entry: all 11 session_* tools, defined inline
 │   └── runtime/
 │       ├── archive.ts          # Plugin-owned archive index
-│       ├── config.ts
+│       ├── config.ts           # DB path probe + schema drift guard
 │       ├── db.ts               # DB path probing + queries (read-only)
+│       ├── git.ts              # Read-only git helpers (session_handoff baseBranch)
 │       ├── logger.ts
 │       ├── metrics.ts          # session_analyze aggregation
 │       ├── search-filter.ts
+│       ├── settings.ts         # session-manager.jsonc loader (global + project)
 │       ├── sqlite.ts           # better-sqlite3, falls back to node:sqlite
 │       ├── transcript.ts
 │       └── types.ts
@@ -136,20 +140,24 @@ opencode-session-manager/
 │   ├── FEATURES.md
 │   ├── TOOL_SPEC.md
 │   ├── research_opencode_session_management.md
-│   └── adr/                    # 0001 plugin, 0002 sqlite-vs-cli-vs-api, 0003 dev wiring
+│   └── adr/                    # 0001 plugin, 0002 sqlite-vs-cli-vs-api,
+│                               # 0003 dev wiring, 0004 cross-project permissions
 ├── tests/
 │   ├── cli.test.ts
 │   ├── desktop.test.ts
 │   ├── load-plugin.mjs         # runtime-agnostic load probe (LOAD_OK / LOAD_FAIL)
 │   ├── verify-desktop.ps1      # test:desktop — static load + live Desktop tool-list check
 │   ├── test-utils.ts
-│   ├── runtime/logger.test.ts
-│   └── tools/                  # fixture.ts + session-list / session-tools suites
+│   ├── runtime/                # db-projects, db-schema, git, logger, settings
+│   └── tools/                  # fixture.ts + project-scope, session-export-write,
+│                               # session-handoff, session-list,
+│                               # session-read-transcript, session-tools
 ├── scripts/
 │   ├── setup-dev.ts            # npm link wiring, preserves sibling plugin links
 │   └── lint_markdown.ps1
 ├── templates/adr.md
-├── .opencode/                  # session-archive.json (written by session_archive)
+├── .opencode/                  # session-archive.json (session_archive), exports/
+│                               # (session_export), optional session-manager.jsonc
 ├── tmp/                        # gitignored scratch
 ├── package.json
 ├── pnpm-workspace.yaml
