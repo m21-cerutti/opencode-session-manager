@@ -18,19 +18,51 @@ it says so.
 
 ---
 
+## Project scope and settings
+
+Tools are **scoped to the current project directory**. Whether a tool may reach
+sessions belonging to *other* projects is decided by `session-manager.jsonc`
+(`src/runtime/settings.ts`), never by a tool argument. Two switches must both be
+on: `crossProject.enabled` and that tool's own `crossProject.tools.<tool_name>`.
+Both default to `false`, so cross-project access is **denied by default**; the
+only per-tool flag that ships as `true` is `session_list_projects`, which still
+needs `crossProject.enabled`.
+
+When access is denied the tool reports the canonical message:
+
+```
+Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and
+"crossProject.tools.<tool>" in .opencode/session-manager.jsonc (or
+~/.config/opencode/session-manager.jsonc).
+```
+
+The same file holds `export.directory` (default `.opencode/exports`), the target
+directory for exported transcripts — relative paths resolve against the project
+directory, absolute paths are used verbatim.
+
+See [README — Configuration](../README.md#configuration-optional) for both file
+locations, the merge rule (project wins per key, `crossProject.tools` merges
+entry by entry) and a fully commented example.
+
+**Status:** the settings module and its tests are in place. Wiring the tools to
+it lands in later phases, so the per-tool sections below do not yet describe
+project filtering or denial behaviour.
+
+---
+
 ## Tool 1: session_list
 
 **Purpose:** List sessions with optional filters.
 
 **Args:**
 
-| Name | Type | Default | Meaning |
-|------|------|---------|---------|
-| `archived` | `boolean?` | — | `true` = archived only, `false` = active only, omitted = all |
-| `limit` | `int > 0` | `20` | Maximum rows |
-| `offset` | `int >= 0` | `0` | Rows to skip |
-| `sortBy` | `"created" \| "updated" \| "title"` | `"updated"` | Sort field |
-| `order` | `"asc" \| "desc"` | `"desc"` | Sort direction |
+| Name       | Type                                | Default     | Meaning                                                      |
+| ---------- | ----------------------------------- | ----------- | ------------------------------------------------------------ |
+| `archived` | `boolean?`                          | —           | `true` = archived only, `false` = active only, omitted = all |
+| `limit`    | `int > 0`                           | `20`        | Maximum rows                                                 |
+| `offset`   | `int >= 0`                          | `0`         | Rows to skip                                                 |
+| `sortBy`   | `"created" \| "updated" \| "title"` | `"updated"` | Sort field                                                   |
+| `order`    | `"asc" \| "desc"`                   | `"desc"`    | Sort direction                                               |
 
 **Returns:**
 ```jsonc
@@ -69,13 +101,13 @@ it says so.
 
 **Args:**
 
-| Name | Type | Default | Meaning |
-|------|------|---------|---------|
-| `query` | `string` | — | Search string, or regex pattern when `regex: true` |
-| `regex` | `boolean` | `false` | When `true`, `query` is compiled as a JS `RegExp` and tested against title/content in JS instead of SQL `LIKE` (IMPL4) |
-| `fuzzy` | `boolean` | `true` | **Accepted but not yet implemented** |
-| `scope` | `"title" \| "content" \| "both"` | `"both"` | Restrict the match target: session title only, text parts only, or both (IMPL4) |
-| `limit` | `int > 0` | `50` | Maximum sessions returned |
+| Name    | Type                             | Default  | Meaning                                                                                                                |
+| ------- | -------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `query` | `string`                         | —        | Search string, or regex pattern when `regex: true`                                                                     |
+| `regex` | `boolean`                        | `false`  | When `true`, `query` is compiled as a JS `RegExp` and tested against title/content in JS instead of SQL `LIKE` (IMPL4) |
+| `fuzzy` | `boolean`                        | `true`   | **Accepted but not yet implemented**                                                                                   |
+| `scope` | `"title" \| "content" \| "both"` | `"both"` | Restrict the match target: session title only, text parts only, or both (IMPL4)                                        |
+| `limit` | `int > 0`                        | `50`     | Maximum sessions returned                                                                                              |
 
 **Returns:**
 ```jsonc
@@ -122,11 +154,11 @@ isn't searched), so one session can contribute several matches. Errors return
 
 **Args:**
 
-| Name | Type | Default | Meaning |
-|------|------|---------|---------|
-| `goal` | `string` | — | Goal for the next session |
-| `files` | `string[]?` | — | Files to reference as `@file` |
-| `baseBranch` | `string?` | — | **Accepted but currently unused** |
+| Name         | Type        | Default | Meaning                           |
+| ------------ | ----------- | ------- | --------------------------------- |
+| `goal`       | `string`    | —       | Goal for the next session         |
+| `files`      | `string[]?` | —       | Files to reference as `@file`     |
+| `baseBranch` | `string?`   | —       | **Accepted but currently unused** |
 
 **Returns:**
 ```jsonc
@@ -210,30 +242,26 @@ removed from the index.
 
 **Args:**
 
-| Name | Type | Default | Meaning |
-|------|------|---------|---------|
-| `sessionId` | `string` | — | Session to export |
-| `format` | `"markdown" \| "json"` | `"markdown"` | Output format |
-| `includeMetadata` | `boolean` | `true` | Prepend session metadata |
+| Name              | Type                   | Default      | Meaning                  |
+| ----------------- | ---------------------- | ------------ | ------------------------ |
+| `sessionId`       | `string`               | —            | Session to export        |
+| `format`          | `"markdown" \| "json"` | `"markdown"` | Output format            |
+| `includeMetadata` | `boolean`              | `true`       | Prepend session metadata |
 
 **Returns:** `{ success: true, sessionId, format, content }` — `content` is the
 rendered document as a string. **Nothing is written to disk**; the caller decides
 what to do with it.
 
 **Markdown shape:**
+
 ```markdown
+---
 # Nightly execution plan
-
 **Session ID:** `ses_abc123`
-
 **Created:** 2026-09-15T10:30:00.000Z
-
 **Updated:** 2026-09-15T14:45:00.000Z
-
 **Messages:** 47
-
 **Tokens:** 12500
-
 ---
 
 **User**
@@ -249,6 +277,7 @@ with a node:sqlite fallback
 With `includeMetadata: false` the output starts directly at `**User**`.
 
 **JSON shape:**
+
 ```jsonc
 {
   "metadata": { "id", "title", "created", "updated", "archived", "messageCount", "tokens" },
@@ -268,6 +297,7 @@ does not expose it yet.
 **Args:** `sessionId: string`.
 
 **Returns:**
+
 ```jsonc
 {
   "success": true,
@@ -304,10 +334,10 @@ the parts whose `$.type` is `tool`; `toolsUsed` reads `$.tool` from those parts.
 
 **Args:**
 
-| Name | Type | Default | Meaning |
-|------|------|---------|---------|
-| `sessionId` | `string` | — | Session to read |
-| `limit` | `int > 0` | — | Keep only the **last** N messages |
+| Name        | Type      | Default | Meaning                           |
+| ----------- | --------- | ------- | --------------------------------- |
+| `sessionId` | `string`  | —       | Session to read                   |
+| `limit`     | `int > 0` | —       | Keep only the **last** N messages |
 
 **Returns:** `{ success: true, sessionId, messageCount, transcript }`.
 
@@ -370,15 +400,15 @@ Tools return errors as JSON rather than throwing:
 `error` is a human-readable message string; there is no error-code enum. Common
 messages:
 
-| Message | Cause |
-|---------|-------|
-| `Session not found: <id>` | Unknown session id |
-| `Session is already archived: <id>` | Already in the plugin index |
-| `Session is already archived by OpenCode: <id>` | `time_archived` set in the DB |
-| `Session is not archived: <id>` | Unarchive on an active session |
-| `OpenCode database not found. Tried: …` | Every probe path missing; set `OPENCODE_DB` |
-| `OpenCode database schema at <path> is not compatible with this plugin (missing tables: …; missing columns: …)` | The drift guard fired at init |
-| `Failed to <action>: <sqlite message>` | Any query error, also logged at `error` |
+| Message                                                                                                         | Cause                                       |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `Session not found: <id>`                                                                                       | Unknown session id                          |
+| `Session is already archived: <id>`                                                                             | Already in the plugin index                 |
+| `Session is already archived by OpenCode: <id>`                                                                 | `time_archived` set in the DB               |
+| `Session is not archived: <id>`                                                                                 | Unarchive on an active session              |
+| `OpenCode database not found. Tried: …`                                                                         | Every probe path missing; set `OPENCODE_DB` |
+| `OpenCode database schema at <path> is not compatible with this plugin (missing tables: …; missing columns: …)` | The drift guard fired at init               |
+| `Failed to <action>: <sqlite message>`                                                                          | Any query error, also logged at `error`     |
 
 Every failure is also emitted through the logger (below) before being returned.
 
@@ -405,14 +435,20 @@ allowed). Unknown keys are ignored; a malformed file is ignored rather than fata
 }
 ```
 
+The same file also carries the `crossProject` and `export` settings — see
+[Project scope and settings](#project-scope-and-settings) above and
+[README — Configuration](../README.md#configuration-optional). A global
+`~/.config/opencode/session-manager.jsonc` is merged in as well, with the project
+file winning per key.
+
 ### Environment variables
 
-| Variable | Effect |
-|----------|--------|
-| `OPENCODE_DB` | First candidate in the DB path probe (ADR-0002, D4) |
-| `XDG_DATA_HOME` | Third candidate: `$XDG_DATA_HOME/opencode/opencode.db` |
-| `SESSION_MANAGER_LOG_LEVEL` | Overrides `logLevel`; env wins over the config file |
-| `SESSION_MANAGER_ARCHIVE_INDEX` | Overrides the archive index path |
+| Variable                        | Effect                                                 |
+| ------------------------------- | ------------------------------------------------------ |
+| `OPENCODE_DB`                   | First candidate in the DB path probe (ADR-0002, D4)    |
+| `XDG_DATA_HOME`                 | Third candidate: `$XDG_DATA_HOME/opencode/opencode.db` |
+| `SESSION_MANAGER_LOG_LEVEL`     | Overrides `logLevel`; env wins over the config file    |
+| `SESSION_MANAGER_ARCHIVE_INDEX` | Overrides the archive index path                       |
 
 ### Logging
 
