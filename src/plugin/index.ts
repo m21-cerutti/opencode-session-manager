@@ -22,7 +22,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import type { Plugin } from "@opencode-ai/plugin";
+import type { Plugin, ToolContext } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import {
   getProjectIdForDirectory,
@@ -278,15 +278,24 @@ const session_search = tool({
  */
 const session_handoff = tool({
   description:
-    "Prepare a new session for future work with an editable draft prompt and file references",
+    "Prepare a new session for future work: create it and send the handoff prompt in it",
   args: {
     title: tool.schema.string().describe("Title for the created session"),
-    prompt: tool.schema.string().describe("Handoff prompt, used verbatim as the base of the draft"),
+    prompt: tool.schema
+      .string()
+      .describe("Handoff prompt, used verbatim (plus an optional base-branch line) as the sent prompt"),
+    model: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "The model the new session should run on, as provider/model (defaults to the model " +
+          "the calling session is using)"
+      ),
     baseBranch: tool.schema
       .string()
       .optional()
       .describe(
-        "Base branch to record on the draft. When given, it must already exist locally " +
+        "Base branch to record in the sent prompt. When given, it must already exist locally " +
           "(validated, never created or checked out). When omitted, the branch currently " +
           "checked out in the project's main worktree is used instead."
       ),
@@ -296,7 +305,7 @@ const session_handoff = tool({
       .describe("Project ID to scope to (defaults to the current project)"),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
       if (!sessionClient) {
         throw new Error("SDK client unavailable: the plugin was not initialised");
@@ -306,6 +315,7 @@ const session_handoff = tool({
         throw new Error("project directory unavailable: cannot scope new session");
       }
 
+      // (a) project scope resolution — unchanged.
       const scope = resolveProjectScope("session_handoff", args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
@@ -324,10 +334,37 @@ const session_handoff = tool({
         targetDirectory = target.path;
       }
 
-      // Resolve baseBranch: an explicit branch must already exist (validated,
-      // never created/switched); omitted means "whatever the project's main
-      // worktree currently has checked out". Both git helpers are read-only
-      // and never throw — see runtime/git.ts.
+      // (b) model resolution — hard error on failure, nothing created yet.
+      // Explicit args.model must already be "provider/model"; otherwise fall
+      // back to the calling session's newest assistant message.
+      let model: { providerID: string; modelID: string };
+      if (args.model !== undefined) {
+        const parsed = parseProviderModel(args.model);
+        if (!parsed) {
+          throw new Error(
+            `Invalid model "${args.model}": expected "provider/model" (e.g. ` +
+              `"anthropic/claude-opus-5"), with a non-empty provider and model on either side ` +
+              "of the first \"/\""
+          );
+        }
+        model = parsed;
+      } else {
+        const resolved = await resolveCallerModelFromHistory(sessionClient, context.sessionID);
+        if (!resolved) {
+          throw new Error(
+            "Could not resolve the calling session's current model: no assistant message was " +
+              "found in this session's history (or its provider/model fields were missing). " +
+              'Pass model: "provider/model" explicitly (e.g. "anthropic/claude-opus-5").'
+          );
+        }
+        model = resolved;
+      }
+      const modelString = `${model.providerID}/${model.modelID}`;
+
+      // (c) baseBranch resolution — unchanged. An explicit branch must
+      // already exist (validated, never created/switched); omitted means
+      // "whatever the project's main worktree currently has checked out".
+      // Both git helpers are read-only and never throw — see runtime/git.ts.
       let resolvedBaseBranch: string | null;
       if (args.baseBranch !== undefined) {
         if (!isGitRepo(targetDirectory)) {
@@ -345,22 +382,22 @@ const session_handoff = tool({
         if (resolvedBaseBranch === null) {
           logDebug(
             "session_handoff: base branch unresolved (not a git repo, git unavailable, or " +
-              "detached HEAD); draft will not include one",
+              "detached HEAD); sent prompt will not include one",
             { directory: targetDirectory }
           );
         }
       }
 
-      const draft =
+      const sentPrompt =
         resolvedBaseBranch !== null
           ? `${args.prompt}\n\nBase branch: ${resolvedBaseBranch}`
           : args.prompt;
 
-      // A brand-new, empty session scoped to the target project's directory.
-      // No `parentID` is sent: OpenCode nests a session under a parent when
-      // one is given, but never copies its messages, so "no fork of context"
-      // here simply means never using `session.fork` (copies history) or
-      // `session.prompt` (would auto-send this draft) — only `session.create`.
+      // (d) A brand-new, empty session scoped to the target project's
+      // directory. No `parentID` is sent: OpenCode nests a session under a
+      // parent when one is given, but never copies its messages, so "no fork
+      // of context" here simply means never using `session.fork` (copies
+      // history) — only `session.create`, followed by an explicit prompt.
       const result = await sessionClient.session.create({
         body: { title: args.title },
         query: { directory: targetDirectory },
@@ -376,13 +413,56 @@ const session_handoff = tool({
 
       const sessionId = result.data.id;
 
+      // (e) Send the prompt in the new session, on the resolved model.
+      // `session.promptAsync()` (POST /session/{id}/prompt_async) is
+      // documented as returning immediately ("start if needed and return
+      // immediately", sdk.gen.d.ts:180-182) and its 204 response carries no
+      // body (types.gen.d.ts:2366-2371) — unlike `session.prompt()` (POST
+      // /session/{id}/message), whose 200 response IS the finished
+      // `AssistantMessage` and would block this tool call for as long as the
+      // new session's turn takes. `promptAsync`'s body accepts the same
+      // `model: { providerID, modelID }` field as `prompt`
+      // (types.gen.d.ts:2332-2335), so it is a drop-in swap here.
+      //
+      // `query.directory` MUST repeat the one `session.create` used
+      // (`SessionPromptAsyncData.query.directory`, types.gen.d.ts:2349-2352):
+      // it is the same instance selector, so on a cross-project handoff a
+      // missing directory would address the prompt at the CURRENT project
+      // instead of the one that owns the brand-new session.
+      let promptResult;
+      try {
+        promptResult = await sessionClient.session.promptAsync({
+          path: { id: sessionId },
+          body: {
+            model: { providerID: model.providerID, modelID: model.modelID },
+            parts: [{ type: "text", text: sentPrompt }],
+          },
+          query: { directory: targetDirectory },
+        });
+      } catch (error) {
+        throw new Error(
+          `Session ${sessionId} was created, but sending the prompt failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        );
+      }
+
+      if (promptResult?.error !== undefined && promptResult.error !== null) {
+        throw new Error(
+          `Session ${sessionId} was created, but the prompt was rejected by OpenCode: ${describeSdkError(
+            promptResult.error
+          )}`
+        );
+      }
+
       return JSON.stringify(
         {
           instruction: "STOP NOW",
-          message: `New session ${sessionId} created with a draft prompt. Review the draft and send it in that session when ready.`,
+          message: `New session ${sessionId} created on model ${modelString}; the prompt has been sent and work continues in that session.`,
           sessionId,
-          draft,
+          sentPrompt,
           title: args.title,
+          model: modelString,
           baseBranch: resolvedBaseBranch,
           ...(scope.projectId !== null ? { projectId: scope.projectId } : {}),
           // Nothing to fail closed on here (handoff reads no existing session,
@@ -848,13 +928,30 @@ const session_read_transcript = tool({
  * `session_handoff` use. Declared locally so this module never imports SDK
  * types (same idiom as `LogClient` in ../runtime/logger.ts).
  *
- * Verified against `@opencode-ai/sdk` 0.15.31's generated types
+ * Verified against `@opencode-ai/sdk` 1.18.31's generated types
  * (`dist/gen/sdk.gen.d.ts` class `Session`, `dist/gen/types.gen.d.ts`
- * `SessionCreateData`/`SessionCreateResponses`/`Session`):
+ * `SessionCreateData`/`SessionCreateResponses`/`Session`/`SessionMessagesData`/
+ * `SessionMessagesResponses`/`SessionPromptAsyncData`/`SessionPromptAsyncResponses`):
  *   create<ThrowOnError extends boolean = false>(options?: Options<SessionCreateData, ThrowOnError>):
  *     RequestResult<SessionCreateResponses, SessionCreateErrors, ThrowOnError, "fields">
  *   type SessionCreateData = { body?: { parentID?: string; title?: string }; query?: { directory?: string } }
  *   type SessionCreateResponses = { 200: Session }  // Session has at least `id: string`
+ *   messages<ThrowOnError extends boolean = false>(options: Options<SessionMessagesData, ThrowOnError>):
+ *     RequestResult<SessionMessagesResponses, SessionMessagesErrors, ThrowOnError, "fields">
+ *   type SessionMessagesData = { path: { id: string }; query?: { directory?: string; limit?: number } }
+ *   type SessionMessagesResponses = { 200: Array<{ info: Message; parts: Array<Part> }> }
+ *   // `Message = UserMessage | AssistantMessage`; only `AssistantMessage` carries
+ *   // `role: "assistant"`, `providerID: string`, `modelID: string` (types.gen.d.ts:98-110).
+ *   promptAsync<ThrowOnError extends boolean = false>(options: Options<SessionPromptAsyncData, ThrowOnError>):
+ *     RequestResult<SessionPromptAsyncResponses, SessionPromptAsyncErrors, ThrowOnError, "fields">
+ *   type SessionPromptAsyncData = { path: { id: string }; body?: { model?: { providerID: string; modelID: string };
+ *     parts: Array<TextPartInput | ...> }; query?: { directory?: string } }
+ *     // url: "/session/{id}/prompt_async" (types.gen.d.ts:2329-2353)
+ *   type SessionPromptAsyncResponses = { 204: void }  // "Prompt accepted" — no data payload (types.gen.d.ts:2366-2371)
+ *   // Chosen over the sibling `prompt` (POST /session/{id}/message): sdk.gen.d.ts's own doc comment for
+ *   // `promptAsync` says "start if needed and return immediately" (sdk.gen.d.ts:180-182); `prompt`'s doc
+ *   // comment omits that qualifier (sdk.gen.d.ts:172-174) and its 200 response is the FINISHED
+ *   // `AssistantMessage` (types.gen.d.ts:2281-2289), i.e. it blocks until the turn completes — unsuitable here.
  *
  * The real call is a hey-api `RequestResult` with `responseStyle: "fields"` and
  * `throwOnError: false`, i.e. it resolves to `{ data, error, request, response }`
@@ -873,6 +970,21 @@ interface SessionClient {
       data?: { id: string; projectID: string; directory: string; title: string };
       error?: unknown;
     }>;
+    messages: (options: { path: { id: string } }) => Promise<{
+      data?: Array<{ info: { role?: string; providerID?: string; modelID?: string } }>;
+      error?: unknown;
+    }>;
+    promptAsync: (options: {
+      path: { id: string };
+      body: {
+        model?: { providerID: string; modelID: string };
+        parts: Array<{ type: "text"; text: string }>;
+      };
+      query?: { directory?: string };
+    }) => Promise<{
+      data?: void;
+      error?: unknown;
+    }>;
   };
 }
 
@@ -882,6 +994,63 @@ let sessionClient: SessionClient | null = null;
 /** Attach the SDK client once plugin input is available. */
 function setSessionClient(client: SessionClient | null): void {
   sessionClient = client;
+}
+
+/**
+ * Validate a `session_handoff` `model` argument: a single string, split on
+ * the FIRST "/", with both halves non-empty. Returns `null` when the shape is
+ * invalid (empty provider, empty model, or no "/" at all).
+ */
+function parseProviderModel(value: string): { providerID: string; modelID: string } | null {
+  const slash = value.indexOf("/");
+  if (slash <= 0 || slash === value.length - 1) {
+    return null;
+  }
+  return { providerID: value.slice(0, slash), modelID: value.slice(slash + 1) };
+}
+
+/**
+ * Resolve the CALLING session's current model by reading its message
+ * history and scanning backwards for the newest assistant message's
+ * `providerID`/`modelID` (mirrors `opencode-git-worktree`'s
+ * `resolveCallerAgentAndModel`, minus the agent half — see
+ * tmp/research_handoff_model.md section B). Returns `null` on any failure
+ * (SDK error, no assistant message, or missing fields on the newest one) so
+ * `session_handoff` can hard-error instead of silently defaulting.
+ */
+async function resolveCallerModelFromHistory(
+  client: SessionClient,
+  sessionId: string
+): Promise<{ providerID: string; modelID: string } | null> {
+  let response;
+  try {
+    response = await client.session.messages({ path: { id: sessionId } });
+  } catch (error) {
+    logWarn("session_handoff: failed to read calling session's message history for model resolution", {
+      sessionId,
+      detail: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+
+  if (response?.error !== undefined && response.error !== null) {
+    logWarn("session_handoff: SDK rejected message history lookup for model resolution", {
+      sessionId,
+      detail: describeSdkError(response.error),
+    });
+    return null;
+  }
+
+  const messages = response?.data ?? [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const info = messages[i]?.info;
+    if (info?.role !== "assistant") continue;
+    if (info.providerID && info.modelID) {
+      return { providerID: info.providerID, modelID: info.modelID };
+    }
+    return null;
+  }
+  return null;
 }
 
 /** The current project's directory, used to scope `session.create` (D2 project-local). */

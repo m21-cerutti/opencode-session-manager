@@ -11,6 +11,7 @@
  * fixture, so the cross-project defaults under test are the schema defaults.
  */
 
+import type { ToolContext } from "@opencode-ai/plugin";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -142,10 +143,87 @@ export const ALPHA_TOKENS = {
 /** Fixed id returned by the mocked `client.session.create` (session_handoff). */
 export const CREATED_SESSION_ID = "ses_handoff_created";
 
+/**
+ * Session id `toolContext()` reports as the CALLING session, i.e. the id
+ * `session_handoff` passes to `client.session.messages` when it has to resolve
+ * the caller's model. Not a row in the fixture DB on purpose: the real lookup
+ * is an SDK call against the live server, never a DB read.
+ */
+export const CALLER_SESSION_ID = "ses_test";
+
+/**
+ * Provider/model the fixture's DEFAULT caller history resolves to — the
+ * newest assistant message in `defaultCallerMessages()`.
+ */
+export const CALLER_MODEL = { providerID: "anthropic", modelID: "claude-sonnet-4-5" } as const;
+
+/** `CALLER_MODEL` in the `"provider/model"` form `session_handoff` reports. */
+export const CALLER_MODEL_STRING = `${CALLER_MODEL.providerID}/${CALLER_MODEL.modelID}`;
+
 /** One recorded `client.session.create` call, exactly as the plugin made it. */
 export interface SessionCreateCall {
   body?: { parentID?: string; title?: string };
   query?: { directory?: string };
+}
+
+/**
+ * One entry of a mocked `client.session.messages` reply. Only the fields
+ * `session_handoff`'s model resolution reads are modelled; `parts` is omitted
+ * because it never looks at them.
+ */
+export interface FixtureMessage {
+  info: { role?: string; providerID?: string; modelID?: string };
+}
+
+/** One recorded `client.session.messages` call, exactly as the plugin made it. */
+export interface SessionMessagesCall {
+  path: { id: string };
+  query?: { directory?: string };
+}
+
+/** What the mocked `client.session.messages` resolves to (hey-api "fields" shape). */
+export interface SessionMessagesResult {
+  data?: FixtureMessage[];
+  error?: unknown;
+}
+
+/** One recorded `client.session.promptAsync` call, exactly as the plugin made it. */
+export interface SessionPromptAsyncCall {
+  path: { id: string };
+  body: {
+    model?: { providerID: string; modelID: string };
+    parts: Array<{ type: string; text: string }>;
+  };
+  query?: { directory?: string };
+}
+
+/**
+ * What the mocked `client.session.promptAsync` resolves to. The real 204
+ * response carries no body, so the success case is `{}` — `data` stays
+ * `undefined` and the plugin must not require it.
+ */
+export interface SessionPromptAsyncResult {
+  data?: unknown;
+  error?: unknown;
+}
+
+/**
+ * The default caller history: a user turn, then an assistant turn carrying
+ * `CALLER_MODEL`. Enough for `session_handoff` to resolve a model when no
+ * `model` argument is given. A fresh array per call, so a test that mutates
+ * one cannot leak into the next.
+ */
+export function defaultCallerMessages(): FixtureMessage[] {
+  return [
+    { info: { role: "user" } },
+    {
+      info: {
+        role: "assistant",
+        providerID: CALLER_MODEL.providerID,
+        modelID: CALLER_MODEL.modelID,
+      },
+    },
+  ];
 }
 
 /**
@@ -195,10 +273,33 @@ export interface Fixture {
   deleted: string[];
   /** Every `client.session.create` call the plugin made, in call order. */
   created: SessionCreateCall[];
+  /** Every `client.session.promptAsync` call the plugin made, in call order. */
+  prompted: SessionPromptAsyncCall[];
+  /** Every `client.session.messages` call the plugin made, in call order. */
+  messagesCalls: SessionMessagesCall[];
   /** Swap what the mocked `client.session.delete` returns. Defaults to `{ data: true }`. */
   setDeleteResult(result: SessionDeleteResult): void;
   /** Make the mocked `client.session.delete` reject instead of resolve (network failure). */
   setDeleteRejection(error: unknown | null): void;
+  /**
+   * Swap what the mocked `client.session.messages` returns.
+   * Defaults to `{ data: defaultCallerMessages() }`.
+   */
+  setMessagesResult(result: SessionMessagesResult): void;
+  /** Make the mocked `client.session.messages` reject instead of resolve. */
+  setMessagesRejection(error: unknown | null): void;
+  /**
+   * Swap what the mocked `client.session.promptAsync` returns.
+   * Defaults to `{}` — the real endpoint answers 204 with no body.
+   */
+  setPromptAsyncResult(result: SessionPromptAsyncResult): void;
+  /** Make the mocked `client.session.promptAsync` reject instead of resolve. */
+  setPromptAsyncRejection(error: unknown | null): void;
+  /**
+   * Clear every recorded SDK call and restore the default results/rejections.
+   * Call it in `beforeEach` when a suite reuses one fixture across tests.
+   */
+  resetSessionMocks(): void;
   cleanup(): void;
 }
 
@@ -445,8 +546,18 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
   const logs: Array<Record<string, unknown>> = [];
   const deleted: string[] = [];
   const created: SessionCreateCall[] = [];
+  const prompted: SessionPromptAsyncCall[] = [];
+  const messagesCalls: SessionMessagesCall[] = [];
   const deleteState: { result: SessionDeleteResult; rejection: unknown | null } = {
     result: { data: true },
+    rejection: null,
+  };
+  const messagesState: { result: SessionMessagesResult; rejection: unknown | null } = {
+    result: { data: defaultCallerMessages() },
+    rejection: null,
+  };
+  const promptState: { result: SessionPromptAsyncResult; rejection: unknown | null } = {
+    result: {},
     rejection: null,
   };
 
@@ -480,6 +591,26 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
           },
         };
       },
+      // The CALLING session's history, used by session_handoff to resolve the
+      // caller's model. Server-side in reality, so the fixture DB is not
+      // consulted: the reply is whatever `setMessagesResult` last installed.
+      messages: async (options: SessionMessagesCall) => {
+        messagesCalls.push(options);
+        if (messagesState.rejection !== null) {
+          throw messagesState.rejection;
+        }
+        return messagesState.result;
+      },
+      // Sending the handoff prompt. Records the full call — `path`, `body`
+      // (model + parts) and `query` — because that recording IS the proof of
+      // which model and which directory the prompt was addressed at.
+      promptAsync: async (options: SessionPromptAsyncCall) => {
+        prompted.push(options);
+        if (promptState.rejection !== null) {
+          throw promptState.rejection;
+        }
+        return promptState.result;
+      },
     },
   };
 
@@ -494,11 +625,37 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
     logs,
     deleted,
     created,
+    prompted,
+    messagesCalls,
     setDeleteResult(result: SessionDeleteResult) {
       deleteState.result = result;
     },
     setDeleteRejection(error: unknown | null) {
       deleteState.rejection = error;
+    },
+    setMessagesResult(result: SessionMessagesResult) {
+      messagesState.result = result;
+    },
+    setMessagesRejection(error: unknown | null) {
+      messagesState.rejection = error;
+    },
+    setPromptAsyncResult(result: SessionPromptAsyncResult) {
+      promptState.result = result;
+    },
+    setPromptAsyncRejection(error: unknown | null) {
+      promptState.rejection = error;
+    },
+    resetSessionMocks() {
+      created.length = 0;
+      deleted.length = 0;
+      prompted.length = 0;
+      messagesCalls.length = 0;
+      deleteState.result = { data: true };
+      deleteState.rejection = null;
+      messagesState.result = { data: defaultCallerMessages() };
+      messagesState.rejection = null;
+      promptState.result = {};
+      promptState.rejection = null;
     },
     cleanup() {
       __setDb(null);
@@ -541,12 +698,32 @@ export function createFailingDb(message = "disk I/O error"): SqlDatabase {
   };
 }
 
-/** Minimal tool context; only `session_get_current_id` reads it. */
-export function toolContext(): unknown {
+/**
+ * The `ToolContext` OpenCode passes as `execute`'s second argument, stubbed.
+ *
+ * Only two fields are read by the plugin: `sessionID` (by
+ * `session_get_current_id`, and by `session_handoff` to resolve the calling
+ * session's model) and nothing else — `directory`/`worktree` are part of the
+ * type but the plugin uses the directory from its own plugin input instead, so
+ * they are filled with a harmless real path.
+ *
+ * Typed as `ToolContext` so the stub breaks loudly if the SDK's shape changes.
+ * `overrides` exists for the one-off cases (e.g. a different `sessionID`).
+ */
+export function toolContext(overrides: Partial<ToolContext> = {}): ToolContext {
   return {
-    sessionID: "ses_test",
+    sessionID: CALLER_SESSION_ID,
     messageID: "msg_test",
     agent: "build",
+    directory: tmpdir(),
+    worktree: tmpdir(),
     abort: new AbortController().signal,
+    metadata: () => {
+      /* the plugin never reports tool metadata */
+    },
+    ask: async () => {
+      /* the plugin never asks for a permission */
+    },
+    ...overrides,
   };
 }

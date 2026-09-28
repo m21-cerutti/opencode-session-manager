@@ -42,7 +42,7 @@ See `docs/research_opencode_session_management.md` for full ecosystem analysis.
 
 | Feature | Our Tool |
 |---------|----------|
-| Handoff (new session w/ draft) | ✅ |
+| Handoff (new session w/ draft)[^handoff] | ✅ |
 | Search/List (keyword, date, role) | ✅ |
 | Export (Markdown, JSON) | ✅ |
 | Archive/Unarchive | ✅ |
@@ -51,6 +51,11 @@ See `docs/research_opencode_session_management.md` for full ecosystem analysis.
 | Date/Role filtering | ✅ |
 | Cross-project view | ✅ |
 | Auto-export on idle | ✅ |
+
+[^handoff]: As shipped, handoff no longer leaves a draft for a human to send: it
+creates the session and sends the prompt in it on a resolved `provider/model`.
+The row records the 2026-09-15 decision; the current contract is
+[TOOL_SPEC.md — Tool 3](../TOOL_SPEC.md#tool-3-session_handoff).
 
 **Constraints:**
 - Zero external dependencies (no Python, no servers, no other plugins)

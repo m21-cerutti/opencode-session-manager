@@ -1,7 +1,8 @@
 /**
- * session_handoff (Phase 4a) — args schema, the VERBATIM draft rule, the full
- * `baseBranch` resolution table, the response shape, and the Phase 3a project
- * scoping applied to the created session.
+ * session_handoff (Phase 4a) — args schema, the VERBATIM sent-prompt rule, the
+ * full `baseBranch` resolution table, model resolution, the prompt actually
+ * being SENT via `session.promptAsync`, the response shape, and the Phase 3a
+ * project scoping applied to the created session.
  *
  * `src/runtime/git.ts` is MOCKED here on purpose: the six `baseBranch` cases
  * (including "git is not installed") must be deterministic and must never
@@ -54,6 +55,9 @@ vi.mock("../../src/runtime/git", () => ({
 
 import { crossProjectDeniedMessage } from "../../src/runtime/settings";
 import {
+  CALLER_MODEL,
+  CALLER_MODEL_STRING,
+  CALLER_SESSION_ID,
   createFixture,
   CREATED_SESSION_ID,
   PROJECT_PATHS,
@@ -61,6 +65,17 @@ import {
   toolContext,
   type Fixture,
 } from "./fixture";
+
+/** The exact hard error for a `model` argument that is not "provider/model". */
+const invalidModelMessage = (value: string): string =>
+  `Invalid model "${value}": expected "provider/model" (e.g. "anthropic/claude-opus-5"), ` +
+  'with a non-empty provider and model on either side of the first "/"';
+
+/** The exact hard error when the caller's own model cannot be resolved. */
+const UNRESOLVED_MODEL_MESSAGE =
+  "Could not resolve the calling session's current model: no assistant message was found in " +
+  "this session's history (or its provider/model fields were missing). Pass model: " +
+  '"provider/model" explicitly (e.g. "anthropic/claude-opus-5").';
 
 /** The old, deleted template's fingerprints. None may survive anywhere. */
 const REMOVED_TEMPLATE_TEXT = [
@@ -75,8 +90,8 @@ const REMOVED_TEMPLATE_TEXT = [
 
 /**
  * A deliberately awkward prompt: leading spaces, a blank line, markdown, a
- * tab, a trailing-whitespace line and a trailing newline+spaces. The draft
- * must reproduce every byte of it.
+ * tab, a trailing-whitespace line and a trailing newline+spaces. The sent
+ * prompt must reproduce every byte of it.
  */
 const AWKWARD_PROMPT =
   "  Leading spaces matter.\n" +
@@ -110,7 +125,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
   beforeEach(() => {
     gitMock.reset();
-    fixture.created.length = 0;
+    fixture.resetSessionMocks();
   });
 
   // -------------------------------------------------------------------------
@@ -164,20 +179,40 @@ describe("session_handoff (unscoped fixture)", () => {
       expect(parse({ title: "t", prompt: null }).success).toBe(false);
     });
 
-    it("accepts the optional baseBranch and projectId", () => {
+    it("accepts the optional baseBranch, model and projectId", () => {
       const result = parse({
         title: "t",
         prompt: "p",
         baseBranch: "main",
+        model: "anthropic/claude-opus-5",
         projectId: PROJECTS.main,
       });
 
       expect(result.success).toBe(true);
+      expect(result.success && result.data.model).toBe("anthropic/claude-opus-5");
     });
 
-    it("exposes exactly the four documented args, `goal`/`files` gone", () => {
+    it("treats `model` as optional: the minimal call omits it entirely", () => {
+      const result = parse({ title: "t", prompt: "p" });
+
+      expect(result.success).toBe(true);
+      expect(result.success && Object.keys(result.data)).not.toContain("model");
+    });
+
+    it("rejects a non-string model", () => {
+      // The shape check ("provider/model") is a runtime hard error, not zod's
+      // job; zod only guarantees a string reaches `execute`.
+      expect(parse({ title: "t", prompt: "p", model: 42 }).success).toBe(false);
+      expect(parse({ title: "t", prompt: "p", model: null }).success).toBe(false);
+      expect(
+        parse({ title: "t", prompt: "p", model: { providerID: "a", modelID: "b" } }).success
+      ).toBe(false);
+    });
+
+    it("exposes exactly the five documented args, `goal`/`files` gone", () => {
       expect(Object.keys(fixture.tools.session_handoff.args).sort()).toEqual([
         "baseBranch",
+        "model",
         "projectId",
         "prompt",
         "title",
@@ -203,24 +238,24 @@ describe("session_handoff (unscoped fixture)", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 2. The draft is the prompt, VERBATIM
+  // 2. The sent prompt is the prompt, VERBATIM
   // -------------------------------------------------------------------------
 
-  describe("draft", () => {
+  describe("sentPrompt", () => {
     it("is the prompt plus the resolved base branch, byte for byte", async () => {
       const prompt = "Continue the 4a rewrite.";
       const output = await run({ title: "Phase 4a", prompt });
 
-      expect(output.draft).toBe(`${prompt}\n\nBase branch: main`);
+      expect(output.sentPrompt).toBe(`${prompt}\n\nBase branch: main`);
     });
 
     it("preserves multi-line, markdown and whitespace exactly", async () => {
       const output = await run({ title: "Awkward", prompt: AWKWARD_PROMPT });
 
-      expect(output.draft).toBe(`${AWKWARD_PROMPT}\n\nBase branch: main`);
+      expect(output.sentPrompt).toBe(`${AWKWARD_PROMPT}\n\nBase branch: main`);
       // The prompt portion is byte-identical, including the trailing spaces.
-      expect(output.draft.slice(0, AWKWARD_PROMPT.length)).toBe(AWKWARD_PROMPT);
-      expect(output.draft.startsWith("  Leading spaces matter.")).toBe(true);
+      expect(output.sentPrompt.slice(0, AWKWARD_PROMPT.length)).toBe(AWKWARD_PROMPT);
+      expect(output.sentPrompt.startsWith("  Leading spaces matter.")).toBe(true);
     });
 
     it("is the bare prompt when no branch resolves", async () => {
@@ -228,7 +263,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
       const output = await run({ title: "Awkward", prompt: AWKWARD_PROMPT });
 
-      expect(output.draft).toBe(AWKWARD_PROMPT);
+      expect(output.sentPrompt).toBe(AWKWARD_PROMPT);
     });
 
     it("never injects the removed template text", async () => {
@@ -241,15 +276,36 @@ describe("session_handoff (unscoped fixture)", () => {
       for (const fragment of REMOVED_TEMPLATE_TEXT) {
         expect(raw).not.toContain(fragment);
       }
-      expect(output.draft).not.toContain("- @");
-      expect(output.draft).toBe("Just this sentence.\n\nBase branch: main");
+      expect(output.sentPrompt).not.toContain("- @");
+      expect(output.sentPrompt).toBe("Just this sentence.\n\nBase branch: main");
     });
 
     it("does not trim, reflow or re-indent a prompt that is only whitespace", async () => {
       const prompt = "   \n\t\n";
       const output = await run({ title: "Whitespace", prompt });
 
-      expect(output.draft).toBe(`${prompt}\n\nBase branch: main`);
+      expect(output.sentPrompt).toBe(`${prompt}\n\nBase branch: main`);
+    });
+
+    it("is what actually reached promptAsync, byte for byte", async () => {
+      const output = await run({ title: "Awkward", prompt: AWKWARD_PROMPT });
+
+      // The response only reports what was sent; `prompted` is the proof.
+      expect(fixture.prompted).toHaveLength(1);
+      expect(fixture.prompted[0].body.parts).toEqual([
+        { type: "text", text: `${AWKWARD_PROMPT}\n\nBase branch: main` },
+      ]);
+      expect(fixture.prompted[0].body.parts[0].text).toBe(output.sentPrompt);
+      expect(fixture.prompted[0].path).toEqual({ id: CREATED_SESSION_ID });
+    });
+
+    it("no longer exposes a `draft` key anywhere in the response", async () => {
+      // Neither the title nor the prompt may contain the word, or the
+      // whole-payload check below would pass for the wrong reason.
+      const raw = await runRaw({ title: "Key set", prompt: "p" });
+
+      expect(Object.keys(JSON.parse(raw))).not.toContain("draft");
+      expect(raw).not.toContain("draft");
     });
   });
 
@@ -267,11 +323,11 @@ describe("session_handoff (unscoped fixture)", () => {
       });
 
       expect(output.error).toBeUndefined();
-      expect(output.draft).toBe("The real prompt.\n\nBase branch: main");
+      expect(output.sentPrompt).toBe("The real prompt.\n\nBase branch: main");
       expect(output.files).toBeUndefined();
       expect(output.goal).toBeUndefined();
-      expect(output.draft).not.toContain("the old goal");
-      expect(output.draft).not.toContain("archive.ts");
+      expect(output.sentPrompt).not.toContain("the old goal");
+      expect(output.sentPrompt).not.toContain("archive.ts");
     });
 
     it("returns exactly the documented keys", async () => {
@@ -282,9 +338,10 @@ describe("session_handoff (unscoped fixture)", () => {
       // `unscoped: true` instead.
       expect(Object.keys(output).sort()).toEqual([
         "baseBranch",
-        "draft",
         "instruction",
         "message",
+        "model",
+        "sentPrompt",
         "sessionId",
         "title",
         "unscoped",
@@ -292,7 +349,9 @@ describe("session_handoff (unscoped fixture)", () => {
       expect(output.unscoped).toBe(true);
       expect(output.instruction).toBe("STOP NOW");
       expect(output.message).toContain(CREATED_SESSION_ID);
+      expect(output.message).toContain(CALLER_MODEL_STRING);
     });
+
   });
 
   // -------------------------------------------------------------------------
@@ -342,7 +401,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBeUndefined();
       expect(output.baseBranch).toBe("feature/dark-mode");
-      expect(output.draft).toBe("p\n\nBase branch: feature/dark-mode");
+      expect(output.sentPrompt).toBe("p\n\nBase branch: feature/dark-mode");
       // Validated against the target directory, and the main worktree's
       // current branch is NOT consulted when an explicit branch is given.
       expect(gitMock.calls).toEqual([
@@ -358,8 +417,10 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBe(`Branch "nope" does not exist in ${fixture.directory}`);
       expect(output.sessionId).toBeUndefined();
-      expect(output.draft).toBeUndefined();
+      expect(output.sentPrompt).toBeUndefined();
       expect(fixture.created).toEqual([]);
+      // Nothing was created, so nothing could be prompted either.
+      expect(fixture.prompted).toEqual([]);
     });
 
     it("provided + not a git repo (or git missing): hard error, nothing created", async () => {
@@ -372,6 +433,7 @@ describe("session_handoff (unscoped fixture)", () => {
           "or git is not installed"
       );
       expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
       // It fails on the repo check; the branch is never looked up.
       expect(gitMock.calls.map((call) => call.fn)).toEqual(["isGitRepo"]);
     });
@@ -382,7 +444,7 @@ describe("session_handoff (unscoped fixture)", () => {
       const output = await run({ title: "t", prompt: "p" });
 
       expect(output.baseBranch).toBe("release/1.x");
-      expect(output.draft).toBe("p\n\nBase branch: release/1.x");
+      expect(output.sentPrompt).toBe("p\n\nBase branch: release/1.x");
       expect(gitMock.calls).toEqual([
         { fn: "getMainWorktreeBranch", directory: fixture.directory },
       ]);
@@ -395,8 +457,8 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBeUndefined();
       expect(output.baseBranch).toBeNull();
-      expect(output.draft).toBe("p");
-      expect(output.draft).not.toContain("Base branch");
+      expect(output.sentPrompt).toBe("p");
+      expect(output.sentPrompt).not.toContain("Base branch");
       expect(output.sessionId).toBe(CREATED_SESSION_ID);
     });
 
@@ -407,7 +469,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBeUndefined();
       expect(output.baseBranch).toBeNull();
-      expect(output.draft).toBe("p");
+      expect(output.sentPrompt).toBe("p");
       expect(fixture.created).toHaveLength(1);
     });
 
@@ -416,6 +478,272 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(gitMock.calls.some((call) => call.fn === "branchExists")).toBe(false);
       expect(gitMock.calls.some((call) => call.fn === "isGitRepo")).toBe(false);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. Model resolution — an explicit `model` argument
+  // -------------------------------------------------------------------------
+
+  describe("model resolution (explicit `model`)", () => {
+    it("sends exactly that provider/model and round-trips the string", async () => {
+      const output = await run({ title: "t", prompt: "p", model: "anthropic/claude-opus-5" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.model).toBe("anthropic/claude-opus-5");
+      expect(fixture.prompted).toHaveLength(1);
+      expect(fixture.prompted[0].body.model).toEqual({
+        providerID: "anthropic",
+        modelID: "claude-opus-5",
+      });
+      // An explicit model is authoritative: the caller's history is not read.
+      expect(fixture.messagesCalls).toEqual([]);
+    });
+
+    it("splits on the FIRST slash only, so a modelID may itself contain slashes", async () => {
+      const output = await run({
+        title: "t",
+        prompt: "p",
+        model: "openrouter/meta-llama/llama-3",
+      });
+
+      expect(output.error).toBeUndefined();
+      expect(fixture.prompted[0].body.model).toEqual({
+        providerID: "openrouter",
+        modelID: "meta-llama/llama-3",
+      });
+      expect(output.model).toBe("openrouter/meta-llama/llama-3");
+    });
+
+    it.each([
+      ["no slash at all", "noslash"],
+      ["an empty provider", "/leading"],
+      ["an empty model", "trailing/"],
+      ["the empty string", ""],
+    ])("rejects %s and creates nothing", async (_label, value) => {
+      const output = await run({ title: "t", prompt: "p", model: value });
+
+      expect(output.error).toBe(invalidModelMessage(value));
+      expect(output.sessionId).toBeUndefined();
+      expect(output.sentPrompt).toBeUndefined();
+      expect(output.model).toBeUndefined();
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. Model resolution — falling back to the CALLING session's model
+  // -------------------------------------------------------------------------
+
+  describe("model resolution (no `model`: the caller's model)", () => {
+    it("reads the calling session's history and uses its assistant model", async () => {
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.model).toBe(CALLER_MODEL_STRING);
+      expect(fixture.messagesCalls).toEqual([{ path: { id: CALLER_SESSION_ID } }]);
+      expect(fixture.prompted[0].body.model).toEqual({
+        providerID: CALLER_MODEL.providerID,
+        modelID: CALLER_MODEL.modelID,
+      });
+    });
+
+    it("picks the NEWEST assistant message when the history has several", async () => {
+      fixture.setMessagesResult({
+        data: [
+          { info: { role: "user" } },
+          { info: { role: "assistant", providerID: "openai", modelID: "gpt-4o" } },
+          { info: { role: "user" } },
+          { info: { role: "assistant", providerID: "anthropic", modelID: "claude-sonnet-4-5" } },
+          { info: { role: "user" } },
+          { info: { role: "assistant", providerID: "zed", modelID: "newest-wins" } },
+        ],
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.model).toBe("zed/newest-wins");
+      expect(fixture.prompted[0].body.model).toEqual({
+        providerID: "zed",
+        modelID: "newest-wins",
+      });
+    });
+
+    it("SKIPS trailing user messages to reach the newest assistant one", async () => {
+      fixture.setMessagesResult({
+        data: [
+          { info: { role: "assistant", providerID: "local", modelID: "qwen-9b" } },
+          { info: { role: "user" } },
+          { info: { role: "user" } },
+        ],
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.model).toBe("local/qwen-9b");
+    });
+
+    it("hard-errors when the history holds no assistant message at all", async () => {
+      fixture.setMessagesResult({ data: [{ info: { role: "user" } }] });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    });
+
+    it("hard-errors on an empty history", async () => {
+      fixture.setMessagesResult({ data: [] });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(fixture.created).toEqual([]);
+    });
+
+    it("hard-errors when the newest assistant message has no providerID", async () => {
+      fixture.setMessagesResult({
+        data: [{ info: { role: "assistant", modelID: "claude-opus-5" } }],
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    });
+
+    it("hard-errors when the newest assistant message has no modelID", async () => {
+      fixture.setMessagesResult({
+        data: [{ info: { role: "assistant", providerID: "anthropic" } }],
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(fixture.created).toEqual([]);
+    });
+
+    it("hard-errors when the history lookup throws", async () => {
+      fixture.setMessagesRejection(new Error("socket hang up"));
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    });
+
+    it("hard-errors when the SDK answers with an error payload", async () => {
+      fixture.setMessagesResult({ error: { data: { message: "session not found" } } });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. Sending the prompt — failures leave the created session behind
+  // -------------------------------------------------------------------------
+
+  describe("promptAsync failures", () => {
+    it("reports the created session when the send throws", async () => {
+      fixture.setPromptAsyncRejection(new Error("connection reset"));
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(
+        `Session ${CREATED_SESSION_ID} was created, but sending the prompt failed: connection reset`
+      );
+      // The session was created and is NOT deleted — the user must be told.
+      expect(fixture.created).toHaveLength(1);
+      expect(fixture.deleted).toEqual([]);
+      // No success keys may leak alongside the error.
+      expect(output.sentPrompt).toBeUndefined();
+      expect(output.model).toBeUndefined();
+      expect(output.sessionId).toBeUndefined();
+      expect(output.instruction).toBeUndefined();
+      expect(Object.keys(output)).toEqual(["error"]);
+    });
+
+    it("reports the created session when OpenCode rejects the prompt", async () => {
+      fixture.setPromptAsyncResult({ error: { data: { message: "model not available" } } });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(
+        `Session ${CREATED_SESSION_ID} was created, but the prompt was rejected by OpenCode: ` +
+          "model not available"
+      );
+      expect(fixture.created).toHaveLength(1);
+      expect(fixture.deleted).toEqual([]);
+      expect(output.sentPrompt).toBeUndefined();
+      expect(output.model).toBeUndefined();
+      expect(Object.keys(output)).toEqual(["error"]);
+    });
+
+    it("treats the real 204 (no data payload) as success", async () => {
+      // The endpoint answers "Prompt accepted" with no body, so `data` is
+      // undefined — that must NOT be read as a failure.
+      fixture.setPromptAsyncResult({});
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.sessionId).toBe(CREATED_SESSION_ID);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 9. Order of operations: every step aborts before the next one runs
+  // -------------------------------------------------------------------------
+
+  describe("order of operations", () => {
+    it("an invalid model is rejected before git and before session.create", async () => {
+      const output = await run({ title: "t", prompt: "p", model: "noslash" });
+
+      expect(output.error).toBe(invalidModelMessage("noslash"));
+      expect(gitMock.calls).toEqual([]);
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    });
+
+    it("an unresolvable caller model is rejected before git and before session.create", async () => {
+      fixture.setMessagesResult({ data: [] });
+
+      const output = await run({ title: "t", prompt: "p", baseBranch: "main" });
+
+      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(gitMock.calls).toEqual([]);
+      expect(fixture.created).toEqual([]);
+    });
+
+    it("resolves the model BEFORE validating the base branch", async () => {
+      await run({ title: "t", prompt: "p", baseBranch: "main" });
+
+      expect(fixture.messagesCalls).toHaveLength(1);
+      expect(gitMock.calls.map((call) => call.fn)).toEqual(["isGitRepo", "branchExists"]);
+    });
+
+    it("sends the prompt only after the session exists", async () => {
+      await run({ title: "t", prompt: "p" });
+
+      expect(fixture.created).toHaveLength(1);
+      expect(fixture.prompted).toHaveLength(1);
+      expect(fixture.prompted[0].path.id).toBe(CREATED_SESSION_ID);
+    });
+
+    it("an unresolved model never sends a prompt even with a valid branch", async () => {
+      fixture.setMessagesResult({ data: [{ info: { role: "user" } }] });
+
+      await run({ title: "t", prompt: "p" });
+
+      expect(fixture.prompted).toEqual([]);
     });
   });
 });
@@ -503,7 +831,7 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
 
   beforeEach(() => {
     gitMock.reset();
-    fixture.created.length = 0;
+    fixture.resetSessionMocks();
   });
 
   it("creates in the current project and reports its id", async () => {
@@ -515,6 +843,29 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     expect(fixture.created).toEqual([
       { body: { title: "t" }, query: { directory: fixture.directory } },
     ]);
+  });
+
+  it("returns exactly the documented keys, with projectId and without draft", async () => {
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(Object.keys(output).sort()).toEqual([
+      "baseBranch",
+      "instruction",
+      "message",
+      "model",
+      "projectId",
+      "sentPrompt",
+      "sessionId",
+      "title",
+    ]);
+    expect(output.draft).toBeUndefined();
+  });
+
+  it("prompts in the CURRENT project's directory", async () => {
+    await run({ title: "t", prompt: "p" });
+
+    expect(fixture.prompted).toHaveLength(1);
+    expect(fixture.prompted[0].query).toEqual({ directory: fixture.directory });
   });
 
   it("accepts the current project id passed explicitly", async () => {
@@ -531,8 +882,11 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     expect(output.error).toBe(crossProjectDeniedMessage("session_handoff"));
     expect(output.sessionId).toBeUndefined();
     expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
     // Denied before git is touched at all.
     expect(gitMock.calls).toEqual([]);
+    // ...and before the model is resolved: scope is step (a), model step (b).
+    expect(fixture.messagesCalls).toEqual([]);
   });
 });
 
@@ -557,7 +911,7 @@ describe("session_handoff scoping (cross-project enabled)", () => {
 
   beforeEach(() => {
     gitMock.reset();
-    fixture.created.length = 0;
+    fixture.resetSessionMocks();
   });
 
   it("maps an allowed foreign projectId to that project's worktree", async () => {
@@ -568,6 +922,17 @@ describe("session_handoff scoping (cross-project enabled)", () => {
     expect(fixture.created).toEqual([
       { body: { title: "t" }, query: { directory: PROJECT_PATHS.other } },
     ]);
+  });
+
+  it("sends the prompt at the TARGET project's directory, not the current one", async () => {
+    // `query.directory` is the same instance selector on both calls: addressing
+    // the prompt at the current project would miss the new session entirely.
+    await run({ title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(fixture.prompted).toHaveLength(1);
+    expect(fixture.prompted[0].query).toEqual({ directory: PROJECT_PATHS.other });
+    expect(fixture.prompted[0].query?.directory).toBe(fixture.created[0].query?.directory);
+    expect(fixture.prompted[0].query?.directory).not.toBe(fixture.directory);
   });
 
   it("resolves the base branch in the TARGET project's directory", async () => {
@@ -592,5 +957,8 @@ describe("session_handoff scoping (cross-project enabled)", () => {
 
     expect(output.error).toBe("Unknown project id: prj_nope");
     expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
+    // The unknown-project check runs inside step (a), before model resolution.
+    expect(fixture.messagesCalls).toEqual([]);
   });
 });

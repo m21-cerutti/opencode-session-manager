@@ -22,6 +22,8 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { __setDb } from "../../src/runtime/db";
 import {
   ALPHA_TOKENS,
+  CALLER_MODEL,
+  CALLER_MODEL_STRING,
   createFailingDb,
   createFixture,
   CREATED_SESSION_ID,
@@ -166,13 +168,13 @@ describe("plugin tools", () => {
    * Smoke coverage only, and deliberately environment-agnostic: `git` is NOT
    * mocked in this file, so whether a base branch resolves depends on where
    * the fixture's temp directory lives. The exhaustive contract — schema,
-   * verbatim draft, the whole `baseBranch` table, scoping — is in
-   * session-handoff.test.ts, which mocks `src/runtime/git.ts`.
+   * verbatim sent prompt, the whole `baseBranch` table, model resolution,
+   * scoping — is in session-handoff.test.ts, which mocks `src/runtime/git.ts`.
    */
   describe("session_handoff", () => {
     const PROMPT = "Finish the archive index.\n\n- keep @src/runtime/archive.ts read-only";
 
-    it("creates a session titled after `title` and drafts the prompt verbatim", async () => {
+    it("creates a session titled after `title` and sends the prompt verbatim", async () => {
       const output = await run("session_handoff", {
         title: "Archive index",
         prompt: PROMPT,
@@ -186,12 +188,24 @@ describe("plugin tools", () => {
         query: { directory: fixture.directory },
       });
 
-      // The prompt is the start of the draft, byte for byte. The only thing
-      // that may follow is the resolved base branch.
-      expect(output.draft.startsWith(PROMPT)).toBe(true);
-      expect(output.draft).toBe(
+      // The prompt is the start of the sent text, byte for byte. The only
+      // thing that may follow is the resolved base branch.
+      expect(output.sentPrompt.startsWith(PROMPT)).toBe(true);
+      expect(output.sentPrompt).toBe(
         output.baseBranch === null ? PROMPT : `${PROMPT}\n\nBase branch: ${output.baseBranch}`
       );
+
+      // It really is SENT: the same text reaches promptAsync, on the model the
+      // calling session reports.
+      expect(output.model).toBe(CALLER_MODEL_STRING);
+      expect(fixture.prompted.at(-1)).toEqual({
+        path: { id: CREATED_SESSION_ID },
+        body: {
+          model: { providerID: CALLER_MODEL.providerID, modelID: CALLER_MODEL.modelID },
+          parts: [{ type: "text", text: output.sentPrompt }],
+        },
+        query: { directory: fixture.directory },
+      });
     });
 
     it("drops the old template and the removed `goal` / `files` args", async () => {
@@ -204,8 +218,9 @@ describe("plugin tools", () => {
 
       expect(output.goal).toBeUndefined();
       expect(output.files).toBeUndefined();
+      expect(output.draft).toBeUndefined();
       for (const fragment of ["Continuing work on", "Files to load", "Next steps", "None specified"]) {
-        expect(output.draft).not.toContain(fragment);
+        expect(output.sentPrompt).not.toContain(fragment);
       }
     });
   });

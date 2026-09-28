@@ -258,37 +258,59 @@ denied `projectId`, return `{ error, sessions: [], query }`.
 
 ## Tool 3: session_handoff
 
-**Purpose:** Create a fresh, empty session with a title you choose, carrying a
-draft prompt you wrote, for you to review and send by hand.
+**Purpose:** Create a fresh, empty session with a title you choose, **and send
+your prompt in it** so the work starts there immediately.
 
 > **BREAKING CHANGE (Phase 4a).** `goal` is replaced by **two** required args:
-> `title` (the created session's title) and `prompt` (the draft text). There is
-> no alias — a call with `goal` is missing both required args.
+> `title` (the created session's title) and `prompt` (the text that is sent).
+> There is no alias — a call with `goal` is missing both required args.
 > **`files` is removed entirely**, with no replacement: put `@file` references
 > inside `prompt` yourself. The plugin no longer generates any template text
 > ("Continuing work on", "Files to load", "Next steps" are gone), and the
 > response no longer contains `goal` or `files`.
+
+> **BREAKING CHANGE (Phase 4b).** The prompt is now **SENT**, not drafted. The
+> tool creates the session and then calls `session.promptAsync` on it, so the
+> new session starts working on its own. The response key **`draft` is gone**,
+> replaced by **`sentPrompt`** (what was actually sent) plus **`model`** (the
+> `"provider/model"` it was sent on), and there is a new optional **`model`**
+> argument.
 
 **Args:**
 
 | Name         | Type        | Default | Meaning                                                                                                                                             |
 | ------------ | ----------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `title`      | `string`    | —       | **Required.** Title of the created session. Passed as `session.create`'s `body.title`; never derived from `prompt`.                                   |
-| `prompt`     | `string`    | —       | **Required.** The draft, used **verbatim** — see below.                                                                                              |
+| `prompt`     | `string`    | —       | **Required.** The text that is sent, used **verbatim** — see below.                                                                                  |
+| `model`      | `string?`   | the calling session's current model | The model the new session runs on, as `"provider/model"`. Split on the **first** `/`, both halves must be non-empty — see below. |
 | `baseBranch` | `string?`   | the main worktree's current branch | A branch that must **already exist** locally. Validated, never created and never checked out. A missing branch is a hard error. |
 | `projectId`  | `string?`   | current project | Project the NEW session is created in. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
 
 Both `title` and `prompt` are plain required strings in the tool's zod schema:
-OpenCode rejects the call before `execute` runs when either is missing. Unknown
-keys (such as the removed `goal` / `files`) are **stripped** by zod's default
-object behaviour, so a stale caller is not hard-failed — the values are simply
-dropped and never reach the tool.
+OpenCode rejects the call before `execute` runs when either is missing. `model`
+is an optional string in the schema — the `"provider/model"` **shape** is not a
+zod rule but a runtime hard error (below). Unknown keys (such as the removed
+`goal` / `files`) are **stripped** by zod's default object behaviour, so a stale
+caller is not hard-failed — the values are simply dropped and never reach the
+tool.
 
-**The draft is the prompt, verbatim.**
+**Model resolution.**
+
+| `model` | Result |
+| --- | --- |
+| given, shape valid | Used as-is. Split on the **first** `/` only, so a `modelID` may itself contain slashes: `"openrouter/meta-llama/llama-3"` → provider `openrouter`, model `meta-llama/llama-3` |
+| given, shape invalid (`"noslash"`, `"/leading"`, `"trailing/"`, `""`) | **Hard error**, see the error strings below. Nothing is created and nothing is sent |
+| omitted | The **calling** session's current model: `session.messages({ path: { id: context.sessionID } })`, scanned **backwards** for the newest `role: "assistant"` message, reading its `providerID` / `modelID` |
+| omitted, and no assistant message exists (or the newest one lacks those fields, or the lookup fails) | **Hard error**, see below. Nothing is created and nothing is sent |
+
+Only the **model** is inherited. The `agent` is deliberately **not** passed to
+`session.promptAsync`, so the new session runs on the server's default agent.
+
+**The sent prompt is the prompt, verbatim.**
 
 ```
-draft = prompt                                    // no base branch resolved
-draft = prompt + "\n\nBase branch: " + branch     // a base branch resolved
+sentPrompt = prompt                                    // no base branch resolved
+sentPrompt = prompt + "\n\nBase branch: " + branch     // a base branch resolved
 ```
 
 Nothing else is added, removed, trimmed, re-indented or reflowed. Leading and
@@ -302,18 +324,18 @@ mutated.
 
 | `baseBranch` | Directory / repo state | Result |
 | --- | --- | --- |
-| given | branch exists in the target directory's repo | `draft` gets `\n\nBase branch: <branch>`, response `baseBranch: "<branch>"` |
+| given | branch exists in the target directory's repo | `sentPrompt` gets `\n\nBase branch: <branch>`, response `baseBranch: "<branch>"` |
 | given | repo reachable, branch **does not** exist | **Hard error:** `Branch "<branch>" does not exist in <directory>` — no session is created |
 | given | directory is **not** a git repository | **Hard error:** `Cannot validate baseBranch "<branch>": <directory> is not a git repository, or git is not installed` — no session is created |
 | given | `git` binary missing / not on PATH / timing out | Same hard error as above: the helper reports `false` for both, so the message names the two possible causes together |
 | omitted | main worktree has a branch checked out | That branch is appended, exactly as if it had been passed |
-| omitted | main worktree HEAD is **detached** | **Silent skip:** `draft` is the bare prompt, `baseBranch: null`, no error, one `debug` log line |
+| omitted | main worktree HEAD is **detached** | **Silent skip:** `sentPrompt` is the bare prompt, `baseBranch: null`, no error, one `debug` log line |
 | omitted | not a git repository, or `git` unavailable, or the worktree listing cannot be parsed | **Silent skip**, same as detached HEAD |
 
 The asymmetry is intentional: an explicit `baseBranch` is a caller promise worth
 failing on, while the default is a convenience worth degrading quietly. The
 `debug` line is `session_handoff: base branch unresolved (not a git repo, git
-unavailable, or detached HEAD); draft will not include one`.
+unavailable, or detached HEAD); sent prompt will not include one`.
 
 Resolution always runs against the **target** directory — the current project's
 directory, or the foreign project's `worktree` when an allowed `projectId` is
@@ -324,10 +346,11 @@ worktree, not a linked one.
 ```jsonc
 {
   "instruction": "STOP NOW",
-  "message": "New session ses_abc123 created with a draft prompt. Review the draft and send it in that session when ready.",
+  "message": "New session ses_abc123 created on model anthropic/claude-opus-5; the prompt has been sent and work continues in that session.",
   "sessionId": "ses_abc123",          // the real id from session.create
-  "draft": "Complete the authentication refactor in @src/auth/login.ts\n\nBase branch: main",
+  "sentPrompt": "Complete the authentication refactor in @src/auth/login.ts\n\nBase branch: main",
   "title": "Auth refactor",           // echo of the `title` arg
+  "model": "anthropic/claude-opus-5", // the resolved "provider/model" it was sent on
   "baseBranch": "main",               // string, or null when none resolved
   "projectId": "prj_abc",             // present only when a project scope resolved
   "unscoped": true                    // the mutually exclusive other case: the
@@ -340,23 +363,36 @@ worktree, not a linked one.
 (see [Unresolvable current project](#unresolvable-current-project--the-fallback-is-not-a-permission)).
 Errors return `{ error }` and nothing else.
 
-**Behaviour:**
+**Behaviour** — each step aborts the whole call with `{ error }` and leaves the
+steps after it unexecuted:
 
-1. Resolve the project scope. A denied or unknown `projectId` fails the call
-   before any git or SDK work happens.
-2. With an **allowed** foreign `projectId`, look up that project's
-   `project.worktree` and use it as the target directory (the SDK has no
-   `projectId` parameter on `session.create`; `query.directory` is the only
+1. **(a) Project scope.** A denied or unknown `projectId` fails the call before
+   any model, git or SDK work happens. With an **allowed** foreign `projectId`,
+   that project's `project.worktree` becomes the target directory (the SDK has
+   no `projectId` parameter on `session.create`; `query.directory` is the only
    scoping mechanism).
-3. Resolve `baseBranch` per the table above.
-4. Build `draft` from `prompt` (+ the base-branch line).
-5. `session.create({ body: { title }, query: { directory } })` — a real,
-   brand-new, EMPTY session. No `parentID`; never `session.fork` (copies
-   history) and never `session.prompt` (would auto-send the draft).
-6. Return the draft for manual review and send. The plugin never sends it.
+2. **(b) Model.** `model` is validated, or the caller's model is resolved from
+   its message history, per the table above. An unresolvable model is a hard
+   error: nothing is created.
+3. **(c) `baseBranch`.** Resolved per the table above, against the **target**
+   directory. A hard error here creates nothing and sends nothing.
+4. **(d) `session.create({ body: { title }, query: { directory } })`** — a real,
+   brand-new, EMPTY session. No `parentID`; never `session.fork`, which would
+   copy this session's history.
+5. **(e) `session.promptAsync({ path: { id }, body: { model, parts: [{ type: "text", text: sentPrompt }] }, query: { directory } })`**
+   — sends the prompt. `POST /session/{id}/prompt_async` answers `204` with no
+   body and returns immediately, so this tool does not block for the new
+   session's turn. `query.directory` repeats the value used in step (d): it is
+   the same instance selector, so on a cross-project handoff a missing
+   directory would address the prompt at the wrong project. `agent` is
+   deliberately **not** sent — the new session runs on the server-default agent.
+6. If step (e) fails, the created session is reported and **not** deleted: the
+   error names its id and states the prompt was not sent. No success keys are
+   returned alongside it.
 
-**Status:** implemented (Phase 4a). Covered by
-`tests/tools/session-handoff.test.ts` (schema, verbatim draft, the whole
+**Status:** implemented (Phase 4a, prompt sending 4b). Covered by
+`tests/tools/session-handoff.test.ts` (schema, verbatim sent prompt, model
+resolution, the order of operations, `promptAsync` failures, the whole
 `baseBranch` table against a mocked `runtime/git`, scoping) and
 `tests/runtime/git.test.ts` (the git helpers against throwaway repositories).
 
@@ -765,6 +801,10 @@ messages:
 | `Refusing <tool> on session <id>: the current project could not be resolved from <directory>, …`                | A `sessionId`-scoped tool ran while the current project was unresolvable — it fails closed on any session that names an owning project |
 | `Branch "<branch>" does not exist in <directory>`                                                               | `session_handoff` with a `baseBranch` that is not a local branch |
 | `Cannot validate baseBranch "<branch>": <directory> is not a git repository, or git is not installed`            | `session_handoff` with a `baseBranch` in a non-repo directory, or without git |
+| `Invalid model "<value>": expected "provider/model" (e.g. "anthropic/claude-opus-5"), with a non-empty provider and model on either side of the first "/"` | `session_handoff` with a `model` that is not `provider/model` — nothing is created |
+| `Could not resolve the calling session's current model: no assistant message was found in this session's history (or its provider/model fields were missing). Pass model: "provider/model" explicitly (e.g. "anthropic/claude-opus-5").` | `session_handoff` without `model`, when the caller's model cannot be read — nothing is created |
+| `Session <id> was created, but sending the prompt failed: <detail>`                                              | `session_handoff`'s `session.promptAsync` threw. The session exists and is **not** deleted |
+| `Session <id> was created, but the prompt was rejected by OpenCode: <detail>`                                    | `session_handoff`'s `session.promptAsync` answered with an error. The session exists and is **not** deleted |
 
 Every failure is also emitted through the logger (below) before being returned.
 
@@ -849,8 +889,10 @@ rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
 3. **Archive metadata:** a single JSON file, `.opencode/session-archive.json`,
    not one file per session.
 4. **Handoff:** no template and no LLM summarisation — the caller's `prompt` is
-   the draft, verbatim, plus at most one `Base branch:` line. The session is
-   really created (`session.create`), but never sent.
+   the sent text, verbatim, plus at most one `Base branch:` line. The session is
+   really created (`session.create`) and the prompt is really sent
+   (`session.promptAsync`, fire-and-forget: `204`, no body), on the resolved
+   `model`. Only the model is inherited from the caller, never the agent.
 5. **DB path:** probed, not branched on platform —
    `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` →
    `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db`.

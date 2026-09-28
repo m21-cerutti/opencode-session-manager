@@ -258,18 +258,29 @@ including the four alternatives that were rejected:
 ## Feature explanations
 
 ### Prepare session for later work
-Open a new session pre-loaded with a prompt draft. Useful for: pausing work and resuming later with full context, handing off to a colleague.
+Open a new session and hand it a prompt to work on. Useful for: continuing work on a fresh context window, delegating a scoped task to another model.
 
-**In this plugin (`session_handoff`, Phase 4a):** you pass a `title` (the new
-session's name) and a `prompt`, and the prompt **is** the draft — reproduced
-verbatim, whitespace and markdown included, no generated template and no LLM
-summarisation. `@file` references go in the prompt itself (there is no separate
-`files` argument). The only text ever appended is one `Base branch: <branch>`
-line: either the `baseBranch` you pass (validated to already exist — never
-created, never checked out) or the branch currently checked out in the project's
-main worktree; outside a git repo or on a detached HEAD it is left out. The
-session is really created (empty, no forked history) but never sent: you review
-the draft and send it yourself.
+**In this plugin (`session_handoff`, Phase 4a; sending added in 4b):** you pass a
+`title` (the new session's name) and a `prompt`, and the prompt **is** the text
+that gets sent — reproduced verbatim, whitespace and markdown included, no
+generated template and no LLM summarisation. `@file` references go in the prompt
+itself (there is no separate `files` argument). The only text ever appended is
+one `Base branch: <branch>` line: either the `baseBranch` you pass (validated to
+already exist — never created, never checked out) or the branch currently checked
+out in the project's main worktree; outside a git repo or on a detached HEAD it
+is left out.
+
+The session is really created (empty, no forked history) **and the prompt is
+really sent in it**, so the new session starts working immediately while this one
+stops. The optional `model` argument (`"provider/model"`, e.g.
+`"anthropic/claude-opus-5"`, split on the first `/`) chooses what it runs on;
+omitted, the calling session's own current model is reused, read back from its
+message history. Neither an unusable `model` nor an unreadable caller model ever
+creates a half-configured session — both abort the call before anything is
+created. Only the model is inherited: the new session runs on the server-default
+agent. The response reports `sentPrompt` and `model`; if the send fails after the
+session exists, the error says so and names the session instead of silently
+claiming success.
 
 ### Read/search sessions
 Find sessions by keyword, date, role, or content. Useful for: locating a past conversation, reviewing what you did last week.
