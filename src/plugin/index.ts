@@ -1014,7 +1014,7 @@ function parseProviderModel(value: string): { providerID: string; modelID: strin
  * history and scanning backwards for the newest assistant message's
  * `providerID`/`modelID` (mirrors `opencode-git-worktree`'s
  * `resolveCallerAgentAndModel`, minus the agent half — see
- * tmp/research_handoff_model.md section B). Returns `null` on any failure
+ * docs/TOOL_SPEC.md#tool-3-session_handoff). Returns `null` on any failure
  * (SDK error, no assistant message, or missing fields on the newest one) so
  * `session_handoff` can hard-error instead of silently defaulting.
  */

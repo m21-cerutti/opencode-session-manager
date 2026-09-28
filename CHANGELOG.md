@@ -1,0 +1,253 @@
+# Changelog
+
+All notable changes to `opencode-session-manager` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+While the major version is `0`, breaking changes ship in **minor** releases.
+
+---
+
+## [0.2.0] - 2026-09-28
+
+Seven commits (`7cc4809` … `5fc68ad`). This release adds project scoping, a
+settings file, persisted exports and transcript pagination, and it rewrites
+`session_handoff` from a draft generator into a dispatcher that actually sends
+the prompt. Five of the seven commits change existing behaviour — read
+[BREAKING CHANGES](#breaking-changes) before upgrading.
+
+### Added
+
+- **Settings file `session-manager.jsonc`** (`7cc4809`). Read from
+  `~/.config/opencode/session-manager.jsonc` (global) and
+  `<project>/.opencode/session-manager.jsonc` (project). Both are loaded and
+  merged with the **project file winning per key**; `crossProject.tools` merges
+  entry by entry. A missing file is normal; a malformed file is discarded
+  **fail-closed** (treated as `{}`) so a broken config can never widen access.
+  Unknown top-level keys and unknown tool names are warned about by name.
+  New module: `src/runtime/settings.ts`.
+- **Cross-project permission model** (`7cc4809`, `3c813ec`, ADR-0004). Two
+  switches, both defaulting to deny: the master `crossProject.enabled` and a
+  per-tool `crossProject.tools.<tool_name>` flag. Either switch alone denies.
+  `session_list_projects` is the only tool whose per-tool flag ships as `true`,
+  and it too stays denied until `crossProject.enabled` is on.
+- **`export.directory` setting** (`7cc4809`, `b584949`). Where `session_export`
+  writes. Relative paths resolve against the project directory; absolute paths
+  are used verbatim. Default: `.opencode/exports`.
+- **Optional `projectId` argument on 9 tools** (`3c813ec`). Accepted by every
+  tool except `session_get_current_id` and `session_list_projects`, which need
+  no scope (verified: 9 occurrences of `projectId: tool.schema` in
+  `src/plugin/index.ts`).
+- **New tool `session_list_projects()`** (`3c813ec`) — the 11th tool. Returns
+  every known project's `id`, `path` (worktree) and `lastActivity`, plus
+  `currentProjectId`. It is the only way to discover the ids the other tools'
+  `projectId` argument needs.
+- **Read-only project queries** (`3c813ec`): `listProjects()` and
+  `getProjectIdForDirectory()` in `src/runtime/db.ts`; the schema-drift guard's
+  `REQUIRED_COLUMNS` now covers the `project` table.
+- **Read-only git helpers** (`86c73f0`): new `src/runtime/git.ts` exposing
+  `isGitRepo`, `branchExists` and `getMainWorktreeBranch`. `execFileSync` with
+  an argv array (never a shell string), a 5 s timeout, and no throw out of the
+  module. Git state is only read — no branch is created, checked out or deleted.
+- **`session_export` writes a file** (`b584949`) and returns its absolute
+  `path`. Filename `<sanitized-sessionId>-<YYYYMMDDTHHmmssZ>.<md|json>`; the
+  sessionId is sanitized to `[A-Za-z0-9._-]` so it can never carry a path
+  separator out of the export directory. Writes use `flag: "wx"` and fall back
+  to `-1`, `-2`, … suffixes rather than clobbering an earlier export.
+- **`session_read_transcript` pagination** (`b584949`): a new `offset` argument
+  and a `totalMessages` field on the response (the pre-slice count).
+- **`session_handoff` `model` argument** (`5fc68ad`): a single
+  `"provider/model"` string (e.g. `"anthropic/claude-opus-5"`), split on the
+  **first** `/`, both halves required non-empty. Omit it and the calling
+  session's own model is inherited.
+- **`unscoped: true` response marker** (`d0de215`) on `session_list`,
+  `session_search` and `session_handoff`, stamped when the current project
+  could not be resolved from the working directory.
+- **ADR-0004 — cross-project permission model**
+  (`docs/adr/0004_cross_project_permission_model.md`, `74095c6`, extended in
+  `d0de215`).
+
+### Changed
+
+- **`session_handoff` sends the prompt** (`5fc68ad`). It creates the session,
+  resolves a model, and sends the prompt in that session via
+  `client.session.promptAsync()` (`POST /session/{id}/prompt_async`, awaited but
+  returning `204` immediately rather than blocking for the new session's whole
+  turn). Sending is mandatory, not optional: `client.session.create()` has no
+  way to carry a model, so the model can only be chosen on the prompt call.
+- **Only the model is inherited** by the handed-off session (`5fc68ad`).
+  `agent` is deliberately **not** passed, so the new session runs on the
+  **server-default agent**, not the caller's.
+- **`session_handoff`'s `baseBranch` is functional, not decorative**
+  (`86c73f0`). When given it must already exist locally and is validated; when
+  omitted it resolves to the branch currently checked out in the project's main
+  worktree. The resolved branch is appended as a single
+  `Base branch: <branch>` line. Outside a git repo, or on a detached HEAD, the
+  line is simply omitted.
+- **`session_export` still returns `content`** alongside the new `path`
+  (`b584949`), so callers that only read `content` are unaffected.
+- **`session_read_transcript`'s legacy `limit` semantics are unchanged**
+  (`b584949`): without `offset`, `limit` still means the **last** N messages.
+  With `offset`, `limit` means the **next** N starting at `offset`.
+- **The plugin does not touch `.gitignore`** (`b584949`). Exports are ordinary
+  files under `.opencode/exports/`; ignoring them is the user's call. Add
+  `.opencode/exports/` to your `.gitignore` if you do not want transcripts
+  committed.
+- **`cli.test.ts` bundle-size budget** raised from 90 KB to 230 KB
+  (`3c813ec`) — the old figure was a never-re-measured estimate that already
+  failed before this release.
+- **Documentation reconciled with shipped behaviour** (`74095c6`):
+  `docs/TOOL_SPEC.md` no longer calls `session_delete` a placeholder, the tool
+  count is standardised to 11 everywhere, and the README lost a fictional
+  architecture tree, a stale hello-world block and a false "auto-export on
+  idle" claim (moved to `IDEA.md` as a future direction).
+- **Test suite** now 332 vitest tests over 13 files (`pnpm test:vitest`,
+  verified 2026-09-28), up from 302 at `d0de215`.
+
+### Fixed
+
+- **Cross-project handoff addressed the wrong project** (`5fc68ad`).
+  `promptAsync` now passes the same `query.directory` as `session.create`. That
+  query field is an instance selector, so without it a cross-project handoff
+  created the session in the target project but sent the prompt at the current
+  one.
+- **A failed prompt no longer looks like a failed handoff** (`5fc68ad`). When
+  the session is created but the prompt is rejected, the returned `{ error }`
+  names the created `sessionId` and states that the prompt was not sent, so the
+  caller knows what to retry and what not to recreate.
+- **A failed model resolution leaves no stray session** (`5fc68ad`). The model
+  is resolved and validated **before** `session.create` is called.
+- **The unscoped fallback was fail-open** (`d0de215`, review finding H1) — see
+  [BREAKING CHANGES](#breaking-changes) below.
+
+### BREAKING CHANGES
+
+#### 1. `session_handoff` sends the prompt; `draft` is now `sentPrompt` (`5fc68ad`)
+
+- **Was:** the tool created an empty session and returned a `draft` string for a
+  human to review and send manually. Nothing was sent.
+- **Now:** the tool creates the session **and sends the prompt in it** before
+  returning. The response key `draft` is gone, replaced by `sentPrompt`, and the
+  response also carries `model` (the resolved `"provider/model"` string).
+- **You must:** stop reading `draft` — read `sentPrompt`. Remove any code that
+  sends the draft itself; doing so now sends the prompt **twice**. The prompt
+  text itself is unchanged and still byte-verbatim (`prompt`, plus the optional
+  `Base branch: <b>` line).
+
+#### 2. `session_handoff` argument rename: `goal` → `title`, `files` removed (`86c73f0`)
+
+- **Was:** `session_handoff(goal, files?, baseBranch?)`. `goal` set the session
+  title *and* was interpolated into an auto-generated draft template; `files`
+  became a bulleted `@file` reference list in that template.
+- **Now:** `session_handoff(title, prompt, model?, baseBranch?, projectId?)`.
+  `title` only names the session. `prompt` is **required** and is used
+  **verbatim** as the sent text. The auto-generated template is deleted; there
+  is no `@file` list anymore. The response no longer carries `goal` or `files`
+  either.
+- **You must:** rename `goal` → `title`, add a `prompt`, and inline your own
+  `@file` references into that `prompt`.
+- **Stale arguments are silently ignored, not rejected.** A call that passes the
+  new required arguments *and* the old ones — `{ title, prompt, goal, files }` —
+  **succeeds**: zod's default object parsing strips unknown keys, so `goal` and
+  `files` are dropped with no error, no warning and no log line. Your `files`
+  list simply does nothing. A *purely* legacy call (`{ goal, files }` with no
+  `title`/`prompt`) does fail, but on `invalid_type` for the two missing
+  required arguments — the error never mentions `goal` or `files`. Grep your
+  callers; validation will not find these for you.
+  (Verified against `zod` 3.x directly: `z.object({title, prompt, …})` parsing
+  `{ title, prompt, goal, files }` yields `{ title, prompt }` with
+  `success: true`. The plugin declares its arguments as a plain record of zod
+  schemas — `tool()` in `@opencode-ai/plugin` 1.18.31 is the identity function
+  — so the strip is the OpenCode host's default object behaviour, not something
+  this plugin can tighten.)
+
+#### 3. `session_list` and `session_search` default to the current project (`3c813ec`)
+
+- **Was:** both returned sessions from **every** project.
+- **Now:** both are scoped to the **current** project (the directory the plugin
+  was loaded in).
+- **You must:** target another project explicitly with `projectId`, which also
+  requires both `crossProject.enabled` and
+  `crossProject.tools.session_list` / `.session_search` set to `true` in
+  `session-manager.jsonc`.
+- **There is no way to restore an all-projects listing.** `projectId` has no
+  wildcard value, and enabling cross-project access does **not** widen the
+  default — it only lets you point at **one** other project per call. Enumerate
+  with `session_list_projects()` and call once per project. The only code path
+  that still spans every project is the unresolvable-project fallback, which
+  is a degraded state marked `unscoped: true`, not a supported option.
+
+#### 4. `sessionId`-scoped tools refuse foreign-project sessions (`3c813ec`)
+
+- **Was:** `session_archive`, `session_unarchive`, `session_export`,
+  `session_analyze`, `session_read_transcript` and `session_delete` acted on any
+  session id, whatever project owned it.
+- **Now:** they refuse a session belonging to another project. The error names
+  the owning project id and the two switches to flip.
+- **You must:** pass `projectId: "<owning-project-id>"` **and** set both
+  `crossProject.enabled` and that tool's `crossProject.tools.<tool_name>` flag.
+  Sessions with no `project_id` at all are never blocked — unattributable data
+  belongs to no project.
+
+#### 5. Scoped tools fail closed when the project is unresolvable (`d0de215`, finding H1)
+
+- **Was:** when `getProjectIdForDirectory` could not resolve the current project
+  — an un-indexed worktree, a symlinked or UNC path that does not match
+  `project.worktree`, a stale `project` row — the scope guard returned "no
+  block" unconditionally. The six `sessionId`-scoped tools would therefore
+  operate on **any** project's session with **neither** switch set. The state
+  was only ever a server-log warning, so it was invisible to the caller.
+- **Now:** under that fallback the six `sessionId`-scoped tools **refuse** any
+  session that names an owning project. The refusal names the unresolvable
+  directory as the cause and offers both ways forward. It fires **before**
+  `session_delete`'s `force` check, so `force: true` cannot reach a foreign
+  session. `session_list`, `session_search` and `session_handoff` keep the
+  fallback — they only widen visibility — but now stamp `unscoped: true` on
+  their response.
+- **You must:** run the tools from a directory OpenCode has indexed as a
+  project, or target the session explicitly with `projectId` plus both switches.
+  If you automate against these tools, treat `unscoped: true` as a warning, not
+  as success.
+
+#### 6. `session_export` writes to disk (`b584949`)
+
+- **Was:** a pure read. The transcript came back in `content` and nothing was
+  written.
+- **Now:** every call **creates a file** under `export.directory`
+  (default `<project>/.opencode/exports/`), creating the directory tree
+  recursively if missing, and returns its absolute `path`. `content` is still
+  returned, so read-only callers keep working — but the side effect is new.
+- **You must:** add `.opencode/exports/` to your `.gitignore` if you do not want
+  transcripts committed — the plugin deliberately never edits it for you. Set
+  `export.directory` in `session-manager.jsonc` to write elsewhere. If you call
+  `session_export` in a loop, note that it now leaves one file per call.
+
+---
+
+## [0.1.0] - 2026-09-21
+
+Initial implementation. Never published to npm; this is the state of `main` at
+`cd8a928`, the commit before the 0.2.0 line of work began.
+
+### Added
+
+- 10 tools defined inline in `src/plugin/index.ts`: `session_handoff`,
+  `session_search`, `session_list`, `session_archive`, `session_unarchive`,
+  `session_export`, `session_analyze`, `session_read_transcript`,
+  `session_delete` (`8573c08`) and `session_get_current_id` (`4d0d8cc`).
+- Read-only SQLite runtime with a probed DB path and a schema-drift guard
+  (`1004bd9`); `better-sqlite3` with a `node:sqlite` fallback.
+- Levelled logging through `client.app.log` with a stderr fallback (`eb48822`).
+- `session_search` `regex` and `scope` arguments (`c67dab1`); search extracted
+  into `src/runtime/search-filter.ts` (`b302350`).
+- Real SDK calls for `session_delete` (`274f961`) and `session_handoff`'s
+  `session.create` (`c9a7543`).
+- `pnpm setup:dev` dev wiring via a `~/.config/opencode/plugins/` re-export stub
+  (`bd3bf7e`, `1a8bf0a`, ADR-0003).
+- ADR-0001 (plugin vs. ecosystem), ADR-0002 (sqlite vs. CLI vs. API),
+  ADR-0003 (development plugin wiring).
+- vitest suite (`07466e3`, `fb8cf7c`) and the Electron/Node load probe.
+
+[0.2.0]: https://github.com/m21-cerutti/opencode-session-manager/compare/cd8a928...5fc68ad
+[0.1.0]: https://github.com/m21-cerutti/opencode-session-manager/commits/cd8a928
