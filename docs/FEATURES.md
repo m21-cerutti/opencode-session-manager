@@ -272,8 +272,28 @@ the draft and send it yourself.
 ### Read/search sessions
 Find sessions by keyword, date, role, or content. Useful for: locating a past conversation, reviewing what you did last week.
 
+**In this plugin (`session_read_transcript`, Phase 5a):** transcripts are
+paginated from either end, which is what makes a long session readable inside a
+context window. `limit` alone still means the **last** N messages (the old
+behaviour, untouched); adding `offset` switches it to "the next N from here", so
+`offset: 0, limit: 20` walks a session forward from its start. The response
+reports `totalMessages` (counted before slicing) and the applied `offset`, so an
+agent can page to the end without a probe call; an offset past the end returns an
+empty transcript, not an error.
+
 ### Export transcripts
 Save a session's conversation to a structured file (Markdown, JSON). Useful for: archiving, sharing, analyzing outside OpenCode.
+
+**In this plugin (`session_export`, Phase 5a):** the tool now **writes the
+file**, it no longer only renders it. The document goes to `export.directory`
+(default `<project>/.opencode/exports/`, created recursively; an allowed
+cross-project `projectId` resolves it against that project's worktree instead),
+under `<sanitizedSessionId>-<YYYYMMDDTHHmmssZ>.<md|json>`. The absolute `path`
+comes back in the response next to the unchanged `content`. Two rules matter:
+the session id is sanitized into the filename, so no id can write outside the
+export directory; and an existing name is never overwritten — `-1`, `-2`, … is
+appended instead. No `.gitignore` entry is added on your behalf; adding
+`.opencode/exports/` is left to you, deliberately.
 
 ### Archive sessions
 Move sessions to an "archive" area (logical grouping, usually in the DB). Useful for: organizing, reducing clutter, keeping production sessions clean.

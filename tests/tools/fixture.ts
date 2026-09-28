@@ -12,6 +12,7 @@
  */
 
 import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -84,15 +85,31 @@ export const PROJECTS = {
 } as const;
 
 /**
+ * Root of the `worktree` values for the projects that are never the current
+ * one. A throwaway temp path, unique per module load: since `session_export`
+ * writes real files under a target project's worktree, these paths must be
+ * writable AND disposable — never a fixed location on the real filesystem.
+ *
+ * The directory is deliberately NOT created here. Importing this module (some
+ * suites only want `FIXTURE_SCHEMA` / `asSqlDatabase`) must have no filesystem
+ * side effect; the tool's own recursive `mkdir` creates it when an export
+ * actually targets a foreign project, and `cleanup()` removes it.
+ */
+const PROJECT_ROOT = join(
+  tmpdir(),
+  `session-manager-projects-${process.pid}-${randomUUID().slice(0, 8)}`
+);
+
+/**
  * `worktree` values for the projects that are never the current one.
  * Absolute and platform-normalized so the comparison in
  * `getProjectIdForDirectory` is deterministic on Windows and POSIX alike.
  */
 export const PROJECT_PATHS = {
-  other: resolve("/session-manager-fixture/other-project"),
-  empty: resolve("/session-manager-fixture/empty-project"),
+  other: resolve(join(PROJECT_ROOT, "other-project")),
+  empty: resolve(join(PROJECT_ROOT, "empty-project")),
   /** Used as `prj_main.worktree` when the fixture directory is NOT registered. */
-  unregisteredMain: resolve("/session-manager-fixture/main-project"),
+  unregisteredMain: resolve(join(PROJECT_ROOT, "main-project")),
 } as const;
 
 export const SESSIONS = {
@@ -496,6 +513,9 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
       }
       handle.close();
       rmSync(directory, { recursive: true, force: true });
+      // Anything a tool wrote under another project's worktree (exports) goes
+      // with it. Recreated on demand by the next fixture in this file.
+      rmSync(PROJECT_ROOT, { recursive: true, force: true });
     },
   };
 }

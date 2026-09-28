@@ -37,8 +37,8 @@ Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and
 ```
 
 The same file holds `export.directory` (default `.opencode/exports`), the target
-directory for exported transcripts — relative paths resolve against the project
-directory, absolute paths are used verbatim.
+directory `session_export` writes to — relative paths resolve against the
+project directory, absolute paths are used verbatim.
 
 See [README — Configuration](../README.md#configuration-optional) for both file
 locations, the merge rule (project wins per key, `crossProject.tools` merges
@@ -376,7 +376,8 @@ removed from the index.
 
 ## Tool 6: session_export
 
-**Purpose:** Return a session transcript as Markdown or JSON.
+**Purpose:** Write a session transcript to disk as Markdown or JSON, and return
+it.
 
 **Args:**
 
@@ -387,9 +388,54 @@ removed from the index.
 | `includeMetadata` | `boolean`              | `true`       | Prepend session metadata |
 | `projectId`       | `string?`              | current project | Project to scope to; a session of another project is refused — see [The `projectId` argument](#the-projectid-argument) |
 
-**Returns:** `{ success: true, sessionId, format, content }` — `content` is the
-rendered document as a string. **Nothing is written to disk**; the caller decides
-what to do with it.
+**Returns:** `{ success: true, sessionId, format, path, content }` — `content` is
+the rendered document as a string, `path` the **absolute** path of the file just
+written. The bytes on disk are exactly `content`, UTF-8.
+
+### Where it writes (Phase 5a)
+
+The directory is `resolveExportDirectory(loadSettings(<projectDir>), <projectDir>)`:
+
+| Input | Value |
+| --- | --- |
+| Setting | `export.directory` in `session-manager.jsonc`, default `.opencode/exports` |
+| Relative setting | Resolved against `<projectDir>`, never against the process cwd |
+| Absolute setting | Used verbatim |
+| `<projectDir>` | The current project's directory — **or**, when an allowed cross-project `projectId` is passed, that project's own `worktree`. The target project's `.opencode/session-manager.jsonc` is the one consulted, so a foreign export obeys the foreign project's `export.directory`. |
+
+The directory is created **recursively** if it does not exist. The plugin never
+touches `.gitignore` — see [README — Configuration](../README.md#configuration-optional).
+
+### Filename
+
+```
+<sanitizedSessionId>-<YYYYMMDDTHHmmssZ>.<md|json>
+```
+
+- `sanitizedSessionId` — every character outside `[A-Za-z0-9._-]` is replaced by
+  `_`. This is the **path-traversal guard**: `/`, `\` and `:` cannot survive, so
+  the name has no path separator and the file can never land outside the export
+  directory, whatever the session id contains.
+- The timestamp is UTC, second resolution.
+- **Collisions never overwrite.** Two exports inside the same second — or two
+  different session ids that sanitize to the same string — take `-1`, `-2`, …
+  before the extension (`ses_abc-20260928T101500Z-1.md`). The file is opened
+  with `wx`, so the check and the create are the same syscall. After 100
+  attempts the write fails instead of clobbering.
+
+### Failure modes
+
+All are returned as `{ success: false, error }`, with no `path` and no `content`:
+
+| Cause | Message |
+| --- | --- |
+| Unknown session | `Session not found: <id>` |
+| Session of another project | The scope message in [Behaviour change 2](#behaviour-change-2--the-sessionid-scoped-tools-refuse-foreign-sessions) — checked **before** any directory or file is created |
+| Directory cannot be created | `Failed to create export directory <dir>: <reason>` |
+| File cannot be written | `Failed to write export to <path>: <reason>` |
+
+A failed export leaves nothing behind: the write is a single `writeFileSync`, so
+there is no partial file, and a failed `mkdir` creates no directory.
 
 **Markdown shape:**
 
@@ -475,13 +521,42 @@ the parts whose `$.type` is `tool`; `toolsUsed` reads `$.tool` from those parts.
 
 **Args:**
 
-| Name        | Type      | Default | Meaning                           |
-| ----------- | --------- | ------- | --------------------------------- |
-| `sessionId` | `string`  | —       | Session to read                   |
-| `limit`     | `int > 0` | —       | Keep only the **last** N messages |
-| `projectId` | `string?` | current project | Project to scope to; a session of another project is refused — see [The `projectId` argument](#the-projectid-argument) |
+| Name        | Type       | Default | Meaning                                    |
+| ----------- | ---------- | ------- | ------------------------------------------ |
+| `sessionId` | `string`   | —       | Session to read                            |
+| `offset`    | `int >= 0` | —       | 0-based index of the first message to return. Its presence switches what `limit` means (see below). |
+| `limit`     | `int > 0`  | —       | Window size                                |
+| `projectId` | `string?`  | current project | Project to scope to; a session of another project is refused — see [The `projectId` argument](#the-projectid-argument) |
 
-**Returns:** `{ success: true, sessionId, messageCount, transcript }`.
+Neither `offset` nor `limit` has a default: "omitted" is a distinct, meaningful
+state. `offset` rejects negative and fractional values, `limit` rejects `0` and
+below — zod refuses the call before `execute` runs.
+
+**Returns:**
+`{ success: true, sessionId, totalMessages, offset, messageCount, transcript }`.
+
+| Field | Meaning |
+| --- | --- |
+| `totalMessages` | The session's message count **before** slicing — the same number in every mode, so a caller can page without a second call |
+| `offset` | The offset actually applied; `0` when the argument was omitted |
+| `messageCount` | Messages in `transcript` (after slicing) |
+
+### The two pagination modes (Phase 5a)
+
+| Call | Returned slice |
+| --- | --- |
+| no `offset`, no `limit` | everything |
+| no `offset`, `limit: N` | the **LAST** N messages (`slice(-N)`) — the legacy behaviour, unchanged |
+| `offset: K`, no `limit` | messages `K` to the end (`slice(K)`) |
+| `offset: K`, `limit: N` | exactly `slice(K, K + N)` — the next N from `K` |
+
+So `limit: 2` alone is the tail, `offset: 0, limit: 2` is the head. Passing
+`offset` is the only thing that switches modes; there is no flag.
+
+An out-of-range `offset` (equal to or greater than `totalMessages`) is **not** an
+error: the call returns `success: true`, `messageCount: 0`, `transcript: ""`, the
+correct `totalMessages`, and echoes the `offset` it was given. A window running
+past the end is clamped by `Array.slice` and returns what remains.
 
 The transcript is messages joined by `\n\n---\n\n`, each rendered as
 `[USER]\n<text>` / `[ASSISTANT]\n<text>`. A message's text is the `\n`-joined

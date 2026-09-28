@@ -19,6 +19,7 @@
  * See `resolveProjectScope` below for the scoping rules.
  */
 
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Plugin } from "@opencode-ai/plugin";
@@ -54,6 +55,7 @@ import {
   crossProjectDeniedMessage,
   isCrossProjectAllowed,
   loadSettings,
+  resolveExportDirectory,
 } from "../runtime/settings";
 import type { Session } from "../runtime/types";
 
@@ -512,6 +514,38 @@ const session_unarchive = tool({
 });
 
 /**
+ * How many `-1`, `-2`, … suffixes `session_export` tries before giving up on
+ * finding a free filename (see the write loop below).
+ */
+const MAX_EXPORT_NAME_ATTEMPTS = 100;
+
+/**
+ * Sanitize a sessionId for use in a filesystem path: keep only alphanumeric,
+ * dot, underscore, and hyphen; replace anything else with underscore.
+ *
+ * This is the path-traversal guard: `/`, `\` and `:` all become `_`, so the
+ * result can never contain a path separator and `join(exportDir, name)` can
+ * never escape `exportDir`.
+ */
+function sanitizeSessionIdForFilename(sessionId: string): string {
+  return sessionId.replace(/[^A-Za-z0-9._-]/g, "_");
+}
+
+/**
+ * Generate a filesystem-safe UTC timestamp in compact format: YYYYMMDDTHHmmssZ.
+ */
+function generateTimestamp(): string {
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = String(now.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(now.getUTCDate()).padStart(2, "0");
+  const hours = String(now.getUTCHours()).padStart(2, "0");
+  const minutes = String(now.getUTCMinutes()).padStart(2, "0");
+  const seconds = String(now.getUTCSeconds()).padStart(2, "0");
+  return `${year}${month}${day}T${hours}${minutes}${seconds}Z`;
+}
+
+/**
  * Tool 6: Export session
  */
 const session_export = tool({
@@ -556,11 +590,71 @@ const session_export = tool({
           ? exportAsJSON(args.sessionId, { includeMetadata: args.includeMetadata })
           : exportAsMarkdown(args.sessionId, { includeMetadata: args.includeMetadata });
 
+      // Determine target directory: use the resolved project's directory if
+      // projectId was explicitly passed and differs from current, otherwise use
+      // the current project directory.
+      let targetProjectDirectory = projectDirectory;
+      if (args.projectId !== undefined && scope.projectId !== null) {
+        const target = listProjects().find((project) => project.id === scope.projectId);
+        if (target) {
+          targetProjectDirectory = target.path;
+        }
+      }
+
+      if (!targetProjectDirectory) {
+        throw new Error("Project directory unavailable for export");
+      }
+
+      const settings = loadSettings(targetProjectDirectory);
+      const exportDir = resolveExportDirectory(settings, targetProjectDirectory);
+
+      // Create export directory recursively if missing.
+      try {
+        mkdirSync(exportDir, { recursive: true });
+      } catch (error) {
+        throw new Error(
+          `Failed to create export directory ${exportDir}: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        );
+      }
+
+      // Generate filename: <sanitized-sessionId>-<timestamp>.<ext>
+      const ext = args.format === "json" ? "json" : "md";
+      const sanitized = sanitizeSessionIdForFilename(args.sessionId);
+      const timestamp = generateTimestamp();
+      const base = `${sanitized}-${timestamp}`;
+
+      // Write file synchronously, UTF-8. The timestamp only has second
+      // resolution, so two exports of the same session inside one second would
+      // otherwise land on the same name: write with "wx" (fail when the file
+      // already exists) and fall back to `<base>-1`, `<base>-2`, … so an export
+      // never clobbers an earlier one.
+      let filepath = join(exportDir, `${base}.${ext}`);
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          writeFileSync(filepath, exportData.content, { encoding: "utf8", flag: "wx" });
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "EEXIST" && attempt <= MAX_EXPORT_NAME_ATTEMPTS) {
+            filepath = join(exportDir, `${base}-${attempt}.${ext}`);
+            continue;
+          }
+          throw new Error(
+            `Failed to write export to ${filepath}: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
+        }
+      }
+
       return JSON.stringify(
         {
           success: true,
           sessionId: args.sessionId,
           format: args.format,
+          path: filepath,
           content: exportData.content,
         },
         null,
@@ -654,12 +748,22 @@ const session_read_transcript = tool({
   description: "Read full transcript of a session (for agents to review history)",
   args: {
     sessionId: tool.schema.string().describe("Session ID to read"),
+    offset: tool.schema
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        "0-based index of the first message to return. When omitted, limit means the last N messages (backward-compatible). When provided, limit means the next N messages starting at offset."
+      ),
     limit: tool.schema
       .number()
       .int()
       .positive()
       .optional()
-      .describe("Limit to last N messages (default: all)"),
+      .describe(
+        "When offset is omitted: return the last N messages (default: all). When offset is provided: return the next N messages starting at offset (default: all remaining)."
+      ),
     projectId: tool.schema
       .string()
       .optional()
@@ -683,10 +787,21 @@ const session_read_transcript = tool({
         throw new Error(mismatch);
       }
 
-      let messages = getSessionMessages(args.sessionId);
+      let allMessages = getSessionMessages(args.sessionId);
+      const totalMessages = allMessages.length;
 
-      if (args.limit && args.limit > 0) {
-        messages = messages.slice(-args.limit);
+      let messages = allMessages;
+
+      // Pagination logic:
+      // - offset omitted: limit means "last N messages" (backward-compatible)
+      // - offset provided: limit means "next N messages starting at offset"
+      if (args.offset !== undefined) {
+        // offset provided: slice from offset to offset+limit
+        const end = args.limit ? args.offset + args.limit : undefined;
+        messages = allMessages.slice(args.offset, end);
+      } else if (args.limit && args.limit > 0) {
+        // offset omitted, limit provided: last N messages
+        messages = allMessages.slice(-args.limit);
       }
 
       const transcript = messages
@@ -697,6 +812,8 @@ const session_read_transcript = tool({
         {
           success: true,
           sessionId: args.sessionId,
+          totalMessages,
+          offset: args.offset ?? 0,
           messageCount: messages.length,
           transcript,
         },
