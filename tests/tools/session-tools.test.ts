@@ -66,7 +66,7 @@ describe("plugin tools", () => {
     name: string,
     args: Record<string, unknown>
   ): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools[name].execute(args, toolContext()));
+    JSON.parse(await fixture.tools[name].execute(args, toolContext(fixture)));
 
   const readIndex = (): Record<string, any> => {
     const path = join(fixture.directory, ".opencode", "session-archive.json");

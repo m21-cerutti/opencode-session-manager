@@ -3,8 +3,10 @@
  * the new current-project default of `session_list` / `session_search`, and
  * the gated `session_list_projects` tool.
  *
- * Four fixtures, each in its own `describe` so the plugin's module-level
- * `projectDirectory` is set by exactly one of them at a time:
+ * Four fixtures, each in its own `describe` so exactly one of them owns the
+ * injected fixture DB at a time (the plugin keeps NO module-level directory:
+ * every tool resolves its project from the call's own `ToolContext.directory`,
+ * which `toolContext(fixture)` supplies):
  *
  *   A  current project resolvable, cross-project at its DEFAULTS (denied)
  *   B  current project resolvable, cross-project ENABLED for some tools
@@ -106,7 +108,7 @@ describe("project scoping (defaults: cross-project denied)", () => {
     name: string,
     args: Record<string, unknown>
   ): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools[name].execute(args, toolContext()));
+    JSON.parse(await fixture.tools[name].execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({ registerProject: true });
@@ -118,28 +120,28 @@ describe("project scoping (defaults: cross-project denied)", () => {
 
   describe("resolveProjectScope", () => {
     it("defaults to the current project when no projectId is given", () => {
-      expect(resolveProjectScope("session_list")).toEqual({
+      expect(resolveProjectScope("session_list", fixture.directory)).toEqual({
         ok: true,
         projectId: PROJECTS.main,
       });
     });
 
     it("allows the current project id passed explicitly", () => {
-      expect(resolveProjectScope("session_list", PROJECTS.main)).toEqual({
+      expect(resolveProjectScope("session_list", fixture.directory, PROJECTS.main)).toEqual({
         ok: true,
         projectId: PROJECTS.main,
       });
     });
 
     it("denies a foreign project id with the canonical message", () => {
-      expect(resolveProjectScope("session_list", PROJECTS.other)).toEqual({
+      expect(resolveProjectScope("session_list", fixture.directory, PROJECTS.other)).toEqual({
         ok: false,
         error: crossProjectDeniedMessage("session_list"),
       });
     });
 
     it("names the calling tool in the denial", () => {
-      const result = resolveProjectScope("session_archive", PROJECTS.other);
+      const result = resolveProjectScope("session_archive", fixture.directory, PROJECTS.other);
 
       expect(result.ok).toBe(false);
       expect(result.ok === false && result.error).toContain(
@@ -149,7 +151,7 @@ describe("project scoping (defaults: cross-project denied)", () => {
     });
 
     it("denies an unknown project id too, without leaking whether it exists", () => {
-      expect(resolveProjectScope("session_list", UNKNOWN_PROJECT)).toEqual({
+      expect(resolveProjectScope("session_list", fixture.directory, UNKNOWN_PROJECT)).toEqual({
         ok: false,
         error: crossProjectDeniedMessage("session_list"),
       });
@@ -159,15 +161,19 @@ describe("project scoping (defaults: cross-project denied)", () => {
   describe("checkSessionInScope", () => {
     it("passes a session of the same project", () => {
       expect(
-        checkSessionInScope("session_export", session(SESSIONS.alpha, PROJECTS.main), {
-          projectId: PROJECTS.main,
-        })
+        checkSessionInScope(
+          "session_export",
+          fixture.directory,
+          session(SESSIONS.alpha, PROJECTS.main),
+          { projectId: PROJECTS.main }
+        )
       ).toBeNull();
     });
 
     it("refuses a session of another project, naming project and both switches", () => {
       const message = checkSessionInScope(
         "session_export",
+        fixture.directory,
         session(SESSIONS.gamma, PROJECTS.other),
         { projectId: PROJECTS.main }
       );
@@ -183,9 +189,12 @@ describe("project scoping (defaults: cross-project denied)", () => {
 
     it("does not block a session whose project is unknown", () => {
       expect(
-        checkSessionInScope("session_export", session(SESSIONS.alpha, undefined), {
-          projectId: PROJECTS.main,
-        })
+        checkSessionInScope(
+          "session_export",
+          fixture.directory,
+          session(SESSIONS.alpha, undefined),
+          { projectId: PROJECTS.main }
+        )
       ).toBeNull();
     });
   });
@@ -294,7 +303,7 @@ describe("project scoping (cross-project enabled for some tools)", () => {
     name: string,
     args: Record<string, unknown>
   ): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools[name].execute(args, toolContext()));
+    JSON.parse(await fixture.tools[name].execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({
@@ -320,28 +329,28 @@ describe("project scoping (cross-project enabled for some tools)", () => {
 
   describe("resolveProjectScope", () => {
     it("allows a foreign project id for an enabled tool", () => {
-      expect(resolveProjectScope("session_list", PROJECTS.other)).toEqual({
+      expect(resolveProjectScope("session_list", fixture.directory, PROJECTS.other)).toEqual({
         ok: true,
         projectId: PROJECTS.other,
       });
     });
 
     it("still denies a tool whose own flag is off", () => {
-      expect(resolveProjectScope("session_analyze", PROJECTS.other)).toEqual({
+      expect(resolveProjectScope("session_analyze", fixture.directory, PROJECTS.other)).toEqual({
         ok: false,
         error: crossProjectDeniedMessage("session_analyze"),
       });
     });
 
     it("reports an unknown project id once access is granted", () => {
-      expect(resolveProjectScope("session_list", UNKNOWN_PROJECT)).toEqual({
+      expect(resolveProjectScope("session_list", fixture.directory, UNKNOWN_PROJECT)).toEqual({
         ok: false,
         error: `Unknown project id: ${UNKNOWN_PROJECT}`,
       });
     });
 
     it("still defaults to the current project when no projectId is given", () => {
-      expect(resolveProjectScope("session_list")).toEqual({
+      expect(resolveProjectScope("session_list", fixture.directory)).toEqual({
         ok: true,
         projectId: PROJECTS.main,
       });
@@ -455,7 +464,7 @@ describe("project scoping (current project unresolvable)", () => {
     name: string,
     args: Record<string, unknown>
   ): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools[name].execute(args, toolContext()));
+    JSON.parse(await fixture.tools[name].execute(args, toolContext(fixture)));
 
   /** `<project>/.opencode/exports` — where a fallback export would land. */
   const exportDir = (): string => join(fixture.directory, ".opencode", "exports");
@@ -471,7 +480,7 @@ describe("project scoping (current project unresolvable)", () => {
   });
 
   it("falls back to an unscoped result, marked as such, instead of failing", () => {
-    expect(resolveProjectScope("session_list")).toEqual({
+    expect(resolveProjectScope("session_list", fixture.directory)).toEqual({
       ok: true,
       projectId: null,
       unscoped: true,
@@ -479,7 +488,7 @@ describe("project scoping (current project unresolvable)", () => {
   });
 
   it("logs a warning about the fallback", () => {
-    resolveProjectScope("session_list");
+    resolveProjectScope("session_list", fixture.directory);
 
     const messages = fixture.logs.map((entry) => entry.message);
     expect(messages).toContain(
@@ -491,6 +500,7 @@ describe("project scoping (current project unresolvable)", () => {
     it("refuses a session that names an owning project", () => {
       const message = checkSessionInScope(
         "session_export",
+        fixture.directory,
         session(SESSIONS.gamma, PROJECTS.other),
         { projectId: null }
       );
@@ -504,15 +514,19 @@ describe("project scoping (current project unresolvable)", () => {
       // The whole point: under the fallback `prj_main` is no more provable than
       // `prj_other`, so neither may pass.
       expect(
-        checkSessionInScope("session_delete", session(SESSIONS.alpha, PROJECTS.main), {
-          projectId: null,
-        })
+        checkSessionInScope(
+          "session_delete",
+          fixture.directory,
+          session(SESSIONS.alpha, PROJECTS.main),
+          { projectId: null }
+        )
       ).not.toBeNull();
     });
 
     it("blames the unresolvable directory, not a missing switch", () => {
       const message = checkSessionInScope(
         "session_export",
+        fixture.directory,
         session(SESSIONS.gamma, PROJECTS.other),
         { projectId: null }
       );
@@ -531,6 +545,7 @@ describe("project scoping (current project unresolvable)", () => {
     it("names the calling tool in the refusal", () => {
       const message = checkSessionInScope(
         "session_analyze",
+        fixture.directory,
         session(SESSIONS.gamma, PROJECTS.other),
         { projectId: null }
       );
@@ -541,7 +556,7 @@ describe("project scoping (current project unresolvable)", () => {
 
     it("still passes a session with no project_id: nobody's data to leak", () => {
       expect(
-        checkSessionInScope("session_export", session(ORPHAN, undefined), {
+        checkSessionInScope("session_export", fixture.directory, session(ORPHAN, undefined), {
           projectId: null,
         })
       ).toBeNull();
@@ -672,7 +687,7 @@ describe("project scoping (master switch on, per-tool flag off)", () => {
 
   it("session_list_projects is denied by its own flag alone", async () => {
     const output = JSON.parse(
-      await fixture.tools.session_list_projects.execute({}, toolContext())
+      await fixture.tools.session_list_projects.execute({}, toolContext(fixture))
     );
 
     expect(output.success).toBe(false);

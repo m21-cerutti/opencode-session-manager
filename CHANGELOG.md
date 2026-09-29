@@ -9,12 +9,134 @@ While the major version is `0`, breaking changes ship in **minor** releases.
 
 ---
 
+## [0.4.0] - 2026-09-29
+
+Bug fixes only — and every one of them was found by **real use of the shipped
+0.3.0 bundle**, not by the test suite: all 537 tests passed while all three
+defects were live. Two of the fixes change observable behaviour, so read
+[BREAKING CHANGES](#breaking-changes) before upgrading.
+
+### Fixed
+
+- **Every tool resolved "the current project" from the wrong directory**
+  (HIGH). The plugin kept a module-level `projectDirectory`, assigned **once**
+  at plugin init from the plugin hook's `directory`. On Desktop that is the
+  server's launch directory, not the calling session's project. Observed live:
+  `session_list` with no arguments, run in `opencode-session-manager`, returned
+  **524 sessions belonging to a completely different project** — the project
+  filter *was* applied, to the wrong project (a DB probe confirmed 524 rows for
+  that other project and 67 for this one).
+  - Every consumer of that value was wrong with it: project-scope resolution
+    (so `session_list` / `session_search` listed and searched the launch
+    project), the fail-closed guard on the `sessionId`-scoped tools (which
+    compared against the launch project, letting the wrong sessions through and
+    refusing the right ones), `loadSettings` (so the cross-project gate and the
+    export directory were read from the launch project's
+    `session-manager.jsonc`), `session_export`'s **target directory** (exports
+    landed in the launch project), `session_handoff`'s `query.directory` (new
+    sessions were created in the launch project) and the directory named in the
+    unresolved-project refusal message.
+  - **Fixed** by threading the per-call `ToolContext.directory` (`execute`'s
+    second parameter) through all 11 tools and **deleting the module global**.
+    The current project is now resolved **per call**, from the directory of the
+    invocation being served.
+  - `resolveProjectScope()` and `checkSessionInScope()` (both exported from
+    `src/plugin/index.ts` for unit testing) take `directory` as their new
+    **second** parameter.
+- **Declared zod argument defaults were never applied** (MEDIUM). The host calls
+  `execute` **without** running the args schema, so an omitted argument arrives
+  as `undefined` and a declared `.default(20)` is documentation only. Observed
+  live: `session_list` with no arguments answered `truncated: false` against
+  `total: 524`, because `args.offset + args.limit` was `undefined + undefined` =
+  `NaN` and `NaN < 524` is false; passing both explicitly answered
+  `truncated: true`. Three real breakages, each now resolved with an explicit
+  fallback inside `execute`:
+  - `session_list` — `limit ?? 20`, `offset ?? 0`. Feeds both the query and the
+    `truncated` computation, so a truncated page is no longer reported as whole.
+  - `session_search` — `limit ?? 50`. A second live bug hid here: the schema
+    documented 50 while `searchSessions()`' own runtime default is **100**, so an
+    omitted `limit` silently returned up to 100 results.
+  - `session_export` — `format ?? "markdown"`. The response echoed
+    `format: undefined`, which `JSON.stringify` drops entirely: a field that
+    lied by omission.
+  - Deliberately unchanged, because each is already matched by an identical
+    runtime default or already treats `undefined` correctly:
+    `session_list.sortBy` / `order`, `session_search.regex` / `scope`,
+    `session_export.includeMetadata`, `session_delete.force`.
+    `session_search.fuzzy` remains a **declared no-op** — it is never read by
+    `execute` and never reaches the filter; a pre-existing documented gap.
+- **`session_list_projects` returned 663 projects (~86 KB)** (usability). The
+  live call blew the tool-output budget and spilled to a file; most rows were
+  another plugin's throwaway `…/Temp/opencode-worktree-test-<uuid>` worktrees.
+  The tool now **pages** and can **filter**:
+  - New optional arguments `limit` (default **50**), `offset` (default `0`) and
+    `pathContains` (case-insensitive substring match against the project path).
+  - The response gains `total` (matching rows **before** pagination) and
+    `truncated`.
+  - `pathContains` is matched in SQL through a parameterised
+    `LIKE … ESCAPE '\'`, so it is injection-safe **and** wildcard-safe: a
+    literal `%`, `_` or `\` in the value matches itself. Backslashes are doubled
+    before `%` / `_` are escaped, so Windows paths work unmodified.
+
+### Changed
+
+- **Test suite** now 616 vitest tests over 17 files (`pnpm test:vitest`,
+  verified 2026-09-29), up from 537. The new files are the three regression
+  suites that would have caught the defects above in CI:
+  `tests/tools/per-call-directory.test.ts` (the same tool called twice with two
+  different `ToolContext.directory` values must answer per project),
+  `tests/tools/omitted-args.test.ts` (tools invoked with raw, never
+  schema-parsed args) and `tests/tools/session-list-projects.test.ts`
+  (pagination, `total` / `truncated`, `pathContains` escaping), plus
+  `listProjects()` filter coverage in `tests/runtime/db-projects.test.ts`.
+- **`tests/tools/fixture.ts`'s `toolContext()` now requires a directory.** Its
+  old doc comment stated the defect as if it were the contract ("the plugin uses
+  the directory from its own plugin input instead"), and it defaulted
+  `directory` to the bare OS temp root — so the harness was built around the
+  bug and could not see it. It now takes the fixture (or an explicit path) as
+  its first argument, and refuses at runtime to build a context with no
+  directory, with the bare temp root, or with `directory` / `worktree` smuggled
+  in through the overrides.
+
+### BREAKING CHANGES
+
+#### 1. Tools now report the CALLING project, not the launch project
+
+- **Was:** every tool scoped itself to the directory the plugin was loaded in.
+  On Desktop, one server serves every project, so that was whichever project
+  the server happened to start in — the same answer no matter where the call
+  came from.
+- **Now:** each call is scoped to its own `ToolContext.directory`. Two sessions
+  in two projects get two different answers from the same tool.
+- **You must:** expect `session_list` / `session_search` to return **your**
+  project's sessions (usually far fewer than before), and expect the
+  `sessionId`-scoped tools (`session_archive`, `session_unarchive`,
+  `session_export`, `session_analyze`, `session_read_transcript`,
+  `session_delete`) to **refuse** a session that belongs to another project
+  unless you pass `projectId` and open the cross-project gate — which is the
+  documented ADR-0004 behaviour that the old code silently bypassed. Exports and
+  handed-off sessions now land in the calling project's directory.
+
+#### 2. `listProjects()` returns an object, not an array
+
+- **Was:** `listProjects(): ProjectSummary[]` in `src/runtime/db.ts`.
+- **Now:** `listProjects(options?: { limit?, offset?, pathContains? }):
+  { projects: ProjectSummary[]; total: number }`.
+- **You must:** read `.projects` (and `.total`) instead of treating the result
+  as an array. Called with **no options** it still returns **every** project,
+  unfiltered and unpaginated, so the existence check in `resolveProjectScope`
+  and the `projectId`→`worktree` lookups in `session_handoff` /
+  `session_export` see the whole table exactly as before. This is an internal
+  runtime module, but it is exported, so it is called out here.
+
+---
+
 ## [0.3.0] - 2026-09-29
 
 Three commits (`ff92212`, `7197018`, `f6a6b8e`). This release adds date-range
 filtering to `session_list` and `session_search`, and caps the depth of
 `session_handoff` chains. The cap changes `session_handoff`'s behaviour — read
-[BREAKING CHANGES](#breaking-changes) before upgrading.
+[BREAKING CHANGES](#breaking-changes-1) before upgrading.
 
 ### Added
 
@@ -139,7 +261,7 @@ Seven commits (`7cc4809` … `5fc68ad`). This release adds project scoping, a
 settings file, persisted exports and transcript pagination, and it rewrites
 `session_handoff` from a draft generator into a dispatcher that actually sends
 the prompt. Five of the seven commits change existing behaviour — read
-[BREAKING CHANGES](#breaking-changes-1) before upgrading.
+[BREAKING CHANGES](#breaking-changes-2) before upgrading.
 
 ### Added
 
@@ -243,7 +365,7 @@ the prompt. Five of the seven commits change existing behaviour — read
 - **A failed model resolution leaves no stray session** (`5fc68ad`). The model
   is resolved and validated **before** `session.create` is called.
 - **The unscoped fallback was fail-open** (`d0de215`, review finding H1) — see
-  [BREAKING CHANGES](#breaking-changes-1) below.
+  [BREAKING CHANGES](#breaking-changes-2) below.
 
 ### BREAKING CHANGES
 

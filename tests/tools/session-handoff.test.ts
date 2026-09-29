@@ -156,7 +156,7 @@ describe("session_handoff (unscoped fixture)", () => {
   let fixture: Fixture;
 
   const runRaw = (args: Record<string, unknown>): Promise<string> =>
-    fixture.tools.session_handoff.execute(args, toolContext());
+    fixture.tools.session_handoff.execute(args, toolContext(fixture));
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
     JSON.parse(await runRaw(args));
@@ -893,7 +893,7 @@ describe("session_handoff (debug logging of a skipped base branch)", () => {
     const output = JSON.parse(
       await fixture.tools.session_handoff.execute(
         { title: "t", prompt: "p" },
-        toolContext()
+        toolContext(fixture)
       )
     );
 
@@ -908,7 +908,7 @@ describe("session_handoff (debug logging of a skipped base branch)", () => {
   });
 
   it("logs nothing about an unresolved branch on the happy path", async () => {
-    await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext());
+    await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext(fixture));
 
     expect(
       fixture.logs.some(
@@ -928,7 +928,7 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({ registerProject: true });
@@ -1009,7 +1009,7 @@ describe("session_handoff scoping (cross-project enabled)", () => {
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({
@@ -1096,7 +1096,7 @@ describe("session_handoff hop cap (default handoff.maxHops: 3)", () => {
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     // No `settings` at all: the default cap of 3 has to come from the schema.
@@ -1489,7 +1489,7 @@ describe("session_handoff hop cap (handoff.maxHops: 0 disables handoff)", () => 
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({
@@ -1578,7 +1578,7 @@ describe("session_handoff hop cap (handoff.maxHops: 1 — one hop, then stop)", 
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({
@@ -1629,7 +1629,7 @@ describe("session_handoff hop cap (handoff.maxHops: 5 — a marker's MAX cannot 
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({
@@ -1675,7 +1675,7 @@ describe("session_handoff hop cap (a large custom cap of 10)", () => {
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({
@@ -1727,7 +1727,7 @@ describe("session_handoff hop cap (a malformed session-manager.jsonc falls back 
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     // jsonc-parser recovers from syntax errors, so without the explicit
@@ -1790,7 +1790,7 @@ describe("session_handoff hop cap (an unusable maxHops value never widens the ca
       gitMock.reset();
 
       const fresh = JSON.parse(
-        await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext())
+        await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext(fixture))
       );
       expect(fresh.error).toBeUndefined();
       expect(fresh.maxHops).toBe(3);
@@ -1799,7 +1799,7 @@ describe("session_handoff hop cap (an unusable maxHops value never widens the ca
       fixture.setMessagesResult({ data: callerMessagesAtHop(3) });
 
       const capped = JSON.parse(
-        await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext())
+        await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext(fixture))
       );
       expect(capped.error).toBe(hopCapMessage(3, 3));
       expect(fixture.created).toEqual([]);
@@ -1813,7 +1813,7 @@ describe("session_handoff hop cap (cross-project: the CALLER's cap applies)", ()
   let fixture: Fixture;
 
   const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     // The caller's project caps at 1. The TARGET project has no config file at

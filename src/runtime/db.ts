@@ -592,32 +592,87 @@ interface ProjectRow {
 }
 
 /**
- * List every project known to OpenCode, with each project's last activity
- * derived from its sessions (`project` has no last-activity column of its
- * own — see tmp/research_project_schema_and_sdk.md section 4).
+ * Escape a raw substring for safe use inside a `LIKE ... ESCAPE '\'` pattern:
+ * literal `%` and `_` in `value` must match themselves, never act as SQL
+ * wildcards. The backslash itself is the escape character, so any backslash
+ * already present in `value` (routine in Windows paths) is doubled FIRST —
+ * before `%`/`_` are prefixed — so the two escaping passes never collide
+ * (see `listProjects`'s `pathContains` handling for the worked examples this
+ * was verified against).
+ */
+function escapeLikePattern(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+/**
+ * List projects known to OpenCode, with each project's last activity derived
+ * from its sessions (`project` has no last-activity column of its own — see
+ * tmp/research_project_schema_and_sdk.md section 4).
+ *
  * Sorted by last activity, most recent first; projects with no sessions
  * (`lastActivity: null`) sort last (SQLite's default NULL-ordering already
  * puts NULLs last under DESC, so no explicit NULLS LAST clause is needed).
+ *
+ * With no `options` (or none of the three fields set), returns EVERY project,
+ * unfiltered and unpaginated — the shape every existing caller
+ * (`resolveProjectScope`'s existence check, `session_handoff` /
+ * `session_export`'s projectId->worktree lookup) relies on. `limit`/`offset`/
+ * `pathContains` are opt-in, applied in SQL, and only the `session_list_projects`
+ * tool passes them.
+ *
+ * `pathContains` is matched case-insensitively (both sides folded through
+ * `LOWER()`) as a substring against `p.worktree`, via a parameterised
+ * `LIKE ... ESCAPE '\'` — the value is never interpolated into the SQL text.
+ *
+ * `total` is the count of projects matching `pathContains` (or all projects,
+ * when omitted), BEFORE `limit`/`offset` are applied.
  */
-export function listProjects(): ProjectSummary[] {
+export function listProjects(options?: {
+  limit?: number;
+  offset?: number;
+  pathContains?: string;
+}): { projects: ProjectSummary[]; total: number } {
   const db = initDb();
+  const { limit, offset, pathContains } = options ?? {};
+
+  const conditions: string[] = ["1=1"];
+  const params: unknown[] = [];
+
+  if (pathContains !== undefined) {
+    conditions.push("LOWER(p.worktree) LIKE LOWER(?) ESCAPE '\\'");
+    params.push(`%${escapeLikePattern(pathContains)}%`);
+  }
+
+  const whereClause = conditions.join(" AND ");
 
   try {
-    const rows = db
-      .prepare(
-        `SELECT p.id, p.worktree, MAX(s.time_updated) AS last_activity
-           FROM project p
-      LEFT JOIN session s ON s.project_id = p.id
-          GROUP BY p.id
-          ORDER BY last_activity DESC`
-      )
-      .all() as ProjectRow[];
+    const countRow = db
+      .prepare(`SELECT COUNT(*) AS count FROM project p WHERE ${whereClause}`)
+      .get(...params) as { count: number } | undefined;
 
-    return rows.map((row) => ({
-      id: row.id,
-      path: row.worktree,
-      lastActivity: row.last_activity ?? null,
-    }));
+    let sql = `SELECT p.id, p.worktree, MAX(s.time_updated) AS last_activity
+                 FROM project p
+            LEFT JOIN session s ON s.project_id = p.id
+                WHERE ${whereClause}
+             GROUP BY p.id
+             ORDER BY last_activity DESC`;
+
+    const queryParams: unknown[] = [...params];
+    if (limit !== undefined) {
+      sql += ` LIMIT ? OFFSET ?`;
+      queryParams.push(limit, offset ?? 0);
+    }
+
+    const rows = db.prepare(sql).all(...queryParams) as ProjectRow[];
+
+    return {
+      projects: rows.map((row) => ({
+        id: row.id,
+        path: row.worktree,
+        lastActivity: row.last_activity ?? null,
+      })),
+      total: countRow?.count ?? 0,
+    };
   } catch (error) {
     return fail("list projects", error);
   }

@@ -11,9 +11,10 @@
  * custom `export.directory` mkdtemp their own target and remove it in
  * `afterAll`.
  *
- * Each `describe` owns its fixture: the plugin's module-level
- * `projectDirectory` is set at boot, so only one fixture may be alive at a
- * time (same convention as project-scope.test.ts).
+ * Each `describe` owns its fixture: the injected fixture DB is module-level in
+ * the runtime, so only one fixture may be alive at a time (same convention as
+ * project-scope.test.ts). The export target itself comes from the CALL's
+ * `ToolContext.directory` — `toolContext(fixture)` — not from plugin boot.
  */
 
 import Database from "better-sqlite3";
@@ -41,7 +42,7 @@ async function exportSession(
   return JSON.parse(
     await fixture.tools.session_export.execute(
       { format: "markdown", includeMetadata: true, ...args },
-      toolContext()
+      toolContext(fixture)
     )
   );
 }
@@ -121,6 +122,20 @@ describe("session_export writes to the default directory", () => {
     const parsed = JSON.parse(onDisk);
     expect(parsed.metadata.id).toBe(SESSIONS.alpha);
     expect(parsed.messages).toHaveLength(2);
+  });
+
+  it("defaults to markdown on disk AND in the response when format is omitted", async () => {
+    // Raw args: no `format` key, exactly as the host sends it (0.4.0 Defect B).
+    const output = JSON.parse(
+      await fixture.tools.session_export.execute(
+        { sessionId: SESSIONS.alpha },
+        toolContext(fixture)
+      )
+    );
+
+    expect(output.format).toBe("markdown");
+    expect(output.path.endsWith(".md")).toBe(true);
+    expect(readFileSync(output.path, "utf8")).toContain(`# ${TITLES.alpha}`);
   });
 
   it("names the file <sessionId>-<YYYYMMDDTHHmmssZ>.<ext>", async () => {

@@ -164,8 +164,15 @@ const session_list = tool({
       ),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
+      // Zod `.default()` is declared for documentation/typing, but the host
+      // calls `execute` without running the schema — resolve the effective
+      // values explicitly (see Defect B) so `truncated` below is never
+      // computed against `undefined`.
+      const limit = args.limit ?? 20;
+      const offset = args.offset ?? 0;
+
       const createdAfter =
         args.createdAfter !== undefined
           ? parseDateBoundary("createdAfter", args.createdAfter)
@@ -183,7 +190,7 @@ const session_list = tool({
           ? parseDateBoundary("updatedBefore", args.updatedBefore)
           : undefined;
 
-      const scope = resolveProjectScope("session_list", args.projectId);
+      const scope = resolveProjectScope("session_list", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
@@ -194,8 +201,8 @@ const session_list = tool({
       const { sessions, total } = listSessions({
         archived: args.archived,
         projectId: scope.projectId ?? undefined,
-        limit: args.limit,
-        offset: args.offset,
+        limit,
+        offset,
         orderBy: args.sortBy as "created" | "updated" | "title",
         order: args.order as "asc" | "desc",
         archivedIds,
@@ -218,7 +225,7 @@ const session_list = tool({
             cost: s.cost?.toFixed(4),
           })),
           total,
-          truncated: args.offset + args.limit < total,
+          truncated: offset + limit < total,
           // The current project could not be resolved, so this list spans
           // EVERY project. Aggregate tools keep that fallback (a visibility
           // annoyance, not a breach) but say so — see ADR-0004.
@@ -305,8 +312,14 @@ const session_search = tool({
       ),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
+      // `searchSessions`'s own runtime default (100) does not match this
+      // tool's declared schema default (50); since the host skips the zod
+      // schema, an omitted `limit` would silently fall through to the wrong
+      // one. Resolve it explicitly (see Defect B).
+      const limit = args.limit ?? 50;
+
       const createdAfter =
         args.createdAfter !== undefined
           ? parseDateBoundary("createdAfter", args.createdAfter)
@@ -324,13 +337,13 @@ const session_search = tool({
           ? parseDateBoundary("updatedBefore", args.updatedBefore)
           : undefined;
 
-      const scope = resolveProjectScope("session_search", args.projectId);
+      const scope = resolveProjectScope("session_search", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
       const { sessions, matchCount } = searchSessionsFilter(args.query, {
-        limit: args.limit,
+        limit,
         regex: args.regex,
         scope: args.scope,
         projectId: scope.projectId ?? undefined,
@@ -411,24 +424,24 @@ const session_handoff = tool({
         throw new Error("SDK client unavailable: the plugin was not initialised");
       }
 
-      if (!projectDirectory) {
+      if (!context.directory) {
         throw new Error("project directory unavailable: cannot scope new session");
       }
 
       // (a) project scope resolution — unchanged, still first: a denied
       // scope must never read history or spend anything.
-      const scope = resolveProjectScope("session_handoff", args.projectId);
+      const scope = resolveProjectScope("session_handoff", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
       // The SDK has no `projectId` param on session.create (only
       // `query.directory`), so an explicit target project is mapped to its
-      // `worktree` path first. No arg / same-as-current keeps using
-      // `projectDirectory` as before.
-      let targetDirectory = projectDirectory;
+      // `worktree` path first. No arg / same-as-current keeps using the
+      // CALL's directory as before.
+      let targetDirectory = context.directory;
       if (args.projectId !== undefined) {
-        const target = listProjects().find((project) => project.id === scope.projectId);
+        const target = listProjects().projects.find((project) => project.id === scope.projectId);
         if (!target) {
           throw new Error(`Unknown project id: ${scope.projectId}`);
         }
@@ -439,7 +452,7 @@ const session_handoff = tool({
       // applies is always the caller's, never the target project's, even on
       // a cross-project handoff. maxHops === 0 disables handoff outright,
       // before any history is read (no cost incurred).
-      const { handoff } = loadSettings(projectDirectory);
+      const { handoff } = loadSettings(context.directory);
       const maxHops = handoff.maxHops;
       if (maxHops === 0) {
         throw new Error(
@@ -665,19 +678,19 @@ const session_archive = tool({
       .describe("Project ID to scope to (defaults to the current project)"),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
       const session = getSession(args.sessionId);
       if (!session) {
         throw new Error(`Session not found: ${args.sessionId}`);
       }
 
-      const scope = resolveProjectScope("session_archive", args.projectId);
+      const scope = resolveProjectScope("session_archive", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
-      const mismatch = checkSessionInScope("session_archive", session, scope);
+      const mismatch = checkSessionInScope("session_archive", context.directory, session, scope);
       if (mismatch) {
         throw new Error(mismatch);
       }
@@ -720,19 +733,19 @@ const session_unarchive = tool({
       .describe("Project ID to scope to (defaults to the current project)"),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
       const session = getSession(args.sessionId);
       if (!session) {
         throw new Error(`Session not found: ${args.sessionId}`);
       }
 
-      const scope = resolveProjectScope("session_unarchive", args.projectId);
+      const scope = resolveProjectScope("session_unarchive", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
-      const mismatch = checkSessionInScope("session_unarchive", session, scope);
+      const mismatch = checkSessionInScope("session_unarchive", context.directory, session, scope);
       if (mismatch) {
         throw new Error(mismatch);
       }
@@ -821,34 +834,39 @@ const session_export = tool({
       .describe("Project ID to scope to (defaults to the current project)"),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
+      // `args.format`'s declared default ("markdown") is never applied by the
+      // host — resolve it explicitly (Defect B) so the response's `format`
+      // field never echoes back `undefined`.
+      const format = args.format ?? "markdown";
+
       const session = getSession(args.sessionId);
       if (!session) {
         throw new Error(`Session not found: ${args.sessionId}`);
       }
 
-      const scope = resolveProjectScope("session_export", args.projectId);
+      const scope = resolveProjectScope("session_export", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
-      const mismatch = checkSessionInScope("session_export", session, scope);
+      const mismatch = checkSessionInScope("session_export", context.directory, session, scope);
       if (mismatch) {
         throw new Error(mismatch);
       }
 
       const exportData =
-        args.format === "json"
+        format === "json"
           ? exportAsJSON(args.sessionId, { includeMetadata: args.includeMetadata })
           : exportAsMarkdown(args.sessionId, { includeMetadata: args.includeMetadata });
 
       // Determine target directory: use the resolved project's directory if
       // projectId was explicitly passed and differs from current, otherwise use
-      // the current project directory.
-      let targetProjectDirectory = projectDirectory;
+      // the CALL's directory.
+      let targetProjectDirectory = context.directory;
       if (args.projectId !== undefined && scope.projectId !== null) {
-        const target = listProjects().find((project) => project.id === scope.projectId);
+        const target = listProjects().projects.find((project) => project.id === scope.projectId);
         if (target) {
           targetProjectDirectory = target.path;
         }
@@ -873,7 +891,7 @@ const session_export = tool({
       }
 
       // Generate filename: <sanitized-sessionId>-<timestamp>.<ext>
-      const ext = args.format === "json" ? "json" : "md";
+      const ext = format === "json" ? "json" : "md";
       const sanitized = sanitizeSessionIdForFilename(args.sessionId);
       const timestamp = generateTimestamp();
       const base = `${sanitized}-${timestamp}`;
@@ -906,7 +924,7 @@ const session_export = tool({
         {
           success: true,
           sessionId: args.sessionId,
-          format: args.format,
+          format,
           path: filepath,
           content: exportData.content,
         },
@@ -939,19 +957,19 @@ const session_analyze = tool({
       .describe("Project ID to scope to (defaults to the current project)"),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
       const session = getSession(args.sessionId);
       if (!session) {
         throw new Error(`Session not found: ${args.sessionId}`);
       }
 
-      const scope = resolveProjectScope("session_analyze", args.projectId);
+      const scope = resolveProjectScope("session_analyze", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
-      const mismatch = checkSessionInScope("session_analyze", session, scope);
+      const mismatch = checkSessionInScope("session_analyze", context.directory, session, scope);
       if (mismatch) {
         throw new Error(mismatch);
       }
@@ -1023,19 +1041,28 @@ const session_read_transcript = tool({
       .describe("Project ID to scope to (defaults to the current project)"),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
       const session = getSession(args.sessionId);
       if (!session) {
         throw new Error(`Session not found: ${args.sessionId}`);
       }
 
-      const scope = resolveProjectScope("session_read_transcript", args.projectId);
+      const scope = resolveProjectScope(
+        "session_read_transcript",
+        context.directory,
+        args.projectId
+      );
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
-      const mismatch = checkSessionInScope("session_read_transcript", session, scope);
+      const mismatch = checkSessionInScope(
+        "session_read_transcript",
+        context.directory,
+        session,
+        scope
+      );
       if (mismatch) {
         throw new Error(mismatch);
       }
@@ -1234,9 +1261,6 @@ function scanHighestHop(messages: SessionHistoryMessage[]): number {
   return highest;
 }
 
-/** The current project's directory, used to scope `session.create` (D2 project-local). */
-let projectDirectory: string | null = null;
-
 export type ProjectScopeResult =
   | { ok: true; projectId: string | null; unscoped?: true }
   | { ok: false; error: string };
@@ -1244,9 +1268,10 @@ export type ProjectScopeResult =
 /**
  * Resolve which project a tool call is scoped to.
  *
- * - No `requestedProjectId`: scope to the current project (the directory the
- *   plugin was loaded in). If the current project can't be resolved (not
- *   indexed by OpenCode yet, unusual directory, DB error, ...), return the
+ * - No `requestedProjectId`: scope to the current project (this CALL's own
+ *   `ToolContext.directory`, never a plugin-init-time global — see Defect A).
+ *   If the current project can't be resolved (not indexed by OpenCode yet,
+ *   unusual directory, DB error, ...), return the
  *   unscoped fallback (`projectId: null`, `unscoped: true`) instead of failing
  *   the tool, and log a warning. `unscoped: true` is the marker every caller
  *   must react to: the aggregate tools (`session_list`, `session_search`) and
@@ -1261,18 +1286,24 @@ export type ProjectScopeResult =
  *
  * Exported so the scoping rules can be unit-tested directly (tests/tools/
  * project-scope.test.ts); the tools below are its only production callers.
+ *
+ * `directory` is the CALLING tool invocation's own directory — `ToolContext.directory`
+ * from `@opencode-ai/plugin`, never a plugin-init-time global (see Defect A /
+ * the module header). Every project decision this function makes (current
+ * project id, cross-project settings) is scoped to that one call.
  */
 export function resolveProjectScope(
   toolName: string,
+  directory: string,
   requestedProjectId?: string
 ): ProjectScopeResult {
   let currentProjectId: string | null = null;
   try {
-    currentProjectId = projectDirectory ? getProjectIdForDirectory(projectDirectory) : null;
+    currentProjectId = getProjectIdForDirectory(directory);
   } catch (error) {
     logWarn("failed to resolve current project id; falling back to unscoped behaviour", {
       tool: toolName,
-      directory: projectDirectory,
+      directory,
       detail: error instanceof Error ? error.message : String(error),
     });
     currentProjectId = null;
@@ -1282,7 +1313,7 @@ export function resolveProjectScope(
     if (currentProjectId === null) {
       logWarn("current project id unresolved; falling back to unscoped behaviour", {
         tool: toolName,
-        directory: projectDirectory,
+        directory,
       });
       return { ok: true, projectId: null, unscoped: true };
     }
@@ -1293,13 +1324,13 @@ export function resolveProjectScope(
     return { ok: true, projectId: requestedProjectId };
   }
 
-  const settings = projectDirectory ? loadSettings(projectDirectory) : null;
-  if (!settings || !isCrossProjectAllowed(toolName, settings)) {
+  const settings = loadSettings(directory);
+  if (!isCrossProjectAllowed(toolName, settings)) {
     return { ok: false, error: crossProjectDeniedMessage(toolName) };
   }
 
   try {
-    const known = listProjects();
+    const known = listProjects().projects;
     if (!known.some((project) => project.id === requestedProjectId)) {
       return { ok: false, error: `Unknown project id: ${requestedProjectId}` };
     }
@@ -1371,9 +1402,14 @@ function unresolvedProjectRefusalMessage(
  *   not attributable to a project, so it cannot be "another project's" data.
  *
  * Exported for the same reason as `resolveProjectScope` (unit tests).
+ *
+ * `directory` is the CALLING tool invocation's own directory (see
+ * `resolveProjectScope`'s doc comment) — only used to name it in the refusal
+ * message when `scope.projectId` is the unscoped fallback.
  */
 export function checkSessionInScope(
   toolName: string,
+  directory: string,
   session: Session,
   scope: { projectId: string | null }
 ): string | null {
@@ -1381,12 +1417,7 @@ export function checkSessionInScope(
     return null;
   }
   if (scope.projectId === null) {
-    return unresolvedProjectRefusalMessage(
-      toolName,
-      session.id,
-      session.projectId,
-      projectDirectory
-    );
+    return unresolvedProjectRefusalMessage(toolName, session.id, session.projectId, directory);
   }
   if (session.projectId === scope.projectId) {
     return null;
@@ -1437,19 +1468,19 @@ const session_delete = tool({
       .describe("Project ID to scope to (defaults to the current project)"),
   },
 
-  async execute(args) {
+  async execute(args, context) {
     try {
       const session = getSession(args.sessionId);
       if (!session) {
         throw new Error(`Session not found: ${args.sessionId}`);
       }
 
-      const scope = resolveProjectScope("session_delete", args.projectId);
+      const scope = resolveProjectScope("session_delete", context.directory, args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
       }
 
-      const mismatch = checkSessionInScope("session_delete", session, scope);
+      const mismatch = checkSessionInScope("session_delete", context.directory, session, scope);
       if (mismatch) {
         throw new Error(mismatch);
       }
@@ -1540,22 +1571,52 @@ const session_get_current_id = tool({
  */
 const session_list_projects = tool({
   description: "List OpenCode projects (id, path, last activity)",
-  args: {},
+  args: {
+    limit: tool.schema
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .default(50)
+      .describe("Maximum number of projects to return (default 50)"),
+    offset: tool.schema
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .default(0)
+      .describe("Number of projects to skip (for pagination)"),
+    pathContains: tool.schema
+      .string()
+      .optional()
+      .describe("Case-insensitive substring match against the project path"),
+  },
 
-  async execute() {
+  async execute(args, context) {
     try {
-      const settings = projectDirectory ? loadSettings(projectDirectory) : null;
-      if (!settings || !isCrossProjectAllowed("session_list_projects", settings)) {
+      // Zod `.default()` is not applied by the host — resolve explicitly
+      // (see Defect B).
+      const limit = args.limit ?? 50;
+      const offset = args.offset ?? 0;
+
+      const settings = loadSettings(context.directory);
+      if (!isCrossProjectAllowed("session_list_projects", settings)) {
         throw new Error(crossProjectDeniedMessage("session_list_projects"));
       }
 
-      const projects = listProjects();
-      const currentProjectId = projectDirectory ? getProjectIdForDirectory(projectDirectory) : null;
+      const { projects, total } = listProjects({
+        limit,
+        offset,
+        pathContains: args.pathContains,
+      });
+      const currentProjectId = getProjectIdForDirectory(context.directory);
 
       return JSON.stringify(
         {
           success: true,
           projects,
+          total,
+          truncated: offset + limit < total,
           currentProjectId,
         },
         null,
@@ -1587,8 +1648,12 @@ const plugin: Plugin = async ({ client, directory }) => {
   // session_delete and session_handoff are the only tools that write, and they
   // write through OpenCode itself — never against opencode.db (D2).
   setSessionClient(client as unknown as SessionClient);
-  projectDirectory = directory;
 
+  // `directory` here is only the plugin HOST's launch directory (the
+  // Desktop server's cwd, or the CLI's cwd at plugin load time) — it is NOT
+  // "the current project" for any given tool call. Every tool below reads
+  // its own call's directory off `ToolContext.directory` instead (Defect A);
+  // this init hook keeps no mutable module-level copy of it.
   logInfo("plugin initialised", { directory });
 
   return {

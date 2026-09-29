@@ -45,7 +45,7 @@ explicit opt-in, per tool**:
 
 | Aspect | Behaviour |
 |---|---|
-| Default scope | The current project (the directory OpenCode loaded the plugin in), resolved by matching that directory against `project.worktree` |
+| Default scope | The current project — the directory of the **calling tool invocation** (`ToolContext.directory`, read per call, never the directory the plugin was loaded in), resolved by matching it against `project.worktree` |
 | Selecting another project | The optional `projectId` argument on 9 tools |
 | Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>` in `session-manager.jsonc`; both default to `false` |
 | Refusal | Fail-closed, with a message naming the project and both switches to flip |
@@ -57,10 +57,17 @@ its flag on yourself.
 
 ### New tool: `session_list_projects`
 
-The discovery half of the feature: it returns every project OpenCode knows
-about as `{ id, path, lastActivity }`, most recently active first (projects
-with no sessions last, `lastActivity: null`), plus `currentProjectId`. It takes
-no arguments and is the source of the ids every `projectId` argument expects.
+The discovery half of the feature: it returns the projects OpenCode knows about
+as `{ id, path, lastActivity }`, most recently active first (projects with no
+sessions last, `lastActivity: null`), plus `currentProjectId`, `total` and
+`truncated`. It is the source of the ids every `projectId` argument expects.
+
+It **pages**, at 50 projects by default (`limit` / `offset`), and takes an
+optional `pathContains` substring filter: a machine that has opened hundreds of
+directories has a project row for each, temp worktrees included, and one live
+call returned 663 projects (~86 KB), over the tool-output budget. `total` is the
+count of matching projects *before* pagination, so it stays stable while you
+page.
 
 Because it is cross-project by definition it has no "current project" fallback:
 it is gated outright, and its per-tool flag is the only one that ships as

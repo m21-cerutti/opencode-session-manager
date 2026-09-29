@@ -81,7 +81,7 @@ describe("session_read_transcript pagination", () => {
   let fixture: Fixture;
 
   const read = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_read_transcript.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_read_transcript.execute(args, toolContext(fixture)));
 
   /** Which of the seeded bodies the returned transcript contains, in order. */
   const bodies = (transcript: string): string[] =>
@@ -289,7 +289,7 @@ describe("session_read_transcript refuses a foreign session by default", () => {
   let fixture: Fixture;
 
   const read = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
-    JSON.parse(await fixture.tools.session_read_transcript.execute(args, toolContext()));
+    JSON.parse(await fixture.tools.session_read_transcript.execute(args, toolContext(fixture)));
 
   beforeAll(async () => {
     fixture = await createFixture({ registerProject: true });

@@ -737,24 +737,76 @@ export function createFailingDb(message = "disk I/O error"): SqlDatabase {
 }
 
 /**
+ * Where a stubbed `ToolContext` takes its `directory` from: the fixture whose
+ * worktree the call is made in (the normal case), or an explicit absolute path
+ * (another project's worktree, or a directory no project owns).
+ */
+export type ToolContextDirectory = Pick<Fixture, "directory"> | string;
+
+/**
  * The `ToolContext` OpenCode passes as `execute`'s second argument, stubbed.
  *
- * Only two fields are read by the plugin: `sessionID` (by
- * `session_get_current_id`, and by `session_handoff` to resolve the calling
- * session's model) and nothing else — `directory`/`worktree` are part of the
- * type but the plugin uses the directory from its own plugin input instead, so
- * they are filled with a harmless real path.
+ * THE CONTRACT: every tool resolves "the current project" from
+ * `ToolContext.directory` — the CALLING invocation's own directory, freshly,
+ * on every single call. Nothing is read from the plugin-init hook's
+ * `directory`, and there is no module-level copy of it (see CHANGELOG 0.4.0,
+ * Defect A: a module global assigned once at init made every tool report the
+ * launch project's sessions instead of the caller's). So the directory passed
+ * here IS the project under test, and it is deliberately NOT optional:
+ *
+ * - `toolContext(fixture)`            — call made in the fixture's own worktree
+ * - `toolContext(PROJECT_PATHS.other)` — call made in another project's worktree
+ * - `toolContext(someUnownedDir)`      — call made where no project matches
+ *
+ * Three runtime guards keep a future test from silently resolving the wrong
+ * project (type-level ones are not enough: `pnpm typecheck` only covers
+ * `src/**`, and vitest transpiles tests without checking them):
+ *
+ * 1. the directory argument is REQUIRED and must be a non-empty string;
+ * 2. the bare OS temp ROOT is rejected by name — that exact value was this
+ *    helper's old default, and it matches no seeded project, so it would
+ *    quietly push every tool into the unscoped fallback;
+ * 3. `overrides` may not carry `directory`/`worktree`, so the first argument
+ *    stays the single source of truth.
  *
  * Typed as `ToolContext` so the stub breaks loudly if the SDK's shape changes.
  * `overrides` exists for the one-off cases (e.g. a different `sessionID`).
  */
-export function toolContext(overrides: Partial<ToolContext> = {}): ToolContext {
+export function toolContext(
+  from: ToolContextDirectory,
+  overrides: Omit<Partial<ToolContext>, "directory" | "worktree"> = {}
+): ToolContext {
+  const directory = typeof from === "string" ? from : from?.directory;
+
+  if (typeof directory !== "string" || directory.length === 0) {
+    throw new Error(
+      "toolContext() needs the directory the call is made in: pass the fixture " +
+        "(toolContext(fixture)) or an absolute path (toolContext(PROJECT_PATHS.other)). " +
+        "Every tool resolves its project from ToolContext.directory, per call."
+    );
+  }
+
+  if (resolve(directory).toLowerCase() === resolve(tmpdir()).toLowerCase()) {
+    throw new Error(
+      `toolContext() refuses the bare OS temp root (${directory}): no seeded project owns it, ` +
+        "so every tool would fall into the unscoped fallback and the test would assert " +
+        "nothing about project scoping. Pass the fixture, or a seeded project's worktree."
+    );
+  }
+
+  if ("directory" in overrides || "worktree" in overrides) {
+    throw new Error(
+      "toolContext() overrides must not set directory/worktree: pass the directory as the " +
+        "first argument instead, so one value drives both fields."
+    );
+  }
+
   return {
     sessionID: CALLER_SESSION_ID,
     messageID: "msg_test",
     agent: "build",
-    directory: tmpdir(),
-    worktree: tmpdir(),
+    directory,
+    worktree: directory,
     abort: new AbortController().signal,
     metadata: () => {
       /* the plugin never reports tool metadata */

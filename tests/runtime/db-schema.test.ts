@@ -157,9 +157,11 @@ describe.skipIf(dbPath === null)("real OpenCode database schema", () => {
 
   describe("shipped read-only queries execute against the live schema", () => {
     it("listProjects() runs and returns the documented shape", () => {
-      const projects = listProjects();
+      const { projects, total } = listProjects();
 
       expect(Array.isArray(projects)).toBe(true);
+      expect(typeof total).toBe("number");
+      expect(total).toBe(projects.length);
 
       for (const project of projects.slice(0, 25)) {
         expect(Object.keys(project).sort()).toEqual(["id", "lastActivity", "path"]);
@@ -173,7 +175,7 @@ describe.skipIf(dbPath === null)("real OpenCode database schema", () => {
     });
 
     it("listProjects() orders by last activity, nulls last", () => {
-      const activity = listProjects().map((project) => project.lastActivity);
+      const activity = listProjects().projects.map((project) => project.lastActivity);
       const firstNull = activity.indexOf(null);
 
       if (firstNull !== -1) {
@@ -187,7 +189,7 @@ describe.skipIf(dbPath === null)("real OpenCode database schema", () => {
     });
 
     it("the project-filtered listSessions() path runs and returns the documented shape", () => {
-      const projects = listProjects();
+      const { projects } = listProjects();
       const withSessions = projects.find((project) => project.lastActivity !== null);
 
       // A brand-new install can have projects but no sessions; the query still

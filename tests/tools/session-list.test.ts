@@ -54,7 +54,7 @@ describe("session_list tool", () => {
   let tool: FixtureTool;
 
   const list = async (overrides: Record<string, unknown> = {}): Promise<ListOutput> =>
-    JSON.parse(await tool.execute(listArgs(overrides), toolContext())) as ListOutput;
+    JSON.parse(await tool.execute(listArgs(overrides), toolContext(fixture))) as ListOutput;
 
   beforeAll(async () => {
     fixture = await createFixture({ registerProject: false });
@@ -80,6 +80,16 @@ describe("session_list tool", () => {
   });
 
   describe("listing", () => {
+    it("is running under the UNSCOPED fallback, deliberately", async () => {
+      // This suite's whole-database expectations (total: 4 below) only hold
+      // because the fixture directory matches no project row, so the tool
+      // widens to every project and says so. If this ever stops being true the
+      // counts here are meaningless, so assert the precondition itself.
+      const output = (await list()) as ListOutput & { unscoped?: boolean };
+
+      expect(output.unscoped).toBe(true);
+    });
+
     it("returns every session, newest update first", async () => {
       const output = await list();
 

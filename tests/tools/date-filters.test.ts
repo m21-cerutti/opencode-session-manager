@@ -399,7 +399,7 @@ describe("date-range filtering", () => {
     JSON.parse(
       await listTool.execute(
         { limit: 20, offset: 0, sortBy: "updated", order: "desc", ...overrides },
-        toolContext()
+        toolContext(fixture)
       )
     ) as ListOutput;
 
@@ -410,7 +410,7 @@ describe("date-range filtering", () => {
     JSON.parse(
       await searchTool.execute(
         { query: TOKEN, regex: false, fuzzy: true, scope: "both", limit: 50, ...overrides },
-        toolContext()
+        toolContext(fixture)
       )
     ) as SearchOutput;
 

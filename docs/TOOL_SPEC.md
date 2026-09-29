@@ -3,7 +3,7 @@
 11 tools, complete session lifecycle, single plugin, all implemented in
 `src/plugin/index.ts`.
 
-This document describes what the plugin **actually does** as of 2026-09-28
+This document describes what the plugin **actually does** as of 2026-09-29
 (`src/plugin/index.ts`). All 11 tools are implemented; where an *argument* is
 accepted but not yet honoured, it says so (today: only `session_search`'s
 `fuzzy`).
@@ -11,8 +11,11 @@ accepted but not yet honoured, it says so (today: only `session_search`'s
 **Conventions used below:**
 
 - Every tool returns a **JSON string** (pretty-printed, 2-space indent), not an object.
-- Argument defaults are declared with zod `.default()` and applied by OpenCode's
-  tool runtime. A direct `execute()` call (as in the tests) must pass them explicitly.
+- Argument defaults are declared with zod `.default()`, which documents them for
+  the model — but the host calls `execute()` **without running the schema**, so
+  an omitted argument arrives as `undefined`. Every default a tool's behaviour
+  depends on is therefore also resolved inside `execute()` with an explicit
+  fallback; the value stated in this document is the one you get either way.
 - Failures are returned, not thrown — see [Error handling](#error-handling).
 - All timestamps in tool output are ISO 8601 strings, converted from the
   database's epoch-millisecond `time_*` columns.
@@ -21,7 +24,17 @@ accepted but not yet honoured, it says so (today: only `session_search`'s
 
 ## Project scope and settings
 
-Tools are **scoped to the current project directory**. Whether a tool may reach
+Tools are **scoped to the current project directory**. "Current" means the
+directory of the **calling tool invocation** — `ToolContext.directory`, read
+freshly on every call — never the directory the plugin was loaded in. This
+matters on Desktop, where one server serves every project: two sessions in two
+projects calling the same tool get two different answers, and everything derived
+from the current directory (the project filter, the `session-manager.jsonc` that
+gates cross-project access, `session_export`'s target directory,
+`session_handoff`'s new-session directory, the directory named in a refusal)
+follows the caller.
+
+Whether a tool may reach
 sessions belonging to *other* projects is decided by `session-manager.jsonc`
 (`src/runtime/settings.ts`), never by a tool argument. Two switches must both be
 on: `crossProject.enabled` and that tool's own `crossProject.tools.<tool_name>`.
@@ -56,7 +69,7 @@ Nine tools (`session_list`, `session_search`, `session_handoff`,
 
 | `projectId` | Result |
 | --- | --- |
-| omitted | Scoped to the current project (the directory the plugin was loaded in). |
+| omitted | Scoped to the current project (the calling invocation's own directory). |
 | equal to the current project's id | Always allowed. |
 | a different project's id | Allowed **only** when both switches are on for that tool; otherwise the canonical denial message above. |
 | a different project's id that does not exist (and access is granted) | `Unknown project id: <id>` |
@@ -255,7 +268,7 @@ something this plugin's queries do.
 | `regex` | `boolean`                        | `false`  | When `true`, `query` is compiled as a JS `RegExp` and tested against title/content in JS instead of SQL `LIKE` (IMPL4) |
 | `fuzzy` | `boolean`                        | `true`   | **Accepted but not yet implemented**                                                                                   |
 | `scope` | `"title" \| "content" \| "both"` | `"both"` | Restrict the match target: session title only, text parts only, or both (IMPL4)                                        |
-| `limit` | `int > 0`                        | `50`     | Maximum sessions returned                                                                                              |
+| `limit` | `int > 0`                        | `50`     | Maximum sessions returned. Applied by `execute()` itself: the search driver's own default is 100, so an omitted `limit` used to return up to 100 — it now returns at most 50 |
 | `projectId` | `string?`                    | current project | Project to scope to. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
 | `createdAfter`  | `string?` (ISO 8601)     | —        | Keep sessions created **at or after** this instant — see [Date-range filtering](#date-range-filtering) |
 | `createdBefore` | `string?` (ISO 8601)     | —        | Keep sessions created **at or before** this instant |
@@ -855,15 +868,27 @@ the file's convention, though this tool can basically never fail.
 **Purpose:** List every project OpenCode knows about, with each project's last
 activity — the lookup table for the `projectId` argument of the other tools.
 
-**Args:** none. There is deliberately no `projectId`: the tool is cross-project
-by definition.
+**Args:** there is deliberately no `projectId` — the tool is cross-project by
+definition — but it does page and filter:
+
+| Name | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `limit` | `int > 0` | `50` | Maximum projects returned |
+| `offset` | `int >= 0` | `0` | Projects to skip, for pagination |
+| `pathContains` | `string?` | — | Case-insensitive **substring** match against the project path (`project.worktree`) |
+
+The page defaults exist because an unpaged listing is a real hazard: a
+long-lived install accumulates a project row per directory OpenCode ever opened,
+including throwaway temp worktrees, and a live call returned 663 projects
+(~86 KB), which blows the tool-output budget. Use `pathContains` to cut the
+noise, then `limit`/`offset` to walk what is left.
 
 **Gating:** fully gated, with no "current project" fallback. It returns data
 only when **both** `crossProject.enabled` **and**
-`crossProject.tools.session_list_projects` are `true`. Its per-tool flag is the
-only one that ships as `true` (see `DEFAULT_TOOL_FLAGS` in
-`src/runtime/settings.ts`), so in practice turning on `crossProject.enabled` is
-enough — but either switch alone denies.
+`crossProject.tools.session_list_projects` are `true`, read from the **calling**
+project's `session-manager.jsonc`. Its per-tool flag is the only one that ships
+as `true` (see `DEFAULT_TOOL_FLAGS` in `src/runtime/settings.ts`), so in practice
+turning on `crossProject.enabled` is enough — but either switch alone denies.
 
 **Returns:**
 
@@ -877,23 +902,38 @@ enough — but either switch alone denies.
       "lastActivity": 1758000000000                         // epoch ms, or null
     }
   ],
-  "currentProjectId": "prj_abc123"   // null when the current directory matches no project
+  "total": 63,                       // projects MATCHING pathContains, before limit/offset
+  "truncated": true,                 // offset + limit < total: more pages remain
+  "currentProjectId": "prj_abc123"   // null when the calling directory matches no project
 }
 ```
 
 **Behaviour:**
 
-1. `listProjects()` — one read-only query:
+1. `listProjects({ limit, offset, pathContains })` — two read-only queries
+   sharing one `WHERE` clause: a `SELECT COUNT(*) FROM project p` for `total`,
+   then the page,
    `SELECT p.id, p.worktree, MAX(s.time_updated) AS last_activity FROM project p
-   LEFT JOIN session s ON s.project_id = p.id GROUP BY p.id ORDER BY last_activity DESC`.
-2. Ordering is **most recently active first**. `project` has no last-activity
+   LEFT JOIN session s ON s.project_id = p.id WHERE … GROUP BY p.id
+   ORDER BY last_activity DESC LIMIT ? OFFSET ?`.
+2. `total` counts the rows matching `pathContains` (or every project when it is
+   omitted) **before** `limit`/`offset`, so it does not change as you page.
+   `truncated` is `offset + limit < total`.
+3. `pathContains` is matched in SQL as
+   `LOWER(p.worktree) LIKE LOWER(?) ESCAPE '\'`, with the value passed as a
+   **bound parameter** — never interpolated. It is therefore injection-safe and
+   wildcard-safe: a literal `%`, `_` or `\` in the value matches itself.
+   Backslashes (the escape character) are doubled **before** `%` / `_` are
+   escaped, so a Windows path such as `Projects\My_App` matches unmodified.
+4. Ordering is **most recently active first**. `project` has no last-activity
    column of its own, so it is derived from the project's sessions. A project
    with no sessions gets `lastActivity: null` and sorts **last** (SQLite already
    puts NULLs last under `DESC`).
-3. `path` is `project.worktree` verbatim, exactly as OpenCode stored it.
-4. `currentProjectId` is resolved by matching the plugin's directory against
-   `project.worktree`, path-normalized (absolute, trailing separator stripped,
-   case-insensitive) so Windows separator/case differences do not cause a miss.
+5. `path` is `project.worktree` verbatim, exactly as OpenCode stored it.
+6. `currentProjectId` is resolved by matching the **calling invocation's**
+   directory against `project.worktree`, path-normalized (absolute, trailing
+   separator stripped, case-insensitive) so Windows separator/case differences
+   do not cause a miss.
 
 **Error shape:** `{ success: false, error }`, with no `projects` key. When the
 gate refuses, `error` is the canonical denial message:
