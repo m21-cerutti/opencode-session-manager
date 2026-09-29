@@ -46,6 +46,7 @@ const DEFAULT_SETTINGS: SessionManagerSettings = {
     },
   },
   export: { directory: ".opencode/exports" },
+  handoff: { maxHops: 3 },
 };
 
 describe("settings", () => {
@@ -365,6 +366,180 @@ describe("settings", () => {
 
       expect(settings.crossProject.enabled).toBe(true);
       expect(warnings).toHaveLength(0);
+    });
+  });
+
+  /**
+   * Phase 11a — `handoff.maxHops`, the cap on `session_handoff` chain depth.
+   *
+   * The security-relevant direction is one-way: a bad or broken config must
+   * never produce a LARGER cap than the default, and must never produce "no
+   * cap". `0` is the only value that means "disabled" and it is a legitimate
+   * setting, not a degradation.
+   */
+  describe("handoff.maxHops", () => {
+    it("defaults to 3 when no config file exists anywhere", () => {
+      const settings = loadSettings(makeProjectDir());
+
+      expect(settings.handoff).toEqual({ maxHops: 3 });
+      expect(warnings).toHaveLength(0);
+    });
+
+    it("takes the global value when no project file exists", () => {
+      writeGlobalConfig(`{ "handoff": { "maxHops": 5 } }`);
+
+      expect(loadSettings(makeProjectDir()).handoff.maxHops).toBe(5);
+    });
+
+    it("takes the project value when no global file exists", () => {
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": 7 } }`);
+
+      expect(loadSettings(projectDir).handoff.maxHops).toBe(7);
+    });
+
+    it("lets the project file override the global one", () => {
+      writeGlobalConfig(`{ "handoff": { "maxHops": 5 } }`);
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": 1 } }`);
+
+      expect(loadSettings(projectDir).handoff.maxHops).toBe(1);
+    });
+
+    it("keeps the global value when the project file omits handoff entirely", () => {
+      writeGlobalConfig(`{ "handoff": { "maxHops": 6 } }`);
+      const projectDir = makeProjectDir(`{ "export": { "directory": "out" } }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.handoff.maxHops).toBe(6);
+      expect(settings.export.directory).toBe("out");
+    });
+
+    it("accepts 0 — the documented way to disable handoff", () => {
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": 0 } }`);
+
+      expect(loadSettings(projectDir).handoff.maxHops).toBe(0);
+      expect(warnings).toHaveLength(0);
+    });
+
+    it("falls back to 3 on a malformed project file, NOT to no cap", () => {
+      // jsonc-parser recovers from syntax errors, so this file would otherwise
+      // yield `maxHops: 99`.
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": 99, ]]]`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.handoff.maxHops).toBe(3);
+      expect(settings).toEqual(DEFAULT_SETTINGS);
+      expect(warnings.some((entry) => entry.includes("Failed to parse project"))).toBe(true);
+    });
+
+    it("falls back to 3 on a malformed global file", () => {
+      writeGlobalConfig(`{ "handoff": { "maxHops": 99 `);
+
+      const settings = loadSettings(makeProjectDir());
+
+      expect(settings.handoff.maxHops).toBe(3);
+      expect(warnings.some((entry) => entry.includes("Failed to parse global"))).toBe(true);
+    });
+
+    it.each([
+      ["a negative number", "-1"],
+      ["a fractional number", "2.5"],
+      ["a huge fractional number", "99.5"],
+    ])("rejects %s at the schema and falls back to 3", (_label, value) => {
+      // `z.number().int().min(0)` fails, so the WHOLE merged object is replaced
+      // by schema defaults — the loader's documented fail-closed path.
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": ${value} } }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.handoff.maxHops).toBe(3);
+      expect(
+        warnings.some((entry) => entry.includes("Invalid session-manager settings after merge"))
+      ).toBe(true);
+    });
+
+    it.each([
+      ["a numeric string", `"5"`],
+      ["null", "null"],
+      ["a boolean", "true"],
+      ["an array", "[5]"],
+      ["an object", `{ "value": 5 }`],
+    ])("drops %s at the merge and falls back to 3", (_label, value) => {
+      // The merge only forwards `typeof === "number"`, so a non-number never
+      // reaches zod at all: `handoff` arrives as `{}` and the default applies.
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": ${value} } }`);
+
+      expect(loadSettings(projectDir).handoff.maxHops).toBe(3);
+    });
+
+    it("does not let a global maxHops survive an invalid project maxHops", () => {
+      writeGlobalConfig(`{ "handoff": { "maxHops": 9 } }`);
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": -4 } }`);
+
+      // The project value wins the merge, then fails the schema, so the whole
+      // settings object resets — the global 9 does NOT leak through.
+      expect(loadSettings(projectDir).handoff.maxHops).toBe(3);
+    });
+
+    it("also resets crossProject when an invalid maxHops fails the schema", () => {
+      // Documented consequence of the whole-object fallback: it is fail-closed
+      // in the only direction that matters — access is narrowed, never widened.
+      const projectDir = makeProjectDir(`{
+        "crossProject": { "enabled": true, "tools": { "session_handoff": true } },
+        "handoff": { "maxHops": -1 }
+      }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.handoff.maxHops).toBe(3);
+      expect(settings.crossProject.enabled).toBe(false);
+      expect(isCrossProjectAllowed("session_handoff", settings)).toBe(false);
+    });
+
+    it("warns about an unknown key inside handoff and ignores it", () => {
+      const projectDir = makeProjectDir(`{
+        "handoff": { "maxHops": 4, "maxDepth": 99, "enabled": false }
+      }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.handoff.maxHops).toBe(4);
+      expect(settings.handoff).not.toHaveProperty("maxDepth");
+      expect(settings.handoff).not.toHaveProperty("enabled");
+      const warning = warnings.find((entry) =>
+        entry.includes("Ignoring unknown handoff config keys")
+      );
+      expect(warning).toBeDefined();
+      expect(warning).toContain("maxDepth");
+      expect(warning).toContain("enabled");
+    });
+
+    it("warns about unknown keys in a GLOBAL handoff block too", () => {
+      writeGlobalConfig(`{ "handoff": { "maxHops": 2, "nonsense": 1 } }`);
+
+      const settings = loadSettings(makeProjectDir());
+
+      expect(settings.handoff.maxHops).toBe(2);
+      expect(
+        warnings.some((entry) => entry.includes("Ignoring unknown handoff config keys"))
+      ).toBe(true);
+    });
+
+    it("does not warn about `handoff` as a top-level key", () => {
+      const projectDir = makeProjectDir(`{ "handoff": { "maxHops": 2 } }`);
+
+      loadSettings(projectDir);
+
+      expect(
+        warnings.some((entry) => entry.includes("Ignoring unknown session-manager config keys"))
+      ).toBe(false);
+    });
+
+    it("ignores a handoff value that is not an object", () => {
+      const projectDir = makeProjectDir(`{ "handoff": 5 }`);
+
+      expect(loadSettings(projectDir).handoff.maxHops).toBe(3);
     });
   });
 

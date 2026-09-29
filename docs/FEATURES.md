@@ -268,15 +268,16 @@ including the four alternatives that were rejected:
 ### Prepare session for later work
 Open a new session and hand it a prompt to work on. Useful for: continuing work on a fresh context window, delegating a scoped task to another model.
 
-**In this plugin (`session_handoff`, Phase 4a; sending added in 4b):** you pass a
+**In this plugin (`session_handoff`, Phase 4a; sending added in 4b; hop cap in
+11a):** you pass a
 `title` (the new session's name) and a `prompt`, and the prompt **is** the text
 that gets sent — reproduced verbatim, whitespace and markdown included, no
 generated template and no LLM summarisation. `@file` references go in the prompt
-itself (there is no separate `files` argument). The only text ever appended is
-one `Base branch: <branch>` line: either the `baseBranch` you pass (validated to
-already exist — never created, never checked out) or the branch currently checked
-out in the project's main worktree; outside a git repo or on a detached HEAD it
-is left out.
+itself (there is no separate `files` argument). Two suffixes are appended, in
+this order: one `Base branch: <branch>` line — either the `baseBranch` you pass
+(validated to already exist — never created, never checked out) or the branch
+currently checked out in the project's main worktree, left out entirely outside a
+git repo or on a detached HEAD — and then the hop marker described below.
 
 The session is really created (empty, no forked history) **and the prompt is
 really sent in it**, so the new session starts working immediately while this one
@@ -289,6 +290,17 @@ created. Only the model is inherited: the new session runs on the server-default
 agent. The response reports `sentPrompt` and `model`; if the send fails after the
 session exists, the error says so and names the session instead of silently
 claiming success.
+
+**The chain is bounded (Phase 11a).** Because the handed-off session inherits the
+same tools and the same config, it can hand off again — unbounded and billable.
+Every sent prompt therefore ends with `[session-manager:hop=<N>/<MAX>]`, and the
+next handoff scans the calling session's history for the highest `<N>` and refuses
+once one more hop would exceed **`handoff.maxHops`** (default `3`; `0` disables
+handoff outright, before it reads or spends anything). The cap enforced is always
+the **calling** project's, even for a cross-project handoff, and it is always the
+*current* setting — the `<MAX>` inside an old marker is informational. The
+response adds `hop` and `maxHops`. No competing tool in the matrix above has any
+equivalent: they all hand off without a depth bound.
 
 ### Read/search sessions
 Find sessions by keyword, date, role, or content. Useful for: locating a past conversation, reviewing what you did last week.

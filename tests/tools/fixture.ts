@@ -167,12 +167,15 @@ export interface SessionCreateCall {
 }
 
 /**
- * One entry of a mocked `client.session.messages` reply. Only the fields
- * `session_handoff`'s model resolution reads are modelled; `parts` is omitted
- * because it never looks at them.
+ * One entry of a mocked `client.session.messages` reply. Models both fields
+ * `session_handoff` reads out of a history: `info` (model resolution) and
+ * `parts` (the hop-marker scan). `parts` is optional — the real payload always
+ * has it, but a message without it must be skipped rather than throw, so the
+ * default history below deliberately omits it.
  */
 export interface FixtureMessage {
   info: { role?: string; providerID?: string; modelID?: string };
+  parts?: Array<{ type?: string; text?: string }>;
 }
 
 /** One recorded `client.session.messages` call, exactly as the plugin made it. */
@@ -224,6 +227,41 @@ export function defaultCallerMessages(): FixtureMessage[] {
       },
     },
   ];
+}
+
+/**
+ * The hop marker `session_handoff` appends to every prompt it sends, and reads
+ * back out of the calling session's history on the next handoff. Kept here so a
+ * test never hand-spells the format it is asserting.
+ */
+export function hopMarker(hop: number, maxHops: number): string {
+  return `[session-manager:hop=${hop}/${maxHops}]`;
+}
+
+/**
+ * A caller history shaped like a session that HAS been handed off: one user
+ * message per `text`, each carrying it as a single `type: "text"` part, then
+ * `defaultCallerMessages()` so a model still resolves.
+ *
+ * `text` is the whole part body, so a caller can embed a marker anywhere in it
+ * (or several markers, or none).
+ */
+export function callerMessagesWithTexts(...texts: string[]): FixtureMessage[] {
+  return [
+    ...texts.map((text) => ({
+      info: { role: "user" },
+      parts: [{ type: "text", text }],
+    })),
+    ...defaultCallerMessages(),
+  ];
+}
+
+/**
+ * A caller history that already sits `hop` handoffs deep: one user message
+ * carrying `hopMarker(hop, maxHops)`, exactly as `promptAsync` delivered it.
+ */
+export function callerMessagesAtHop(hop: number, maxHops = 3): FixtureMessage[] {
+  return callerMessagesWithTexts(`Do the work.\n\n${hopMarker(hop, maxHops)}`);
 }
 
 /**

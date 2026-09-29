@@ -338,6 +338,59 @@ your prompt in it** so the work starts there immediately.
 > `"provider/model"` it was sent on), and there is a new optional **`model`**
 > argument.
 
+> **CONTRACT CHANGE (Phase 11a).** Handoff chains are now **capped**. Because
+> the handed-off session inherits the same tools and the same config, it can
+> hand off again — an unbounded, billable fan-out. Every sent prompt therefore
+> ends with a **hop marker**, `[session-manager:hop=<N>/<MAX>]`, and the next
+> handoff in the chain reads the highest `<N>` back out of the calling session's
+> history and refuses past `handoff.maxHops` (default **3**). Two visible
+> consequences: **`sentPrompt` now carries that trailing marker** (diff it if
+> you were comparing it byte for byte), and the response gained **`hop`** and
+> **`maxHops`**. A failed `session.messages` lookup is now a **hard error even
+> when `model` was passed explicitly**, because the depth would be unknown.
+
+### The hop cap (Phase 11a)
+
+**Why.** `session_handoff` creates a session *and* sends its prompt. The new
+session runs with the same plugin, the same `session-manager.jsonc` and the same
+tool list, so nothing in the mechanism itself stops it from calling
+`session_handoff` again, and again. The cap bounds the chain depth.
+
+**The setting.** `handoff.maxHops` in `session-manager.jsonc` — see
+[Configuration](#configuration). Default `3`. `0` disables `session_handoff`
+outright. The cap that applies is always the **CALLING** project's, even on a
+cross-project handoff: the caller is what pays, and the caller is what is being
+contained.
+
+**The marker.** Appended to the sent prompt, **last**, after the optional
+base-branch line:
+
+```
+[session-manager:hop=<N>/<MAX>]
+```
+
+`<N>` is this handoff's hop number, `<MAX>` is the cap in force when it was
+stamped. `<MAX>` is **informational only** — the enforced limit is always the
+**current** `handoff.maxHops`, never the number baked into an old marker. So
+lowering the setting immediately tightens existing chains, and a marker claiming
+`1/99` does not buy 99 hops.
+
+**The scan.** `scanHighestHop` walks every message of the calling session's
+history, and inside each message every part with `type === "text"` and a string
+`text`, collecting **every** `[session-manager:hop=N/MAX]` match and keeping the
+**maximum** `N`. Parts of any other type, and text parts whose `text` is not a
+string, are skipped without error. No marker found means depth `0`. The next hop
+is `max + 1`, refused when it exceeds `handoff.maxHops`.
+
+**Known weakness, and its direction.** The marker travels inside the
+conversation, so a model that echoes it back in its own output inflates the
+count, and a model that rewrites or summarises the prompt can lose it. Inflation
+fails **more** restrictively, which is the safe direction and is deliberately
+not defended against. Loss is the unsafe direction and is the reason
+`TODO.md`'s **HANDOFF-HOPS** item exists: move the depth out of band (a
+plugin-owned index file, or `parentID` plus a `session.parent_id` walk) and give
+`sentPrompt` its byte-verbatim contract back.
+
 **Args:**
 
 | Name         | Type        | Default | Meaning                                                                                                                                             |
@@ -362,22 +415,31 @@ tool.
 | --- | --- |
 | given, shape valid | Used as-is. Split on the **first** `/` only, so a `modelID` may itself contain slashes: `"openrouter/meta-llama/llama-3"` → provider `openrouter`, model `meta-llama/llama-3` |
 | given, shape invalid (`"noslash"`, `"/leading"`, `"trailing/"`, `""`) | **Hard error**, see the error strings below. Nothing is created and nothing is sent |
-| omitted | The **calling** session's current model: `session.messages({ path: { id: context.sessionID } })`, scanned **backwards** for the newest `role: "assistant"` message, reading its `providerID` / `modelID` |
-| omitted, and no assistant message exists (or the newest one lacks those fields, or the lookup fails) | **Hard error**, see below. Nothing is created and nothing is sent |
+| omitted | The **calling** session's current model, read out of the history **already fetched for the hop scan**, scanned **backwards** for the newest `role: "assistant"` message, reading its `providerID` / `modelID`. No second SDK call |
+| omitted, and no assistant message exists (or the newest one lacks those fields) | **Hard error**, see below. Nothing is created and nothing is sent |
+
+`session.messages({ path: { id: context.sessionID } })` is called **exactly once
+per handoff, always** — the hop scan needs it even when `model` was given. A
+failed or rejected lookup is therefore a hard error in **both** cases (Phase
+11a): without the history the handoff depth is unknown, and fork-bomb
+containment outranks the convenience of proceeding on an explicit model.
 
 Only the **model** is inherited. The `agent` is deliberately **not** passed to
 `session.promptAsync`, so the new session runs on the server's default agent.
 
-**The sent prompt is the prompt, verbatim.**
+**The sent prompt is the prompt, verbatim — plus two appended suffixes.**
 
 ```
-sentPrompt = prompt                                    // no base branch resolved
-sentPrompt = prompt + "\n\nBase branch: " + branch     // a base branch resolved
+sentPrompt = prompt                                        // no base branch resolved
+           + "\n\nBase branch: " + branch                  // only when one resolved
+           + "\n\n[session-manager:hop=" + hop + "/" + maxHops + "]"   // always (Phase 11a)
 ```
 
-Nothing else is added, removed, trimmed, re-indented or reflowed. Leading and
-trailing whitespace, blank lines, tabs and markdown survive byte for byte. The
-only text the plugin ever appends is the single `Base branch:` line above.
+The `prompt` itself is never added to, removed from, trimmed, re-indented or
+reflowed. Leading and trailing whitespace, blank lines, tabs and markdown survive
+byte for byte, and `sentPrompt` always **starts with** `prompt`. The only text
+the plugin ever appends is those two suffixes, in that order, with the hop marker
+**always last** so it is trivial to find and strip.
 
 **`baseBranch` resolution.** Every git call is read-only
 (`src/runtime/git.ts`): `git rev-parse`, `git worktree list --porcelain`,
@@ -410,10 +472,12 @@ worktree, not a linked one.
   "instruction": "STOP NOW",
   "message": "New session ses_abc123 created on model anthropic/claude-opus-5; the prompt has been sent and work continues in that session.",
   "sessionId": "ses_abc123",          // the real id from session.create
-  "sentPrompt": "Complete the authentication refactor in @src/auth/login.ts\n\nBase branch: main",
+  "sentPrompt": "Complete the authentication refactor in @src/auth/login.ts\n\nBase branch: main\n\n[session-manager:hop=1/3]",
   "title": "Auth refactor",           // echo of the `title` arg
   "model": "anthropic/claude-opus-5", // the resolved "provider/model" it was sent on
   "baseBranch": "main",               // string, or null when none resolved
+  "hop": 1,                           // this handoff's hop number (Phase 11a)
+  "maxHops": 3,                       // the cap in force: handoff.maxHops
   "projectId": "prj_abc",             // present only when a project scope resolved
   "unscoped": true                    // the mutually exclusive other case: the
                                       // current project could not be resolved
@@ -429,33 +493,47 @@ Errors return `{ error }` and nothing else.
 steps after it unexecuted:
 
 1. **(a) Project scope.** A denied or unknown `projectId` fails the call before
-   any model, git or SDK work happens. With an **allowed** foreign `projectId`,
-   that project's `project.worktree` becomes the target directory (the SDK has
-   no `projectId` parameter on `session.create`; `query.directory` is the only
-   scoping mechanism).
-2. **(b) Model.** `model` is validated, or the caller's model is resolved from
-   its message history, per the table above. An unresolvable model is a hard
-   error: nothing is created.
-3. **(c) `baseBranch`.** Resolved per the table above, against the **target**
+   any settings, history, model, git or SDK work happens — a denied scope must
+   never read a history or spend anything. With an **allowed** foreign
+   `projectId`, that project's `project.worktree` becomes the target directory
+   (the SDK has no `projectId` parameter on `session.create`;
+   `query.directory` is the only scoping mechanism).
+2. **(b) Hop cap.** `loadSettings(<caller's directory>)` → `handoff.maxHops`.
+   The **caller's** cap, even for a cross-project handoff.
+   `handoff.maxHops === 0` refuses **here**, before any history is read, so a
+   disabled handoff costs nothing at all.
+3. **(c) History.** `session.messages({ path: { id: context.sessionID } })`,
+   read **once** and reused by both (d) and (e). A throw or an `{ error }`
+   payload is a hard error — always, `model` argument or not.
+4. **(d) Hop check.** `scanHighestHop(messages)` → `currentHop`;
+   `newHop = currentHop + 1`; refused when `newHop > maxHops`. Nothing has been
+   created or sent at this point, and git has not been touched.
+5. **(e) Model.** `model` is validated, or the caller's model is resolved from
+   the history fetched in (c), per the table above. An unresolvable model is a
+   hard error: nothing is created.
+6. **(f) `baseBranch`.** Resolved per the table above, against the **target**
    directory. A hard error here creates nothing and sends nothing.
-4. **(d) `session.create({ body: { title }, query: { directory } })`** — a real,
+7. **(g) `session.create({ body: { title }, query: { directory } })`** — a real,
    brand-new, EMPTY session. No `parentID`; never `session.fork`, which would
    copy this session's history.
-5. **(e) `session.promptAsync({ path: { id }, body: { model, parts: [{ type: "text", text: sentPrompt }] }, query: { directory } })`**
-   — sends the prompt. `POST /session/{id}/prompt_async` answers `204` with no
-   body and returns immediately, so this tool does not block for the new
-   session's turn. `query.directory` repeats the value used in step (d): it is
-   the same instance selector, so on a cross-project handoff a missing
-   directory would address the prompt at the wrong project. `agent` is
+8. **(h) `session.promptAsync({ path: { id }, body: { model, parts: [{ type: "text", text: sentPrompt }] }, query: { directory } })`**
+   — sends the prompt, hop marker included. `POST /session/{id}/prompt_async`
+   answers `204` with no body and returns immediately, so this tool does not
+   block for the new session's turn. `query.directory` repeats the value used in
+   step (g): it is the same instance selector, so on a cross-project handoff a
+   missing directory would address the prompt at the wrong project. `agent` is
    deliberately **not** sent — the new session runs on the server-default agent.
-6. If step (e) fails, the created session is reported and **not** deleted: the
+9. If step (h) fails, the created session is reported and **not** deleted: the
    error names its id and states the prompt was not sent. No success keys are
    returned alongside it.
 
-**Status:** implemented (Phase 4a, prompt sending 4b). Covered by
+**Status:** implemented (Phase 4a, prompt sending 4b, hop cap 11a). Covered by
 `tests/tools/session-handoff.test.ts` (schema, verbatim sent prompt, model
 resolution, the order of operations, `promptAsync` failures, the whole
-`baseBranch` table against a mocked `runtime/git`, scoping) and
+`baseBranch` table against a mocked `runtime/git`, scoping, and the whole hop
+cap: the depth walk, the marker scan, `maxHops` 0 / 1 / 5 / 10, a malformed
+config, unusable `maxHops` values, and the cross-project caller-cap rule),
+`tests/runtime/settings.test.ts` (`handoff.maxHops` merge and fallbacks) and
 `tests/runtime/git.test.ts` (the git helpers against throwaway repositories).
 
 ---
@@ -868,6 +946,10 @@ messages:
 | `Could not resolve the calling session's current model: no assistant message was found in this session's history (or its provider/model fields were missing). Pass model: "provider/model" explicitly (e.g. "anthropic/claude-opus-5").` | `session_handoff` without `model`, when the caller's model cannot be read — nothing is created |
 | `Session <id> was created, but sending the prompt failed: <detail>`                                              | `session_handoff`'s `session.promptAsync` threw. The session exists and is **not** deleted |
 | `Session <id> was created, but the prompt was rejected by OpenCode: <detail>`                                    | `session_handoff`'s `session.promptAsync` answered with an error. The session exists and is **not** deleted |
+| `Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in session-manager.jsonc.`           | `handoff.maxHops` is `0` (Phase 11a). Raised in step (b), **before** any history is read — nothing is read, created or sent |
+| `Refusing session_handoff: this session is already <currentHop> handoff hop(s) deep and handoff.maxHops is <maxHops>. Raise handoff.maxHops in .opencode/session-manager.jsonc (or the global ~/.config/opencode/session-manager.jsonc) if a longer chain is intentional.` | The hop cap fired in step (d): the highest marker in the caller's history is `<currentHop>` and one more hop would exceed the cap. Nothing is created or sent, git is not touched |
+| `Refusing session_handoff: could not read this session's message history to determine the handoff depth: <detail>` | `session.messages` **threw** in step (c). Fatal even with an explicit `model`, because the hop depth would be unknown |
+| `Refusing session_handoff: OpenCode rejected the message-history lookup needed to determine the handoff depth: <detail>` | `session.messages` answered with an `{ error }` payload in step (c) (`<detail>` via `describeSdkError`). Fatal even with an explicit `model`, for the same reason |
 
 Every failure is also emitted through the logger (below) before being returned.
 
@@ -882,9 +964,29 @@ allowed). Unknown keys are ignored; a malformed file is ignored rather than fata
 
 `logLevel` and `logFile` are read by the logger (`readLoggerConfig` in
 `src/runtime/logger.ts`), which consults the **project** file only — unlike
-`crossProject` / `export`, they are **not** merged from
+`crossProject` / `export` / `handoff`, they are **not** merged from
 `~/.config/opencode/session-manager.jsonc`. Use `SESSION_MANAGER_LOG_LEVEL` for a
 machine-wide level.
+
+`handoff.maxHops` caps how deep a `session_handoff` chain may go:
+
+```jsonc
+{
+  "handoff": {
+    // Maximum handoff chain DEPTH. A non-negative integer.
+    // 3 (the default) allows A -> B -> C -> D and refuses the next one.
+    // 0 disables session_handoff entirely, refusing before it reads anything.
+    // The CALLING project's value is the one enforced, even on a cross-project
+    // handoff. An out-of-range value (negative, fractional) or a non-number is
+    // discarded and the default 3 applies — a broken value can never widen the
+    // cap, and never means "no cap".
+    "maxHops": 3
+  }
+}
+```
+
+See [The hop cap (Phase 11a)](#the-hop-cap-phase-11a) for the marker format and
+the scan.
 
 ```jsonc
 {
@@ -952,10 +1054,14 @@ rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
 3. **Archive metadata:** a single JSON file, `.opencode/session-archive.json`,
    not one file per session.
 4. **Handoff:** no template and no LLM summarisation — the caller's `prompt` is
-   the sent text, verbatim, plus at most one `Base branch:` line. The session is
+   the sent text, verbatim, plus at most one `Base branch:` line and always one
+   trailing `[session-manager:hop=N/MAX]` marker. The session is
    really created (`session.create`) and the prompt is really sent
    (`session.promptAsync`, fire-and-forget: `204`, no body), on the resolved
-   `model`. Only the model is inherited from the caller, never the agent.
+   `model`. Only the model is inherited from the caller, never the agent. Chain
+   depth is capped by `handoff.maxHops` (default 3), enforced from the marker
+   scanned out of the caller's history — see
+   [The hop cap](#the-hop-cap-phase-11a).
 5. **DB path:** probed, not branched on platform —
    `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` →
    `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db`.

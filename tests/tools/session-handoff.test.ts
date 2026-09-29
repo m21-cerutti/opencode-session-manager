@@ -58,8 +58,12 @@ import {
   CALLER_MODEL,
   CALLER_MODEL_STRING,
   CALLER_SESSION_ID,
+  callerMessagesAtHop,
+  callerMessagesWithTexts,
   createFixture,
   CREATED_SESSION_ID,
+  defaultCallerMessages,
+  hopMarker,
   PROJECT_PATHS,
   PROJECTS,
   toolContext,
@@ -70,6 +74,51 @@ import {
 const invalidModelMessage = (value: string): string =>
   `Invalid model "${value}": expected "provider/model" (e.g. "anthropic/claude-opus-5"), ` +
   'with a non-empty provider and model on either side of the first "/"';
+
+/**
+ * Phase 11a — the exact sent prompt: the caller's prompt BYTE FOR BYTE, then
+ * the optional base-branch line, then the hop marker, always last.
+ *
+ * Spelled out as a composition rather than a literal so every test states which
+ * of the three parts it expects, in which order.
+ */
+const sent = (
+  prompt: string,
+  options: { branch?: string | null; hop?: number; maxHops?: number } = {}
+): string => {
+  const { branch = "main", hop = 1, maxHops = 3 } = options;
+  return (
+    prompt +
+    (branch !== null ? `\n\nBase branch: ${branch}` : "") +
+    `\n\n${hopMarker(hop, maxHops)}`
+  );
+};
+
+/** How many hop markers a text carries. The contract is "exactly one". */
+const countMarkers = (text: string): number =>
+  text.match(/\[session-manager:hop=\d+\/\d+\]/g)?.length ?? 0;
+
+/** The exact refusal when `handoff.maxHops` is 0. */
+const HANDOFF_DISABLED_MESSAGE =
+  "Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in " +
+  "session-manager.jsonc.";
+
+/** The exact refusal when the next hop would exceed the cap. */
+const hopCapMessage = (currentHop: number, maxHops: number): string =>
+  `Refusing session_handoff: this session is already ${currentHop} handoff hop(s) deep ` +
+  `and handoff.maxHops is ${maxHops}. Raise handoff.maxHops in ` +
+  ".opencode/session-manager.jsonc (or the global ~/.config/opencode/session-manager.jsonc) " +
+  "if a longer chain is intentional.";
+
+/** The exact refusal when the history lookup THROWS. */
+const historyUnreadableMessage = (detail: string): string =>
+  "Refusing session_handoff: could not read this session's message history to " +
+  `determine the handoff depth: ${detail}`;
+
+/** The exact refusal when the SDK answers the history lookup with an error payload. */
+const historyRejectedMessage = (detail: string): string =>
+  "Refusing session_handoff: OpenCode rejected the message-history lookup needed to " +
+  `determine the handoff depth: ${detail}`;
 
 /** The exact hard error when the caller's own model cannot be resolved. */
 const UNRESOLVED_MODEL_MESSAGE =
@@ -242,28 +291,32 @@ describe("session_handoff (unscoped fixture)", () => {
   // -------------------------------------------------------------------------
 
   describe("sentPrompt", () => {
-    it("is the prompt plus the resolved base branch, byte for byte", async () => {
+    it("is the prompt plus the resolved base branch plus the hop marker, byte for byte", async () => {
       const prompt = "Continue the 4a rewrite.";
       const output = await run({ title: "Phase 4a", prompt });
 
-      expect(output.sentPrompt).toBe(`${prompt}\n\nBase branch: main`);
+      expect(output.sentPrompt).toBe(`${prompt}\n\nBase branch: main\n\n[session-manager:hop=1/3]`);
+      expect(output.sentPrompt).toBe(sent(prompt));
     });
 
     it("preserves multi-line, markdown and whitespace exactly", async () => {
       const output = await run({ title: "Awkward", prompt: AWKWARD_PROMPT });
 
-      expect(output.sentPrompt).toBe(`${AWKWARD_PROMPT}\n\nBase branch: main`);
-      // The prompt portion is byte-identical, including the trailing spaces.
+      expect(output.sentPrompt).toBe(sent(AWKWARD_PROMPT));
+      // The prompt portion is byte-identical, including the trailing spaces:
+      // the suffixes are APPENDED, the prompt itself is never touched.
       expect(output.sentPrompt.slice(0, AWKWARD_PROMPT.length)).toBe(AWKWARD_PROMPT);
       expect(output.sentPrompt.startsWith("  Leading spaces matter.")).toBe(true);
     });
 
-    it("is the bare prompt when no branch resolves", async () => {
+    it("is the bare prompt plus the hop marker when no branch resolves", async () => {
       gitMock.mainWorktreeBranch = null;
 
       const output = await run({ title: "Awkward", prompt: AWKWARD_PROMPT });
 
-      expect(output.sentPrompt).toBe(AWKWARD_PROMPT);
+      expect(output.sentPrompt).toBe(`${AWKWARD_PROMPT}\n\n[session-manager:hop=1/3]`);
+      expect(output.sentPrompt).not.toContain("Base branch");
+      expect(output.sentPrompt.slice(0, AWKWARD_PROMPT.length)).toBe(AWKWARD_PROMPT);
     });
 
     it("never injects the removed template text", async () => {
@@ -277,14 +330,15 @@ describe("session_handoff (unscoped fixture)", () => {
         expect(raw).not.toContain(fragment);
       }
       expect(output.sentPrompt).not.toContain("- @");
-      expect(output.sentPrompt).toBe("Just this sentence.\n\nBase branch: main");
+      expect(output.sentPrompt).toBe(sent("Just this sentence."));
     });
 
     it("does not trim, reflow or re-indent a prompt that is only whitespace", async () => {
       const prompt = "   \n\t\n";
       const output = await run({ title: "Whitespace", prompt });
 
-      expect(output.sentPrompt).toBe(`${prompt}\n\nBase branch: main`);
+      expect(output.sentPrompt).toBe(sent(prompt));
+      expect(output.sentPrompt.slice(0, prompt.length)).toBe(prompt);
     });
 
     it("is what actually reached promptAsync, byte for byte", async () => {
@@ -293,10 +347,30 @@ describe("session_handoff (unscoped fixture)", () => {
       // The response only reports what was sent; `prompted` is the proof.
       expect(fixture.prompted).toHaveLength(1);
       expect(fixture.prompted[0].body.parts).toEqual([
-        { type: "text", text: `${AWKWARD_PROMPT}\n\nBase branch: main` },
+        { type: "text", text: sent(AWKWARD_PROMPT) },
       ]);
       expect(fixture.prompted[0].body.parts[0].text).toBe(output.sentPrompt);
       expect(fixture.prompted[0].path).toEqual({ id: CREATED_SESSION_ID });
+    });
+
+    it("carries exactly ONE hop marker, and it is the very end of the text", async () => {
+      await run({ title: "Marker", prompt: "Body." });
+
+      const text = fixture.prompted[0].body.parts[0].text;
+      expect(countMarkers(text)).toBe(1);
+      expect(text.endsWith("\n\n[session-manager:hop=1/3]")).toBe(true);
+    });
+
+    it("keeps a marker the CALLER wrote in its prompt and still appends its own", async () => {
+      // A prompt is verbatim, even when it looks like plugin output. The
+      // appended marker is the last one, so the scan on the next hop reads a
+      // maximum that includes both — failing more restrictively, never less.
+      const prompt = `Quote of an old prompt: ${hopMarker(7, 9)}`;
+      const output = await run({ title: "Quoted marker", prompt });
+
+      expect(output.sentPrompt).toBe(sent(prompt));
+      expect(countMarkers(output.sentPrompt)).toBe(2);
+      expect(output.sentPrompt.endsWith(hopMarker(1, 3))).toBe(true);
     });
 
     it("no longer exposes a `draft` key anywhere in the response", async () => {
@@ -323,7 +397,7 @@ describe("session_handoff (unscoped fixture)", () => {
       });
 
       expect(output.error).toBeUndefined();
-      expect(output.sentPrompt).toBe("The real prompt.\n\nBase branch: main");
+      expect(output.sentPrompt).toBe(sent("The real prompt."));
       expect(output.files).toBeUndefined();
       expect(output.goal).toBeUndefined();
       expect(output.sentPrompt).not.toContain("the old goal");
@@ -338,7 +412,9 @@ describe("session_handoff (unscoped fixture)", () => {
       // `unscoped: true` instead.
       expect(Object.keys(output).sort()).toEqual([
         "baseBranch",
+        "hop",
         "instruction",
+        "maxHops",
         "message",
         "model",
         "sentPrompt",
@@ -346,6 +422,8 @@ describe("session_handoff (unscoped fixture)", () => {
         "title",
         "unscoped",
       ]);
+      expect(output.hop).toBe(1);
+      expect(output.maxHops).toBe(3);
       expect(output.unscoped).toBe(true);
       expect(output.instruction).toBe("STOP NOW");
       expect(output.message).toContain(CREATED_SESSION_ID);
@@ -401,7 +479,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBeUndefined();
       expect(output.baseBranch).toBe("feature/dark-mode");
-      expect(output.sentPrompt).toBe("p\n\nBase branch: feature/dark-mode");
+      expect(output.sentPrompt).toBe(sent("p", { branch: "feature/dark-mode" }));
       // Validated against the target directory, and the main worktree's
       // current branch is NOT consulted when an explicit branch is given.
       expect(gitMock.calls).toEqual([
@@ -444,7 +522,7 @@ describe("session_handoff (unscoped fixture)", () => {
       const output = await run({ title: "t", prompt: "p" });
 
       expect(output.baseBranch).toBe("release/1.x");
-      expect(output.sentPrompt).toBe("p\n\nBase branch: release/1.x");
+      expect(output.sentPrompt).toBe(sent("p", { branch: "release/1.x" }));
       expect(gitMock.calls).toEqual([
         { fn: "getMainWorktreeBranch", directory: fixture.directory },
       ]);
@@ -457,7 +535,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBeUndefined();
       expect(output.baseBranch).toBeNull();
-      expect(output.sentPrompt).toBe("p");
+      expect(output.sentPrompt).toBe(sent("p", { branch: null }));
       expect(output.sentPrompt).not.toContain("Base branch");
       expect(output.sessionId).toBe(CREATED_SESSION_ID);
     });
@@ -469,7 +547,8 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBeUndefined();
       expect(output.baseBranch).toBeNull();
-      expect(output.sentPrompt).toBe("p");
+      expect(output.sentPrompt).toBe(sent("p", { branch: null }));
+      expect(output.sentPrompt).not.toContain("Base branch");
       expect(fixture.created).toHaveLength(1);
     });
 
@@ -496,8 +575,10 @@ describe("session_handoff (unscoped fixture)", () => {
         providerID: "anthropic",
         modelID: "claude-opus-5",
       });
-      // An explicit model is authoritative: the caller's history is not read.
-      expect(fixture.messagesCalls).toEqual([]);
+      // An explicit model is authoritative for the MODEL — but the history is
+      // still read, exactly once, because the hop depth is only knowable from
+      // it (Phase 11a). It is no longer skippable.
+      expect(fixture.messagesCalls).toEqual([{ path: { id: CALLER_SESSION_ID } }]);
     });
 
     it("splits on the FIRST slash only, so a modelID may itself contain slashes", async () => {
@@ -627,11 +708,14 @@ describe("session_handoff (unscoped fixture)", () => {
     });
 
     it("hard-errors when the history lookup throws", async () => {
+      // Phase 11a: the failure is now reported as an UNKNOWN HOP DEPTH, not as
+      // an unresolved model — the depth check is the earlier of the two needs.
       fixture.setMessagesRejection(new Error("socket hang up"));
 
       const output = await run({ title: "t", prompt: "p" });
 
-      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(output.error).toBe(historyUnreadableMessage("socket hang up"));
+      expect(output.error).not.toBe(UNRESOLVED_MODEL_MESSAGE);
       expect(fixture.created).toEqual([]);
       expect(fixture.prompted).toEqual([]);
     });
@@ -641,7 +725,8 @@ describe("session_handoff (unscoped fixture)", () => {
 
       const output = await run({ title: "t", prompt: "p" });
 
-      expect(output.error).toBe(UNRESOLVED_MODEL_MESSAGE);
+      expect(output.error).toBe(historyRejectedMessage("session not found"));
+      expect(output.error).not.toBe(UNRESOLVED_MODEL_MESSAGE);
       expect(fixture.created).toEqual([]);
       expect(fixture.prompted).toEqual([]);
     });
@@ -709,6 +794,30 @@ describe("session_handoff (unscoped fixture)", () => {
 
       expect(output.error).toBe(invalidModelMessage("noslash"));
       expect(gitMock.calls).toEqual([]);
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+      // The hop check (d) runs BEFORE model validation (e), so the history was
+      // already read once — and only once.
+      expect(fixture.messagesCalls).toEqual([{ path: { id: CALLER_SESSION_ID } }]);
+    });
+
+    it("reads the caller's history exactly ONCE, reused by the hop scan and the model", async () => {
+      await run({ title: "t", prompt: "p" });
+
+      expect(fixture.messagesCalls).toEqual([{ path: { id: CALLER_SESSION_ID } }]);
+    });
+
+    it("reads the history exactly once even when `model` is explicit", async () => {
+      await run({ title: "t", prompt: "p", model: "anthropic/claude-opus-5" });
+
+      expect(fixture.messagesCalls).toHaveLength(1);
+    });
+
+    it("a bad baseBranch prompts nothing, after the hop check already passed", async () => {
+      const output = await run({ title: "t", prompt: "p", baseBranch: "nope" });
+
+      expect(output.error).toBe(`Branch "nope" does not exist in ${fixture.directory}`);
+      expect(fixture.messagesCalls).toHaveLength(1);
       expect(fixture.created).toEqual([]);
       expect(fixture.prompted).toEqual([]);
     });
@@ -850,7 +959,9 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
 
     expect(Object.keys(output).sort()).toEqual([
       "baseBranch",
+      "hop",
       "instruction",
+      "maxHops",
       "message",
       "model",
       "projectId",
@@ -858,6 +969,8 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
       "sessionId",
       "title",
     ]);
+    expect(output.hop).toBe(1);
+    expect(output.maxHops).toBe(3);
     expect(output.draft).toBeUndefined();
   });
 
@@ -885,7 +998,9 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     expect(fixture.prompted).toEqual([]);
     // Denied before git is touched at all.
     expect(gitMock.calls).toEqual([]);
-    // ...and before the model is resolved: scope is step (a), model step (b).
+    // ...and before ANY history is read: scope is step (a), the hop cap is (b)
+    // and the single `session.messages` call is (c). A denied scope must never
+    // spend a request.
     expect(fixture.messagesCalls).toEqual([]);
   });
 });
@@ -958,7 +1073,798 @@ describe("session_handoff scoping (cross-project enabled)", () => {
     expect(output.error).toBe("Unknown project id: prj_nope");
     expect(fixture.created).toEqual([]);
     expect(fixture.prompted).toEqual([]);
-    // The unknown-project check runs inside step (a), before model resolution.
+    // The unknown-project check runs in step (a), before the hop cap (b) and
+    // before the single history read (c).
     expect(fixture.messagesCalls).toEqual([]);
+  });
+});
+
+// ===========================================================================
+// Phase 11a — the HOP CAP
+//
+// `session_handoff` creates a session AND sends its prompt, so the handed-off
+// session inherits the same tools and the same config and can hand off again.
+// The cap bounds that chain: every sent prompt ends with
+// `[session-manager:hop=<N>/<MAX>]`, and the next handoff in the chain reads the
+// highest `<N>` back out of the calling session's history.
+//
+// `<MAX>` inside a marker is INFORMATIONAL. The enforced limit is always the
+// CURRENT `handoff.maxHops` setting of the CALLING project.
+// ===========================================================================
+
+describe("session_handoff hop cap (default handoff.maxHops: 3)", () => {
+  let fixture: Fixture;
+
+  const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+
+  beforeAll(async () => {
+    // No `settings` at all: the default cap of 3 has to come from the schema.
+    fixture = await createFixture({ registerProject: true });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  describe("a fresh session (no marker in history)", () => {
+    it("is hop 1 of 3 and stamps the marker exactly once", async () => {
+      const output = await run({ title: "t", prompt: "Start here." });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(1);
+      expect(output.maxHops).toBe(3);
+
+      const text = fixture.prompted[0].body.parts[0].text;
+      expect(text).toContain("[session-manager:hop=1/3]");
+      expect(countMarkers(text)).toBe(1);
+      expect(text).toBe(sent("Start here."));
+    });
+
+    it("counts 0 hops when the history has no `parts` at all", async () => {
+      // `defaultCallerMessages()` omits `parts` — a message without them must
+      // be skipped, not throw.
+      fixture.setMessagesResult({ data: defaultCallerMessages() });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(1);
+    });
+
+    it("counts 0 hops when the history is completely empty of text", async () => {
+      fixture.setMessagesResult({
+        data: [
+          { info: { role: "user" }, parts: [] },
+          { info: { role: "assistant", providerID: "a", modelID: "b" }, parts: [] },
+        ],
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.hop).toBe(1);
+      expect(output.model).toBe("a/b");
+    });
+  });
+
+  describe("the depth walk", () => {
+    it("history at hop 1 becomes hop 2", async () => {
+      fixture.setMessagesResult({ data: callerMessagesAtHop(1) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(2);
+      expect(output.maxHops).toBe(3);
+      expect(fixture.prompted[0].body.parts[0].text).toBe(sent("p", { hop: 2 }));
+    });
+
+    it("history at hop 2 becomes hop 3 — the last allowed one", async () => {
+      fixture.setMessagesResult({ data: callerMessagesAtHop(2) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(3);
+      expect(fixture.prompted[0].body.parts[0].text).toBe(sent("p", { hop: 3 }));
+      expect(fixture.created).toHaveLength(1);
+    });
+
+    it("history at hop 3 is REFUSED, and nothing is created or prompted", async () => {
+      fixture.setMessagesResult({ data: callerMessagesAtHop(3) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(hopCapMessage(3, 3));
+      expect(Object.keys(output)).toEqual(["error"]);
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+      // The refusal happens after the single history read, before git.
+      expect(fixture.messagesCalls).toHaveLength(1);
+      expect(gitMock.calls).toEqual([]);
+    });
+
+    it("history deeper than the cap is refused too, reporting the real depth", async () => {
+      fixture.setMessagesResult({ data: callerMessagesAtHop(9) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(hopCapMessage(9, 3));
+      expect(fixture.created).toEqual([]);
+    });
+
+    it("refuses even with an explicit model and an explicit valid baseBranch", async () => {
+      fixture.setMessagesResult({ data: callerMessagesAtHop(3) });
+
+      const output = await run({
+        title: "t",
+        prompt: "p",
+        model: "anthropic/claude-opus-5",
+        baseBranch: "main",
+      });
+
+      expect(output.error).toBe(hopCapMessage(3, 3));
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+      expect(gitMock.calls).toEqual([]);
+    });
+  });
+
+  describe("the current setting wins over the marker's own MAX half", () => {
+    it("allows hop 3 when the marker claims `2/2` but the setting says 3", async () => {
+      fixture.setMessagesResult({ data: callerMessagesWithTexts(`x ${hopMarker(2, 2)}`) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(3);
+      expect(output.maxHops).toBe(3);
+    });
+
+    it("refuses at hop 4 even when the marker claims a MAX of 99", async () => {
+      fixture.setMessagesResult({ data: callerMessagesWithTexts(`x ${hopMarker(3, 99)}`) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(hopCapMessage(3, 3));
+      expect(output.error).not.toContain("99");
+      expect(fixture.created).toEqual([]);
+    });
+  });
+
+  describe("the HIGHEST marker wins", () => {
+    it("across several messages, in ascending order", async () => {
+      fixture.setMessagesResult({
+        data: callerMessagesWithTexts(hopMarker(1, 3), hopMarker(2, 3)),
+      });
+
+      expect((await run({ title: "t", prompt: "p" })).hop).toBe(3);
+    });
+
+    it("across several messages, in DESCENDING order", async () => {
+      fixture.setMessagesResult({
+        data: callerMessagesWithTexts(hopMarker(2, 3), hopMarker(1, 3)),
+      });
+
+      expect((await run({ title: "t", prompt: "p" })).hop).toBe(3);
+    });
+
+    it("across several markers inside ONE text part, in any order", async () => {
+      fixture.setMessagesResult({
+        data: callerMessagesWithTexts(
+          `first ${hopMarker(2, 3)} then ${hopMarker(1, 3)} and ${hopMarker(2, 9)}`
+        ),
+      });
+
+      expect((await run({ title: "t", prompt: "p" })).hop).toBe(3);
+    });
+
+    it("across several text parts of the SAME message", async () => {
+      fixture.setMessagesResult({
+        data: [
+          {
+            info: { role: "user" },
+            parts: [
+              { type: "text", text: hopMarker(1, 3) },
+              { type: "text", text: hopMarker(2, 3) },
+            ],
+          },
+          ...defaultCallerMessages(),
+        ],
+      });
+
+      expect((await run({ title: "t", prompt: "p" })).hop).toBe(3);
+    });
+
+    it("is not confused by a later, LOWER marker (no lastIndex leakage)", async () => {
+      // A `/g` regex reused across messages would skip matches if `lastIndex`
+      // were shared. Long texts on purpose, so a leaked offset would land past
+      // the marker in the next part.
+      const long = "filler ".repeat(40);
+      fixture.setMessagesResult({
+        data: callerMessagesWithTexts(
+          `${long}${hopMarker(2, 3)}${long}`,
+          `${hopMarker(1, 3)} early`,
+          `${long}${hopMarker(1, 3)}`
+        ),
+      });
+
+      expect((await run({ title: "t", prompt: "p" })).hop).toBe(3);
+    });
+  });
+
+  describe("parts that are not scannable text are ignored, never fatal", () => {
+    it("ignores a marker inside a non-text part", async () => {
+      fixture.setMessagesResult({
+        data: [
+          {
+            info: { role: "user" },
+            parts: [
+              { type: "tool", text: hopMarker(3, 3) },
+              { type: "reasoning", text: hopMarker(3, 3) },
+              { type: "file", text: hopMarker(3, 3) },
+            ],
+          },
+          ...defaultCallerMessages(),
+        ],
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(1);
+    });
+
+    it("ignores a text part whose `text` is not a string", async () => {
+      fixture.setMessagesResult({
+        data: [
+          {
+            info: { role: "user" },
+            parts: [
+              { type: "text", text: 3 as unknown as string },
+              { type: "text", text: null as unknown as string },
+              { type: "text", text: { hop: 3 } as unknown as string },
+              { type: "text" },
+            ],
+          },
+          ...defaultCallerMessages(),
+        ],
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(1);
+    });
+
+    it("ignores a part with no `type` at all, even when its text holds a marker", async () => {
+      fixture.setMessagesResult({
+        data: [
+          { info: { role: "user" }, parts: [{ text: hopMarker(3, 3) }] },
+          ...defaultCallerMessages(),
+        ],
+      });
+
+      expect((await run({ title: "t", prompt: "p" })).hop).toBe(1);
+    });
+
+    it("ignores marker-SHAPED text that does not match the pattern", async () => {
+      fixture.setMessagesResult({
+        data: callerMessagesWithTexts(
+          "[session-manager:hop=x/3] [session-manager:hop=/3] [session-manager:hop=3]",
+          "[session-manager: hop=3/3] [SESSION-MANAGER:HOP=3/3]"
+        ),
+      });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(1);
+    });
+  });
+
+  describe("marker composition with the base-branch line", () => {
+    it("is prompt, then the base-branch line, then the marker — exactly", async () => {
+      gitMock.mainWorktreeBranch = "release/2.x";
+      fixture.setMessagesResult({ data: callerMessagesAtHop(1) });
+
+      const output = await run({ title: "t", prompt: "Body of the prompt." });
+
+      expect(output.sentPrompt).toBe(
+        "Body of the prompt." +
+          "\n\nBase branch: release/2.x" +
+          "\n\n[session-manager:hop=2/3]"
+      );
+      expect(fixture.prompted[0].body.parts[0].text).toBe(output.sentPrompt);
+      // Order proof: the marker is after the branch line, not before it.
+      expect(output.sentPrompt.indexOf("Base branch:")).toBeLessThan(
+        output.sentPrompt.indexOf("[session-manager:hop=")
+      );
+    });
+
+    it("is prompt then marker when no branch resolves", async () => {
+      gitMock.mainWorktreeBranch = null;
+      fixture.setMessagesResult({ data: callerMessagesAtHop(2) });
+
+      const output = await run({ title: "t", prompt: "Body." });
+
+      expect(output.sentPrompt).toBe("Body.\n\n[session-manager:hop=3/3]");
+    });
+  });
+
+  describe("the response", () => {
+    it("carries `hop` and `maxHops` next to every pre-existing key", async () => {
+      fixture.setMessagesResult({ data: callerMessagesAtHop(1) });
+
+      const output = await run({ title: "Keys", prompt: "p" });
+
+      expect(Object.keys(output).sort()).toEqual([
+        "baseBranch",
+        "hop",
+        "instruction",
+        "maxHops",
+        "message",
+        "model",
+        "projectId",
+        "sentPrompt",
+        "sessionId",
+        "title",
+      ]);
+      expect(output.hop).toBe(2);
+      expect(output.maxHops).toBe(3);
+      expect(output.instruction).toBe("STOP NOW");
+      expect(output.title).toBe("Keys");
+      expect(output.model).toBe(CALLER_MODEL_STRING);
+    });
+
+    it("reports only `error` on a refusal, with no hop keys leaking", async () => {
+      fixture.setMessagesResult({ data: callerMessagesAtHop(3) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(Object.keys(output)).toEqual(["error"]);
+      expect(output.hop).toBeUndefined();
+      expect(output.maxHops).toBeUndefined();
+      expect(output.sentPrompt).toBeUndefined();
+    });
+  });
+
+  describe("the history read is now ALWAYS fatal when it fails", () => {
+    it("a thrown lookup refuses, even with an explicit model", async () => {
+      fixture.setMessagesRejection(new Error("socket hang up"));
+
+      const output = await run({
+        title: "t",
+        prompt: "p",
+        model: "anthropic/claude-opus-5",
+      });
+
+      expect(output.error).toBe(historyUnreadableMessage("socket hang up"));
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+      expect(gitMock.calls).toEqual([]);
+    });
+
+    it("an `{ error }` payload refuses, even with an explicit model", async () => {
+      fixture.setMessagesResult({ error: { data: { message: "session not found" } } });
+
+      const output = await run({
+        title: "t",
+        prompt: "p",
+        model: "anthropic/claude-opus-5",
+      });
+
+      expect(output.error).toBe(historyRejectedMessage("session not found"));
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+      expect(gitMock.calls).toEqual([]);
+    });
+
+    it("stringifies a non-Error rejection instead of hiding it", async () => {
+      fixture.setMessagesRejection("ECONNRESET");
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(historyUnreadableMessage("ECONNRESET"));
+      expect(fixture.created).toEqual([]);
+    });
+
+    it("stringifies an opaque `{ error }` payload instead of hiding it", async () => {
+      fixture.setMessagesResult({ error: { status: 503 } });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBe(historyRejectedMessage('{"status":503}'));
+      expect(fixture.created).toEqual([]);
+    });
+  });
+});
+
+describe("session_handoff hop cap (handoff.maxHops: 0 disables handoff)", () => {
+  let fixture: Fixture;
+
+  const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+
+  beforeAll(async () => {
+    fixture = await createFixture({
+      registerProject: true,
+      settings: { handoff: { maxHops: 0 } },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  it("refuses with the disabled message and reads NO history at all", async () => {
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(HANDOFF_DISABLED_MESSAGE);
+    expect(Object.keys(output)).toEqual(["error"]);
+    // The whole point of the early exit: a disabled handoff costs nothing.
+    expect(fixture.messagesCalls).toEqual([]);
+    expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
+    expect(gitMock.calls).toEqual([]);
+  });
+
+  it("refuses before the history read even with a model and a baseBranch given", async () => {
+    const output = await run({
+      title: "t",
+      prompt: "p",
+      model: "anthropic/claude-opus-5",
+      baseBranch: "main",
+    });
+
+    expect(output.error).toBe(HANDOFF_DISABLED_MESSAGE);
+    expect(fixture.messagesCalls).toEqual([]);
+    expect(gitMock.calls).toEqual([]);
+    expect(fixture.created).toEqual([]);
+  });
+
+  it("refuses with the disabled message, not the depth message", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(2) });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(HANDOFF_DISABLED_MESSAGE);
+    expect(output.error).not.toContain("hop(s) deep");
+  });
+
+  it("refuses with the disabled message even when the history lookup would THROW", async () => {
+    // The strongest ordering proof available: if the read happened first, its
+    // own hard error would win and this assertion would see that instead.
+    fixture.setMessagesRejection(new Error("socket hang up"));
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(HANDOFF_DISABLED_MESSAGE);
+    expect(output.error).not.toContain("socket hang up");
+    expect(fixture.messagesCalls).toEqual([]);
+  });
+
+  it("refuses with the disabled message even when the SDK would REJECT the lookup", async () => {
+    fixture.setMessagesResult({ error: { data: { message: "session not found" } } });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(HANDOFF_DISABLED_MESSAGE);
+    expect(output.error).not.toContain("session not found");
+    expect(fixture.messagesCalls).toEqual([]);
+  });
+
+  it("refuses with the disabled message even when the caller's model is unresolvable", async () => {
+    fixture.setMessagesResult({ data: [] });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(HANDOFF_DISABLED_MESSAGE);
+    expect(fixture.messagesCalls).toEqual([]);
+  });
+});
+
+describe("session_handoff hop cap (handoff.maxHops: 1 — one hop, then stop)", () => {
+  let fixture: Fixture;
+
+  const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+
+  beforeAll(async () => {
+    fixture = await createFixture({
+      registerProject: true,
+      settings: { handoff: { maxHops: 1 } },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  it("allows the FIRST handoff, stamped 1/1", async () => {
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBeUndefined();
+    expect(output.hop).toBe(1);
+    expect(output.maxHops).toBe(1);
+    expect(fixture.prompted[0].body.parts[0].text).toBe(sent("p", { hop: 1, maxHops: 1 }));
+  });
+
+  it("refuses the SECOND one, from the marker the first left behind", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(1, 1) });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(hopCapMessage(1, 1));
+    expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
+  });
+
+  it("refuses when the marker claims a MAX of 99 — the SETTING is the limit", async () => {
+    fixture.setMessagesResult({ data: callerMessagesWithTexts(`x ${hopMarker(1, 99)}`) });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(hopCapMessage(1, 1));
+    expect(fixture.created).toEqual([]);
+  });
+});
+
+describe("session_handoff hop cap (handoff.maxHops: 5 — a marker's MAX cannot shrink it)", () => {
+  let fixture: Fixture;
+
+  const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+
+  beforeAll(async () => {
+    fixture = await createFixture({
+      registerProject: true,
+      settings: { handoff: { maxHops: 5 } },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  it("allows hop 3 when the history marker says `2/2`", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(2, 2) });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBeUndefined();
+    expect(output.hop).toBe(3);
+    expect(output.maxHops).toBe(5);
+    expect(fixture.prompted[0].body.parts[0].text).toBe(sent("p", { hop: 3, maxHops: 5 }));
+  });
+
+  it("allows the last hop, 5", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(4, 5) });
+
+    expect((await run({ title: "t", prompt: "p" })).hop).toBe(5);
+  });
+
+  it("refuses the sixth", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(5, 5) });
+
+    expect((await run({ title: "t", prompt: "p" })).error).toBe(hopCapMessage(5, 5));
+  });
+});
+
+describe("session_handoff hop cap (a large custom cap of 10)", () => {
+  let fixture: Fixture;
+
+  const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+
+  beforeAll(async () => {
+    fixture = await createFixture({
+      registerProject: true,
+      settings: { handoff: { maxHops: 10 } },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  it("stamps 1/10 on a fresh session", async () => {
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.hop).toBe(1);
+    expect(output.maxHops).toBe(10);
+    expect(fixture.prompted[0].body.parts[0].text).toBe(sent("p", { hop: 1, maxHops: 10 }));
+  });
+
+  it("allows the whole chain up to hop 10", async () => {
+    for (let currentHop = 1; currentHop <= 9; currentHop++) {
+      fixture.resetSessionMocks();
+      fixture.setMessagesResult({ data: callerMessagesAtHop(currentHop, 10) });
+
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.hop).toBe(currentHop + 1);
+    }
+  });
+
+  it("refuses hop 11", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(10, 10) });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(hopCapMessage(10, 10));
+    expect(fixture.created).toEqual([]);
+  });
+});
+
+describe("session_handoff hop cap (a malformed session-manager.jsonc falls back to 3)", () => {
+  let fixture: Fixture;
+
+  const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+
+  beforeAll(async () => {
+    // jsonc-parser recovers from syntax errors, so without the explicit
+    // `ParseError[]` check this file would yield `maxHops: 99`. The loader must
+    // discard the whole file instead — fail-closed at the DEFAULT of 3, never
+    // at "no cap".
+    fixture = await createFixture({
+      registerProject: true,
+      settings: `{ "handoff": { "maxHops": 99, ]]]`,
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  it("stamps the DEFAULT cap of 3, not the 99 in the broken file", async () => {
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.maxHops).toBe(3);
+    expect(fixture.prompted[0].body.parts[0].text).toBe(sent("p"));
+  });
+
+  it("still refuses at hop 3, so the broken file did not lift the cap", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(3) });
+
+    const output = await run({ title: "t", prompt: "p" });
+
+    expect(output.error).toBe(hopCapMessage(3, 3));
+    expect(fixture.created).toEqual([]);
+  });
+});
+
+describe("session_handoff hop cap (an unusable maxHops value never widens the cap)", () => {
+  /**
+   * Each value gets its own fixture, because the plugin's `projectDirectory` is
+   * module-global and the settings file is read from it at handoff time.
+   * `-1` and `2.5` fail the zod schema (`int().min(0)`); the non-numbers are
+   * dropped by the merge's `typeof === "number"` guard. All six must land on
+   * the schema default of 3.
+   */
+  it.each([
+    ["a negative number", -1],
+    ["a fractional number", 2.5],
+    ["a numeric string", "3"],
+    ["null", null],
+    ["a boolean", true],
+    ["an array", []],
+  ])("%s falls back to the default cap of 3", async (_label, value) => {
+    const fixture = await createFixture({
+      registerProject: true,
+      settings: { handoff: { maxHops: value } },
+    });
+    try {
+      gitMock.reset();
+
+      const fresh = JSON.parse(
+        await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext())
+      );
+      expect(fresh.error).toBeUndefined();
+      expect(fresh.maxHops).toBe(3);
+
+      fixture.resetSessionMocks();
+      fixture.setMessagesResult({ data: callerMessagesAtHop(3) });
+
+      const capped = JSON.parse(
+        await fixture.tools.session_handoff.execute({ title: "t", prompt: "p" }, toolContext())
+      );
+      expect(capped.error).toBe(hopCapMessage(3, 3));
+      expect(fixture.created).toEqual([]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+});
+
+describe("session_handoff hop cap (cross-project: the CALLER's cap applies)", () => {
+  let fixture: Fixture;
+
+  const run = async (args: Record<string, unknown>): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext()));
+
+  beforeAll(async () => {
+    // The caller's project caps at 1. The TARGET project has no config file at
+    // all, so if the cap were read from the target it would be the default 3
+    // and the second test below would pass instead of refusing.
+    fixture = await createFixture({
+      registerProject: true,
+      settings: {
+        crossProject: { enabled: true, tools: { session_handoff: true } },
+        handoff: { maxHops: 1 },
+      },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  it("stamps the caller's cap while creating and prompting in the TARGET project", async () => {
+    const output = await run({ title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(output.error).toBeUndefined();
+    expect(output.projectId).toBe(PROJECTS.other);
+    expect(output.hop).toBe(1);
+    expect(output.maxHops).toBe(1);
+    expect(output.sentPrompt).toBe(sent("p", { hop: 1, maxHops: 1 }));
+
+    // The cap is the caller's; the DIRECTORY is still the target's, on both calls.
+    expect(fixture.created[0].query).toEqual({ directory: PROJECT_PATHS.other });
+    expect(fixture.prompted[0].query).toEqual({ directory: PROJECT_PATHS.other });
+    expect(fixture.prompted[0].query?.directory).not.toBe(fixture.directory);
+  });
+
+  it("refuses a cross-project handoff past the CALLER's cap", async () => {
+    fixture.setMessagesResult({ data: callerMessagesAtHop(1, 1) });
+
+    const output = await run({ title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(output.error).toBe(hopCapMessage(1, 1));
+    expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
+  });
+
+  it("reads the caller's OWN session id for the depth scan, not the target's", async () => {
+    await run({ title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(fixture.messagesCalls).toEqual([{ path: { id: CALLER_SESSION_ID } }]);
   });
 });

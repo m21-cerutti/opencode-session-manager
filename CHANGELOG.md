@@ -95,6 +95,54 @@ the prompt. Five of the seven commits change existing behaviour — read
 - **ADR-0004 — cross-project permission model**
   (`docs/adr/0004_cross_project_permission_model.md`, `74095c6`, extended in
   `d0de215`).
+- **`handoff.maxHops` — a HOP CAP on `session_handoff` (Phase 11a).**
+  `session_handoff` creates a session *and* sends its prompt, so the handed-off
+  session inherits the same tools and the same config and can hand off again.
+  Unbounded, that is a billable fan-out; a critical review rated it HIGH. The
+  chain is now capped.
+  - New setting `handoff.maxHops` in `session-manager.jsonc` (global and
+    project, project wins). A non-negative integer, **default 3**. `0` disables
+    `session_handoff` outright. The **calling** project's value is the one
+    enforced, even on a cross-project handoff.
+  - Depth is carried by a marker appended to every sent prompt,
+    `[session-manager:hop=<N>/<MAX>]`, and read back out of the calling
+    session's message history: every `type: "text"` part is scanned and the
+    **highest** `<N>` wins (no marker means depth 0). The `<MAX>` half is
+    **informational only** — the enforced limit is always the *current* setting,
+    so lowering it tightens chains that already exist.
+  - **`sentPrompt` now ends with that marker.** Visible contract change for
+    anyone who compared `sentPrompt` byte for byte: the order is `prompt`, then
+    the optional `\n\nBase branch: <branch>` line, then
+    `\n\n[session-manager:hop=<N>/<MAX>]`, always last. The caller's `prompt`
+    itself is still reproduced byte for byte and `sentPrompt` still starts with
+    it.
+  - Response gained **`hop`** and **`maxHops`**; every pre-existing key is
+    unchanged.
+  - `session.messages` is now called **exactly once per handoff, always** — the
+    hop scan needs it even when `model` was passed — and a failed or rejected
+    lookup is now a **hard error in both cases**, because without the history the
+    depth is unknown. Previously an explicit `model` skipped the call entirely.
+  - Order of operations: (a) project scope, (b) cap lookup and the `maxHops: 0`
+    early exit, (c) the single history read, (d) hop check, (e) model, (f)
+    `baseBranch`, (g) `session.create`, (h) `session.promptAsync`. A denied
+    scope, an unknown `projectId` and `maxHops: 0` all refuse **before** any
+    history is read.
+  - Four new error strings, all of them refusing before anything is created:
+    `Refusing session_handoff: handoff is disabled because handoff.maxHops is 0
+    in session-manager.jsonc.`, `Refusing session_handoff: this session is
+    already <N> handoff hop(s) deep and handoff.maxHops is <MAX>. …`,
+    `Refusing session_handoff: could not read this session's message history to
+    determine the handoff depth: <detail>` and `Refusing session_handoff:
+    OpenCode rejected the message-history lookup needed to determine the handoff
+    depth: <detail>`.
+  - Fail-closed on bad config: a malformed `session-manager.jsonc`, a negative or
+    fractional `maxHops`, or a non-numeric one all fall back to the **default of
+    3** — never to "no cap".
+  - **Known weakness, tracked as `HANDOFF-HOPS` in `TODO.md`:** the marker travels
+    inside the conversation. An agent that echoes it inflates the count (fails
+    more restrictively — the safe direction, deliberately not defended against);
+    an agent that rewrites or summarises the prompt can lose it. The follow-up
+    moves depth out of band and restores a byte-verbatim `sentPrompt`.
 
 ### Changed
 

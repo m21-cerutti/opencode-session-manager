@@ -189,11 +189,16 @@ describe("plugin tools", () => {
       });
 
       // The prompt is the start of the sent text, byte for byte. The only
-      // thing that may follow is the resolved base branch.
+      // things that may follow are the resolved base branch and the Phase 11a
+      // hop marker, in that order.
       expect(output.sentPrompt.startsWith(PROMPT)).toBe(true);
       expect(output.sentPrompt).toBe(
-        output.baseBranch === null ? PROMPT : `${PROMPT}\n\nBase branch: ${output.baseBranch}`
+        PROMPT +
+          (output.baseBranch === null ? "" : `\n\nBase branch: ${output.baseBranch}`) +
+          `\n\n[session-manager:hop=${output.hop}/${output.maxHops}]`
       );
+      expect(output.hop).toBe(1);
+      expect(output.maxHops).toBe(3);
 
       // It really is SENT: the same text reaches promptAsync, on the model the
       // calling session reports.

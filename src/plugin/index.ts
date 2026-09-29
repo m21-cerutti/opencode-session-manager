@@ -415,7 +415,8 @@ const session_handoff = tool({
         throw new Error("project directory unavailable: cannot scope new session");
       }
 
-      // (a) project scope resolution — unchanged.
+      // (a) project scope resolution — unchanged, still first: a denied
+      // scope must never read history or spend anything.
       const scope = resolveProjectScope("session_handoff", args.projectId);
       if (!scope.ok) {
         throw new Error(scope.error);
@@ -434,9 +435,65 @@ const session_handoff = tool({
         targetDirectory = target.path;
       }
 
-      // (b) model resolution — hard error on failure, nothing created yet.
+      // (b) hop cap — read from the CALLER's project settings. The cap that
+      // applies is always the caller's, never the target project's, even on
+      // a cross-project handoff. maxHops === 0 disables handoff outright,
+      // before any history is read (no cost incurred).
+      const { handoff } = loadSettings(projectDirectory);
+      const maxHops = handoff.maxHops;
+      if (maxHops === 0) {
+        throw new Error(
+          "Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in " +
+            "session-manager.jsonc."
+        );
+      }
+
+      // (c) read the calling session's message history ONCE — reused below
+      // for both the hop scan (d) and, when args.model is omitted, model
+      // resolution (e). A failed/rejected lookup is now ALWAYS a hard
+      // error, even when args.model was passed explicitly: without the
+      // history the handoff depth is unknown, and fork-bomb containment
+      // outranks convenience here.
+      let historyResponse;
+      try {
+        historyResponse = await sessionClient.session.messages({ path: { id: context.sessionID } });
+      } catch (error) {
+        throw new Error(
+          "Refusing session_handoff: could not read this session's message history to " +
+            `determine the handoff depth: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      if (historyResponse?.error !== undefined && historyResponse.error !== null) {
+        throw new Error(
+          "Refusing session_handoff: OpenCode rejected the message-history lookup needed to " +
+            `determine the handoff depth: ${describeSdkError(historyResponse.error)}`
+        );
+      }
+      const historyMessages = historyResponse?.data ?? [];
+
+      // (d) hop check — scan every text part of every message for the
+      // `[session-manager:hop=<N>/<MAX>]` marker this same tool appends to
+      // its own sent prompts (see the marker append below). The <MAX> half
+      // is informational only: the enforced limit is always the CURRENT
+      // `maxHops` setting, never the number baked into an old marker. An
+      // agent that echoes the marker back in its own output can only
+      // inflate the count (fail more restrictively) — that direction is
+      // safe and not defended against.
+      const currentHop = scanHighestHop(historyMessages);
+      const newHop = currentHop + 1;
+      if (newHop > maxHops) {
+        throw new Error(
+          `Refusing session_handoff: this session is already ${currentHop} handoff hop(s) deep ` +
+            `and handoff.maxHops is ${maxHops}. Raise handoff.maxHops in ` +
+            ".opencode/session-manager.jsonc (or the global ~/.config/opencode/session-manager.jsonc) " +
+            "if a longer chain is intentional."
+        );
+      }
+
+      // (e) model resolution — hard error on failure, nothing created yet.
       // Explicit args.model must already be "provider/model"; otherwise fall
-      // back to the calling session's newest assistant message.
+      // back to the calling session's newest assistant message, read from
+      // the history already fetched in (c) above (no second SDK call).
       let model: { providerID: string; modelID: string };
       if (args.model !== undefined) {
         const parsed = parseProviderModel(args.model);
@@ -449,7 +506,7 @@ const session_handoff = tool({
         }
         model = parsed;
       } else {
-        const resolved = await resolveCallerModelFromHistory(sessionClient, context.sessionID);
+        const resolved = extractModelFromMessages(historyMessages);
         if (!resolved) {
           throw new Error(
             "Could not resolve the calling session's current model: no assistant message was " +
@@ -461,7 +518,7 @@ const session_handoff = tool({
       }
       const modelString = `${model.providerID}/${model.modelID}`;
 
-      // (c) baseBranch resolution — unchanged. An explicit branch must
+      // (f) baseBranch resolution — unchanged. An explicit branch must
       // already exist (validated, never created/switched); omitted means
       // "whatever the project's main worktree currently has checked out".
       // Both git helpers are read-only and never throw — see runtime/git.ts.
@@ -488,12 +545,16 @@ const session_handoff = tool({
         }
       }
 
+      // The caller's prompt text stays byte-verbatim; only these two
+      // suffixes are added, in this order: the optional base-branch line,
+      // then the hop marker (d) reads back on the next handoff in this
+      // chain, always last so it's easy to find.
       const sentPrompt =
-        resolvedBaseBranch !== null
-          ? `${args.prompt}\n\nBase branch: ${resolvedBaseBranch}`
-          : args.prompt;
+        args.prompt +
+        (resolvedBaseBranch !== null ? `\n\nBase branch: ${resolvedBaseBranch}` : "") +
+        `\n\n[session-manager:hop=${newHop}/${maxHops}]`;
 
-      // (d) A brand-new, empty session scoped to the target project's
+      // (g) A brand-new, empty session scoped to the target project's
       // directory. No `parentID` is sent: OpenCode nests a session under a
       // parent when one is given, but never copies its messages, so "no fork
       // of context" here simply means never using `session.fork` (copies
@@ -513,7 +574,7 @@ const session_handoff = tool({
 
       const sessionId = result.data.id;
 
-      // (e) Send the prompt in the new session, on the resolved model.
+      // (h) Send the prompt in the new session, on the resolved model.
       // `session.promptAsync()` (POST /session/{id}/prompt_async) is
       // documented as returning immediately ("start if needed and return
       // immediately", sdk.gen.d.ts:180-182) and its 204 response carries no
@@ -564,6 +625,8 @@ const session_handoff = tool({
           title: args.title,
           model: modelString,
           baseBranch: resolvedBaseBranch,
+          hop: newHop,
+          maxHops,
           ...(scope.projectId !== null ? { projectId: scope.projectId } : {}),
           // Nothing to fail closed on here (handoff reads no existing session,
           // and without an explicit projectId it creates in the CURRENT
@@ -1039,9 +1102,13 @@ const session_read_transcript = tool({
  *   messages<ThrowOnError extends boolean = false>(options: Options<SessionMessagesData, ThrowOnError>):
  *     RequestResult<SessionMessagesResponses, SessionMessagesErrors, ThrowOnError, "fields">
  *   type SessionMessagesData = { path: { id: string }; query?: { directory?: string; limit?: number } }
- *   type SessionMessagesResponses = { 200: Array<{ info: Message; parts: Array<Part> }> }
+ *   type SessionMessagesResponses = { 200: Array<{ info: Message; parts: Array<Part> }> }  // types.gen.d.ts:2234-2242
  *   // `Message = UserMessage | AssistantMessage`; only `AssistantMessage` carries
  *   // `role: "assistant"`, `providerID: string`, `modelID: string` (types.gen.d.ts:98-110).
+ *   // `Part` is a union (types.gen.d.ts:345-...); only `TextPart` matters here:
+ *   // `type TextPart = { id, sessionID, messageID, type: "text", text: string, ... }`
+ *   // (types.gen.d.ts:142-157) — the hop-marker scan reads `parts[].type === "text"` /
+ *   // `parts[].text`, ignoring every other part type (reasoning, file, tool, ...).
  *   promptAsync<ThrowOnError extends boolean = false>(options: Options<SessionPromptAsyncData, ThrowOnError>):
  *     RequestResult<SessionPromptAsyncResponses, SessionPromptAsyncErrors, ThrowOnError, "fields">
  *   type SessionPromptAsyncData = { path: { id: string }; body?: { model?: { providerID: string; modelID: string };
@@ -1071,7 +1138,10 @@ interface SessionClient {
       error?: unknown;
     }>;
     messages: (options: { path: { id: string } }) => Promise<{
-      data?: Array<{ info: { role?: string; providerID?: string; modelID?: string } }>;
+      data?: Array<{
+        info: { role?: string; providerID?: string; modelID?: string };
+        parts?: Array<{ type?: string; text?: string }>;
+      }>;
       error?: unknown;
     }>;
     promptAsync: (options: {
@@ -1109,39 +1179,24 @@ function parseProviderModel(value: string): { providerID: string; modelID: strin
   return { providerID: value.slice(0, slash), modelID: value.slice(slash + 1) };
 }
 
+/** A single message from `SessionClient.session.messages`'s response array. */
+type SessionHistoryMessage = {
+  info: { role?: string; providerID?: string; modelID?: string };
+  parts?: Array<{ type?: string; text?: string }>;
+};
+
 /**
- * Resolve the CALLING session's current model by reading its message
- * history and scanning backwards for the newest assistant message's
+ * Extract the CALLING session's current model out of its already-fetched
+ * message history by scanning backwards for the newest assistant message's
  * `providerID`/`modelID` (mirrors `opencode-git-worktree`'s
  * `resolveCallerAgentAndModel`, minus the agent half — see
- * docs/TOOL_SPEC.md#tool-3-session_handoff). Returns `null` on any failure
- * (SDK error, no assistant message, or missing fields on the newest one) so
+ * docs/TOOL_SPEC.md#tool-3-session_handoff). Returns `null` when no assistant
+ * message is found, or the newest one is missing those fields, so
  * `session_handoff` can hard-error instead of silently defaulting.
  */
-async function resolveCallerModelFromHistory(
-  client: SessionClient,
-  sessionId: string
-): Promise<{ providerID: string; modelID: string } | null> {
-  let response;
-  try {
-    response = await client.session.messages({ path: { id: sessionId } });
-  } catch (error) {
-    logWarn("session_handoff: failed to read calling session's message history for model resolution", {
-      sessionId,
-      detail: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
-
-  if (response?.error !== undefined && response.error !== null) {
-    logWarn("session_handoff: SDK rejected message history lookup for model resolution", {
-      sessionId,
-      detail: describeSdkError(response.error),
-    });
-    return null;
-  }
-
-  const messages = response?.data ?? [];
+function extractModelFromMessages(
+  messages: SessionHistoryMessage[]
+): { providerID: string; modelID: string } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const info = messages[i]?.info;
     if (info?.role !== "assistant") continue;
@@ -1151,6 +1206,32 @@ async function resolveCallerModelFromHistory(
     return null;
   }
   return null;
+}
+
+/** Matches the hop marker `session_handoff` appends to every sent prompt. */
+const HOP_MARKER_PATTERN = /\[session-manager:hop=(\d+)\/(\d+)\]/g;
+
+/**
+ * Scan every text part of every message in an already-fetched history for
+ * the `[session-manager:hop=<N>/<MAX>]` marker, returning the MAXIMUM `<N>`
+ * found (0 when no marker is present). `<MAX>` is not read here — the caller
+ * always enforces its own, current `maxHops` setting instead of whatever was
+ * baked into an old marker.
+ */
+function scanHighestHop(messages: SessionHistoryMessage[]): number {
+  let highest = 0;
+  for (const message of messages) {
+    for (const part of message.parts ?? []) {
+      if (part.type !== "text" || typeof part.text !== "string") continue;
+      for (const match of part.text.matchAll(HOP_MARKER_PATTERN)) {
+        const value = Number(match[1]);
+        if (value > highest) {
+          highest = value;
+        }
+      }
+    }
+  }
+  return highest;
 }
 
 /** The current project's directory, used to scope `session.create` (D2 project-local). */

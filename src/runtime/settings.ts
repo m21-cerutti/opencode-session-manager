@@ -75,12 +75,17 @@ const exportObjectSchema = z.object({
   directory: z.string().default(".opencode/exports"),
 });
 
+const handoffObjectSchema = z.object({
+  maxHops: z.number().int().min(0).default(3),
+});
+
 const sessionManagerSettingsSchema = z.object({
   crossProject: crossProjectObjectSchema.default(() => ({
     enabled: false,
     tools: { ...DEFAULT_TOOL_FLAGS },
   })),
   export: exportObjectSchema.default(() => ({ directory: ".opencode/exports" })),
+  handoff: handoffObjectSchema.default(() => ({ maxHops: 3 })),
 });
 
 export type SessionManagerSettings = z.infer<typeof sessionManagerSettingsSchema>;
@@ -93,6 +98,7 @@ const TOP_LEVEL_KEYS = [...Object.keys(sessionManagerSettingsSchema.shape), "log
 const CROSS_PROJECT_KEYS = Object.keys(crossProjectObjectSchema.shape);
 const TOOLS_KEYS = Object.keys(toolsObjectSchema.shape);
 const EXPORT_KEYS = Object.keys(exportObjectSchema.shape);
+const HANDOFF_KEYS = Object.keys(handoffObjectSchema.shape);
 
 const settingsCache = new Map<string, SessionManagerSettings>();
 
@@ -281,6 +287,32 @@ function mergeExport(
   return merged;
 }
 
+function mergeHandoff(
+  globalRaw: Record<string, unknown>,
+  projectRaw: Record<string, unknown>,
+  globalPath: string,
+  projectPath: string
+): Record<string, unknown> {
+  const globalHandoff = extractObject(globalRaw, "handoff");
+  const projectHandoff = extractObject(projectRaw, "handoff");
+
+  if (globalHandoff) {
+    warnUnknownKeys(globalHandoff, HANDOFF_KEYS, globalPath, "handoff");
+  }
+  if (projectHandoff) {
+    warnUnknownKeys(projectHandoff, HANDOFF_KEYS, projectPath, "handoff");
+  }
+
+  const merged: Record<string, unknown> = {};
+  if (typeof projectHandoff?.maxHops === "number") {
+    merged.maxHops = projectHandoff.maxHops;
+  } else if (typeof globalHandoff?.maxHops === "number") {
+    merged.maxHops = globalHandoff.maxHops;
+  }
+
+  return merged;
+}
+
 /**
  * Load session-manager settings for a project directory: global config,
  * project config, merged (project wins per key), validated against the zod
@@ -305,6 +337,7 @@ export function loadSettings(directory: string): SessionManagerSettings {
   const merged = {
     crossProject: mergeCrossProject(globalRaw, projectRaw, globalPath, projectPath),
     export: mergeExport(globalRaw, projectRaw, globalPath, projectPath),
+    handoff: mergeHandoff(globalRaw, projectRaw, globalPath, projectPath),
   };
 
   let settings: SessionManagerSettings;
