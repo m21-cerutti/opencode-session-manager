@@ -9,13 +9,137 @@ While the major version is `0`, breaking changes ship in **minor** releases.
 
 ---
 
+## [0.3.0] - 2026-09-29
+
+Three commits (`ff92212`, `7197018`, `f6a6b8e`). This release adds date-range
+filtering to `session_list` and `session_search`, and caps the depth of
+`session_handoff` chains. The cap changes `session_handoff`'s behaviour — read
+[BREAKING CHANGES](#breaking-changes) before upgrading.
+
+### Added
+
+- **Date-range filtering on `session_list` and `session_search`** (`ff92212`):
+  four new optional arguments on each — `createdAfter`, `createdBefore`
+  (filtering `session.time_created`) and `updatedAfter`, `updatedBefore`
+  (filtering `session.time_updated`). Purely additive; omitting them keeps the
+  previous behaviour exactly.
+  - Bounds are **inclusive** (`>=` / `<=`): a session whose timestamp equals
+    the bound is returned.
+  - Values are **ISO 8601** — `"2026-09-01"`, `"2026-09-01T10:00:00Z"`,
+    `"2026-09-01T10:00:00+02:00"`. A value with **no timezone designator is
+    read as UTC**, so the same argument selects the same sessions on every
+    host. Anything outside strict ISO 8601 — notably a space instead of the
+    `T` separator (`"2026-09-01 10:00:00"`), `"2026/09/01"` and `"Sep 1 2026"`,
+    all of which `Date.parse` would have read as **local** time — is rejected
+    with `Invalid <arg> "<value>": expected an ISO 8601 date or date-time
+    string …`, raised before any query runs.
+  - An **out-of-range calendar date** (e.g. `"2026-02-30"`, `"2026-04-31"`) is
+    rejected the same way instead of being silently rolled into the next month
+    (`7197018`): `Date.parse` resolves `"2026-02-30"` to `2026-03-02`, so the
+    `YYYY-MM-DD` the caller wrote must survive a UTC-midnight round trip. The
+    check reads the calendar date **as written**, never the full instant, so an
+    explicit offset that legitimately lands on a different UTC day
+    (`"2026-02-15T01:00:00+02:00"` = `2026-02-14T23:00:00Z`) is still accepted.
+  - An **inverted** range (`createdAfter` later than `createdBefore`) is not an
+    error: it returns an empty result.
+  - The bounds `AND` onto the existing project scope, `archived` filter and
+    pagination. `session_list`'s `total` / `truncated` describe the
+    **date-filtered** count, and a date window can never widen the project
+    scope. Both `session_search` paths (`LIKE` and regex) honour them.
+  - New exported helper `parseDateBoundary()` in `src/runtime/db.ts`.
+    Tests: `tests/tools/date-filters.test.ts`.
+  - **Message-author (`role`) filtering was dropped deliberately** and is not
+    part of this change. `session_list`'s tool description, which still
+    advertised a `role` filter that never existed, was corrected.
+- **`handoff.maxHops` — a hop cap on `session_handoff`** (`f6a6b8e`).
+  `session_handoff` creates a session *and* sends its prompt, so the handed-off
+  session inherits the same tools and the same config and can hand off again.
+  Unbounded, that is a billable fan-out; a critical review rated it HIGH. The
+  chain is now capped.
+  - New setting `handoff.maxHops` in `session-manager.jsonc` (global and
+    project, project wins). A non-negative integer, **default 3**. `0` disables
+    `session_handoff` outright. The **calling** project's value is the one
+    enforced, even on a cross-project handoff.
+  - Depth is carried by a marker appended to every sent prompt,
+    `[session-manager:hop=<N>/<MAX>]`, and read back out of the calling
+    session's message history: every `type: "text"` part is scanned and the
+    **highest** `<N>` wins (no marker means depth 0). The `<MAX>` half is
+    **informational only** — the enforced limit is always the *current* setting,
+    so lowering it tightens chains that already exist.
+  - Response gained **`hop`** and **`maxHops`**; every pre-existing key is
+    unchanged.
+  - Order of operations: (a) project scope, (b) cap lookup and the `maxHops: 0`
+    early exit, (c) the single history read, (d) hop check, (e) model, (f)
+    `baseBranch`, (g) `session.create`, (h) `session.promptAsync`. A denied
+    scope, an unknown `projectId` and `maxHops: 0` all refuse **before** any
+    history is read.
+  - Four new error strings, all of them refusing before anything is created:
+    `Refusing session_handoff: handoff is disabled because handoff.maxHops is 0
+    in session-manager.jsonc.`, `Refusing session_handoff: this session is
+    already <N> handoff hop(s) deep and handoff.maxHops is <MAX>. …`,
+    `Refusing session_handoff: could not read this session's message history to
+    determine the handoff depth: <detail>` and `Refusing session_handoff:
+    OpenCode rejected the message-history lookup needed to determine the handoff
+    depth: <detail>`.
+  - Fail-closed on bad config: a malformed `session-manager.jsonc`, a negative or
+    fractional `maxHops`, or a non-numeric one all fall back to the **default of
+    3** — never to "no cap".
+  - **Known weakness, tracked as `HANDOFF-HOPS` in `TODO.md`:** the marker travels
+    inside the conversation. An agent that echoes it inflates the count (fails
+    more restrictively — the safe direction, deliberately not defended against);
+    an agent that rewrites or summarises the prompt can lose it. The follow-up
+    moves depth out of band and restores a byte-verbatim `sentPrompt`. The cap
+    also bounds **depth, not breadth**: a caller that ignores
+    `instruction: "STOP NOW"` and hands off twice produces two siblings, both at
+    hop 1.
+
+### Changed
+
+- **Test suite** now 537 vitest tests over 14 files (`pnpm test:vitest`,
+  verified 2026-09-29), up from 332 at `fb0b96f`. The jumps are
+  `tests/tools/date-filters.test.ts` (109 cases, `ff92212`, +16 at `7197018`)
+  and the hop-cap coverage in `tests/tools/session-handoff.test.ts` (62 → 120)
+  and `tests/runtime/settings.test.ts` (29 → 51).
+
+### BREAKING CHANGES
+
+#### 1. `sentPrompt` ends with a hop marker (`f6a6b8e`)
+
+- **Was:** `sentPrompt` was the caller's `prompt` plus, optionally, a single
+  `\n\nBase branch: <branch>` line. Nothing else.
+- **Now:** `\n\n[session-manager:hop=<N>/<MAX>]` is always appended last.
+- **You must:** stop comparing `sentPrompt` byte for byte against your own
+  `prompt`. The `prompt` itself is still reproduced verbatim and `sentPrompt`
+  still *starts* with it, so a prefix check keeps working.
+
+#### 2. A chain deeper than `handoff.maxHops` is refused (`f6a6b8e`)
+
+- **Was:** `session_handoff` always ran, however deep the chain already was.
+- **Now:** the fourth hop of a chain is refused by default (`maxHops: 3`), and
+  `maxHops: 0` disables the tool outright. The refusal names the measured depth
+  and the setting to raise.
+- **You must:** raise `handoff.maxHops` in `session-manager.jsonc` if a longer
+  chain is intentional. Nothing is created when the cap refuses.
+
+#### 3. A failed history lookup is now fatal even with an explicit `model` (`f6a6b8e`)
+
+- **Was:** passing `model` skipped the `client.session.messages()` call
+  entirely, so an SDK failure there could not affect the handoff.
+- **Now:** the call happens **exactly once per handoff, always** — the hop scan
+  needs it — and a thrown or rejected lookup is a hard error in both cases,
+  because without the history the depth is unknown.
+- **You must:** expect `session_handoff` to fail when the message history is
+  unreachable, even on a call that previously only needed `session.create`.
+
+---
+
 ## [0.2.0] - 2026-09-28
 
 Seven commits (`7cc4809` … `5fc68ad`). This release adds project scoping, a
 settings file, persisted exports and transcript pagination, and it rewrites
 `session_handoff` from a draft generator into a dispatcher that actually sends
 the prompt. Five of the seven commits change existing behaviour — read
-[BREAKING CHANGES](#breaking-changes) before upgrading.
+[BREAKING CHANGES](#breaking-changes-1) before upgrading.
 
 ### Added
 
@@ -64,85 +188,9 @@ the prompt. Five of the seven commits change existing behaviour — read
 - **`unscoped: true` response marker** (`d0de215`) on `session_list`,
   `session_search` and `session_handoff`, stamped when the current project
   could not be resolved from the working directory.
-- **Date-range filtering on `session_list` and `session_search`**: four new
-  optional arguments on each — `createdAfter`, `createdBefore` (filtering
-  `session.time_created`) and `updatedAfter`, `updatedBefore` (filtering
-  `session.time_updated`). Purely additive; omitting them keeps the previous
-  behaviour exactly.
-  - Bounds are **inclusive** (`>=` / `<=`): a session whose timestamp equals
-    the bound is returned.
-  - Values are **ISO 8601** — `"2026-09-01"`, `"2026-09-01T10:00:00Z"`,
-    `"2026-09-01T10:00:00+02:00"`. A value with **no timezone designator is
-    read as UTC**, so the same argument selects the same sessions on every
-    host. Anything outside strict ISO 8601 — notably a space instead of the
-    `T` separator (`"2026-09-01 10:00:00"`), `"2026/09/01"` and `"Sep 1 2026"`,
-    all of which `Date.parse` would have read as **local** time — is rejected
-    with `Invalid <arg> "<value>": expected an ISO 8601 date or date-time
-    string …`, raised before any query runs. An out-of-range calendar date
-    (e.g. `"2026-02-30"`, `"2026-04-31"`) is rejected the same way instead of
-    being silently rolled into the next month.
-  - An **inverted** range (`createdAfter` later than `createdBefore`) is not an
-    error: it returns an empty result.
-  - The bounds `AND` onto the existing project scope, `archived` filter and
-    pagination. `session_list`'s `total` / `truncated` describe the
-    **date-filtered** count, and a date window can never widen the project
-    scope. Both `session_search` paths (`LIKE` and regex) honour them.
-  - New exported helper `parseDateBoundary()` in `src/runtime/db.ts`.
-    Tests: `tests/tools/date-filters.test.ts`.
-  - **Message-author (`role`) filtering was dropped deliberately** and is not
-    part of this change. `session_list`'s tool description, which still
-    advertised a `role` filter that never existed, was corrected.
 - **ADR-0004 — cross-project permission model**
   (`docs/adr/0004_cross_project_permission_model.md`, `74095c6`, extended in
   `d0de215`).
-- **`handoff.maxHops` — a HOP CAP on `session_handoff` (Phase 11a).**
-  `session_handoff` creates a session *and* sends its prompt, so the handed-off
-  session inherits the same tools and the same config and can hand off again.
-  Unbounded, that is a billable fan-out; a critical review rated it HIGH. The
-  chain is now capped.
-  - New setting `handoff.maxHops` in `session-manager.jsonc` (global and
-    project, project wins). A non-negative integer, **default 3**. `0` disables
-    `session_handoff` outright. The **calling** project's value is the one
-    enforced, even on a cross-project handoff.
-  - Depth is carried by a marker appended to every sent prompt,
-    `[session-manager:hop=<N>/<MAX>]`, and read back out of the calling
-    session's message history: every `type: "text"` part is scanned and the
-    **highest** `<N>` wins (no marker means depth 0). The `<MAX>` half is
-    **informational only** — the enforced limit is always the *current* setting,
-    so lowering it tightens chains that already exist.
-  - **`sentPrompt` now ends with that marker.** Visible contract change for
-    anyone who compared `sentPrompt` byte for byte: the order is `prompt`, then
-    the optional `\n\nBase branch: <branch>` line, then
-    `\n\n[session-manager:hop=<N>/<MAX>]`, always last. The caller's `prompt`
-    itself is still reproduced byte for byte and `sentPrompt` still starts with
-    it.
-  - Response gained **`hop`** and **`maxHops`**; every pre-existing key is
-    unchanged.
-  - `session.messages` is now called **exactly once per handoff, always** — the
-    hop scan needs it even when `model` was passed — and a failed or rejected
-    lookup is now a **hard error in both cases**, because without the history the
-    depth is unknown. Previously an explicit `model` skipped the call entirely.
-  - Order of operations: (a) project scope, (b) cap lookup and the `maxHops: 0`
-    early exit, (c) the single history read, (d) hop check, (e) model, (f)
-    `baseBranch`, (g) `session.create`, (h) `session.promptAsync`. A denied
-    scope, an unknown `projectId` and `maxHops: 0` all refuse **before** any
-    history is read.
-  - Four new error strings, all of them refusing before anything is created:
-    `Refusing session_handoff: handoff is disabled because handoff.maxHops is 0
-    in session-manager.jsonc.`, `Refusing session_handoff: this session is
-    already <N> handoff hop(s) deep and handoff.maxHops is <MAX>. …`,
-    `Refusing session_handoff: could not read this session's message history to
-    determine the handoff depth: <detail>` and `Refusing session_handoff:
-    OpenCode rejected the message-history lookup needed to determine the handoff
-    depth: <detail>`.
-  - Fail-closed on bad config: a malformed `session-manager.jsonc`, a negative or
-    fractional `maxHops`, or a non-numeric one all fall back to the **default of
-    3** — never to "no cap".
-  - **Known weakness, tracked as `HANDOFF-HOPS` in `TODO.md`:** the marker travels
-    inside the conversation. An agent that echoes it inflates the count (fails
-    more restrictively — the safe direction, deliberately not defended against);
-    an agent that rewrites or summarises the prompt can lose it. The follow-up
-    moves depth out of band and restores a byte-verbatim `sentPrompt`.
 
 ### Changed
 
@@ -178,10 +226,8 @@ the prompt. Five of the seven commits change existing behaviour — read
   count is standardised to 11 everywhere, and the README lost a fictional
   architecture tree, a stale hello-world block and a false "auto-export on
   idle" claim (moved to `IDEA.md` as a future direction).
-- **Test suite** now 441 vitest tests over 14 files (`pnpm test:vitest`,
-  verified 2026-09-29), up from 302 at `d0de215` and 332 at `5fc68ad`. The
-  latest jump is `tests/tools/date-filters.test.ts` (109 cases) covering the
-  new date-range arguments.
+- **Test suite** now 332 vitest tests over 13 files (`pnpm test:vitest`), up
+  from 302 at `d0de215`.
 
 ### Fixed
 
@@ -197,7 +243,7 @@ the prompt. Five of the seven commits change existing behaviour — read
 - **A failed model resolution leaves no stray session** (`5fc68ad`). The model
   is resolved and validated **before** `session.create` is called.
 - **The unscoped fallback was fail-open** (`d0de215`, review finding H1) — see
-  [BREAKING CHANGES](#breaking-changes) below.
+  [BREAKING CHANGES](#breaking-changes-1) below.
 
 ### BREAKING CHANGES
 
@@ -327,5 +373,6 @@ Initial implementation. Never published to npm; this is the state of `main` at
   ADR-0003 (development plugin wiring).
 - vitest suite (`07466e3`, `fb8cf7c`) and the Electron/Node load probe.
 
-[0.2.0]: https://github.com/m21-cerutti/opencode-session-manager/compare/cd8a928...5fc68ad
+[0.3.0]: https://github.com/m21-cerutti/opencode-session-manager/compare/fb0b96f...f6a6b8e
+[0.2.0]: https://github.com/m21-cerutti/opencode-session-manager/compare/cd8a928...fb0b96f
 [0.1.0]: https://github.com/m21-cerutti/opencode-session-manager/commits/cd8a928
