@@ -412,6 +412,12 @@ const session_handoff = tool({
         "The model the new session should run on, as provider/model (defaults to the model " +
           "the calling session is using)"
       ),
+    agent: tool.schema
+      .string()
+      .optional()
+      .describe(
+        "The agent the new session should run as (defaults to the agent the calling session is using)"
+      ),
     baseBranch: tool.schema
       .string()
       .optional()
@@ -539,6 +545,67 @@ const session_handoff = tool({
       }
       const modelString = `${model.providerID}/${model.modelID}`;
 
+      // (e2) agent resolution — hard error on failure, nothing created yet.
+      // Explicit args.agent wins; otherwise inherit the calling session's
+      // agent from `context.agent`. An explicit but empty/whitespace-only
+      // value is invalid (never silently falls back to the caller's agent).
+      let agent: string;
+      if (args.agent !== undefined) {
+        agent = args.agent.trim();
+        if (agent === "") {
+          throw new Error(`Invalid agent "${args.agent}": expected a non-empty agent name`);
+        }
+      } else {
+        agent = typeof context.agent === "string" ? context.agent.trim() : "";
+        if (agent === "") {
+          throw new Error(
+            "Could not resolve the calling session's current agent. " +
+              'Pass agent: "<name>" explicitly.'
+          );
+        }
+      }
+
+      // Validate against the target project's agent list (the instance the new
+      // session will live in). Best-effort: if the client has no `app.agents`,
+      // or the lookup fails/returns an unusable shape, validation is skipped
+      // (fail open, with a warning) rather than blocking the handoff. Only a
+      // successfully fetched list that lacks `agent` is a hard error.
+      if (sessionClient.app?.agents) {
+        let agentList: Array<{ name: string }> | null = null;
+        let agentListProblem: string | null = null;
+        try {
+          const agentsResponse = await sessionClient.app.agents({
+            query: { directory: targetDirectory },
+          });
+          if (agentsResponse?.error !== undefined && agentsResponse.error !== null) {
+            agentListProblem = describeSdkError(agentsResponse.error);
+          } else if (!Array.isArray(agentsResponse?.data)) {
+            agentListProblem = "response carried no agent list";
+          } else {
+            agentList = agentsResponse.data;
+          }
+        } catch (error) {
+          agentListProblem = error instanceof Error ? error.message : String(error);
+        }
+
+        if (agentList === null) {
+          logWarn("session_handoff: agent list unavailable, skipping agent validation", {
+            agent,
+            directory: targetDirectory,
+            detail: agentListProblem,
+          });
+        } else if (!agentList.some((entry) => entry?.name === agent)) {
+          const names = agentList
+            .map((entry) => entry?.name)
+            .filter((name): name is string => typeof name === "string");
+          throw new Error(`Unknown agent "${agent}". Available agents: ${names.join(", ")}`);
+        }
+      } else {
+        logDebug("session_handoff: client has no app.agents, skipping agent validation", {
+          agent,
+        });
+      }
+
       // (f) baseBranch resolution — unchanged. An explicit branch must
       // already exist (validated, never created/switched); omitted means
       // "whatever the project's main worktree currently has checked out".
@@ -595,7 +662,7 @@ const session_handoff = tool({
 
       const sessionId = result.data.id;
 
-      // (h) Send the prompt in the new session, on the resolved model.
+      // (h) Send the prompt in the new session, on the resolved model and agent.
       // `session.promptAsync()` (POST /session/{id}/prompt_async) is
       // documented as returning immediately ("start if needed and return
       // immediately", sdk.gen.d.ts:180-182) and its 204 response carries no
@@ -604,7 +671,10 @@ const session_handoff = tool({
       // `AssistantMessage` and would block this tool call for as long as the
       // new session's turn takes. `promptAsync`'s body accepts the same
       // `model: { providerID, modelID }` field as `prompt`
-      // (types.gen.d.ts:2332-2335), so it is a drop-in swap here.
+      // (types.gen.d.ts:2332-2335), so it is a drop-in swap here. The same
+      // body also takes `agent?: string` (types.gen.d.ts:2336), which we always
+      // send: the new session runs as the resolved agent (the caller's by
+      // default), not OpenCode's default agent.
       //
       // `query.directory` MUST repeat the one `session.create` used
       // (`SessionPromptAsyncData.query.directory`, types.gen.d.ts:2349-2352):
@@ -617,6 +687,7 @@ const session_handoff = tool({
           path: { id: sessionId },
           body: {
             model: { providerID: model.providerID, modelID: model.modelID },
+            agent,
             parts: [{ type: "text", text: sentPrompt }],
           },
           query: { directory: targetDirectory },
@@ -645,6 +716,7 @@ const session_handoff = tool({
           sentPrompt,
           title: args.title,
           model: modelString,
+          agent,
           baseBranch: resolvedBaseBranch,
           hop: newHop,
           maxHops,
@@ -1147,7 +1219,7 @@ const session_read_transcript = tool({
  *   promptAsync<ThrowOnError extends boolean = false>(options: Options<SessionPromptAsyncData, ThrowOnError>):
  *     RequestResult<SessionPromptAsyncResponses, SessionPromptAsyncErrors, ThrowOnError, "fields">
  *   type SessionPromptAsyncData = { path: { id: string }; body?: { model?: { providerID: string; modelID: string };
- *     parts: Array<TextPartInput | ...> }; query?: { directory?: string } }
+ *     agent?: string; parts: Array<TextPartInput | ...> }; query?: { directory?: string } }
  *     // url: "/session/{id}/prompt_async" (types.gen.d.ts:2329-2353)
  *   type SessionPromptAsyncResponses = { 204: void }  // "Prompt accepted" — no data payload (types.gen.d.ts:2366-2371)
  *   // Chosen over the sibling `prompt` (POST /session/{id}/message): sdk.gen.d.ts's own doc comment for
@@ -1183,11 +1255,21 @@ interface SessionClient {
       path: { id: string };
       body: {
         model?: { providerID: string; modelID: string };
+        agent?: string;
         parts: Array<{ type: "text"; text: string }>;
       };
       query?: { directory?: string };
     }) => Promise<{
       data?: void;
+      error?: unknown;
+    }>;
+  };
+  // `client.app.agents()` (GET /agent): lists the agents configured for the
+  // instance selected by `query.directory`. Optional: only used by
+  // `session_handoff` to validate `agent`, and skipped when absent.
+  app?: {
+    agents: (options?: { query?: { directory?: string } }) => Promise<{
+      data?: Array<{ name: string }>;
       error?: unknown;
     }>;
   };
@@ -1224,8 +1306,8 @@ type SessionHistoryMessage = {
  * Extract the CALLING session's current model out of its already-fetched
  * message history by scanning backwards for the newest assistant message's
  * `providerID`/`modelID` (mirrors `opencode-git-worktree`'s
- * `resolveCallerAgentAndModel`, minus the agent half — see
- * docs/TOOL_SPEC.md#tool-3-session_handoff). Returns `null` when no assistant
+ * `resolveCallerAgentAndModel`; the agent half comes from `ToolContext.agent`
+ * instead — see docs/adr/0005). Returns `null` when no assistant
  * message is found, or the newest one is missing those fields, so
  * `session_handoff` can hard-error instead of silently defaulting.
  */
