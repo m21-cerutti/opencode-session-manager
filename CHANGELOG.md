@@ -97,10 +97,21 @@ defects were live. Two of the fixes change observable behaviour, so read
     cross-project call never plants a file in a worktree the caller may not
     control — and `session_list` reads the same way, so visibility matches.
   - The log level and log file now come from the **calling** project's
-    `session-manager.jsonc`, re-resolved in the shared `withLogging` wrapper
-    and memoised per directory. Environment variables still win over file
-    config. The one exception is the `plugin initialised` line emitted before
-    any tool call, which uses the default level plus environment only.
+     `session-manager.jsonc`, re-resolved in the shared `withLogging` wrapper
+     and memoised per directory. Environment variables still win over file
+     config. The one exception is the `plugin initialised` line emitted before
+     any tool call, which uses the default level plus environment only.
+
+### Added
+
+- **`session_handoff` gains optional `agent` argument** (commits 037e1f0, ba9d0ef).
+  The new session inherits the calling session's agent by default, just like
+  `model`. An explicit `agent` argument overrides the default. The resolved agent
+  is validated against the target project's agent list before `session.create` is
+  called, so a rejected agent leaves no orphan session. Validation is best-effort:
+  if the client has no `app.agents` endpoint or the lookup fails, validation is
+  skipped with a warning log (fail open). The agent is sent as `body.agent` on
+  `session.promptAsync` and echoed in the tool's response.
 
 ### Changed
 

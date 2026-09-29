@@ -411,6 +411,7 @@ plugin-owned index file, or `parentID` plus a `session.parent_id` walk) and give
 | `title`      | `string`    | —       | **Required.** Title of the created session. Passed as `session.create`'s `body.title`; never derived from `prompt`.                                   |
 | `prompt`     | `string`    | —       | **Required.** The text that is sent, used **verbatim** — see below.                                                                                  |
 | `model`      | `string?`   | the calling session's current model | The model the new session runs on, as `"provider/model"`. Split on the **first** `/`, both halves must be non-empty — see below. |
+| `agent`      | `string?`   | the calling session's current agent | The agent the new session runs as. A non-empty agent name; validated against the target project's agent list before the session is created — see below. |
 | `baseBranch` | `string?`   | the main worktree's current branch | A branch that must **already exist** locally. Validated, never created and never checked out. A missing branch is a hard error. |
 | `projectId`  | `string?`   | current project | Project the NEW session is created in. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
 
@@ -437,8 +438,15 @@ failed or rejected lookup is therefore a hard error in **both** cases (Phase
 11a): without the history the handoff depth is unknown, and fork-bomb
 containment outranks the convenience of proceeding on an explicit model.
 
-Only the **model** is inherited. The `agent` is deliberately **not** passed to
-`session.promptAsync`, so the new session runs on the server's default agent.
+Both **model** and **agent** are inherited by default. The `agent` argument is
+optional and mirrors `model` exactly: when omitted it falls back to the calling
+session's agent, and an unresolvable agent is a hard error rather than a silent
+default. The resolved agent is validated against the target project's agent list
+before `session.create` is called, so a rejected agent leaves no orphan session.
+Validation is best-effort: if the client has no `app.agents` endpoint or the
+lookup fails, validation is skipped with a warning log and the handoff proceeds
+(fail open). Only a successfully fetched list that lacks the agent is a hard
+error. The agent is sent as `body.agent` on `session.promptAsync`.
 
 **The sent prompt is the prompt, verbatim — plus two appended suffixes.**
 
@@ -488,6 +496,7 @@ worktree, not a linked one.
   "sentPrompt": "Complete the authentication refactor in @src/auth/login.ts\n\nBase branch: main\n\n[session-manager:hop=1/3]",
   "title": "Auth refactor",           // echo of the `title` arg
   "model": "anthropic/claude-opus-5", // the resolved "provider/model" it was sent on
+  "agent": "executor-haiku",          // the resolved agent name it was sent as
   "baseBranch": "main",               // string, or null when none resolved
   "hop": 1,                           // this handoff's hop number (Phase 11a)
   "maxHops": 3,                       // the cap in force: handoff.maxHops
@@ -522,23 +531,32 @@ steps after it unexecuted:
    `newHop = currentHop + 1`; refused when `newHop > maxHops`. Nothing has been
    created or sent at this point, and git has not been touched.
 5. **(e) Model.** `model` is validated, or the caller's model is resolved from
-   the history fetched in (c), per the table above. An unresolvable model is a
-   hard error: nothing is created.
-6. **(f) `baseBranch`.** Resolved per the table above, against the **target**
-   directory. A hard error here creates nothing and sends nothing.
-7. **(g) `session.create({ body: { title }, query: { directory } })`** — a real,
-   brand-new, EMPTY session. No `parentID`; never `session.fork`, which would
-   copy this session's history.
-8. **(h) `session.promptAsync({ path: { id }, body: { model, parts: [{ type: "text", text: sentPrompt }] }, query: { directory } })`**
-   — sends the prompt, hop marker included. `POST /session/{id}/prompt_async`
-   answers `204` with no body and returns immediately, so this tool does not
-   block for the new session's turn. `query.directory` repeats the value used in
-   step (g): it is the same instance selector, so on a cross-project handoff a
-   missing directory would address the prompt at the wrong project. `agent` is
-   deliberately **not** sent — the new session runs on the server-default agent.
-9. If step (h) fails, the created session is reported and **not** deleted: the
-   error names its id and states the prompt was not sent. No success keys are
-   returned alongside it.
+    the history fetched in (c), per the table above. An unresolvable model is a
+    hard error: nothing is created.
+6. **(e2) Agent.** `agent` is trimmed and validated, or the caller's agent is
+    resolved from `ToolContext.agent`. An empty/whitespace-only explicit value is
+    a hard error. An unresolvable caller agent (when no `agent` arg is given) is a
+    hard error. The resolved agent is validated against the target project's agent
+    list via `client.app.agents({ query: { directory: targetDirectory } })` when
+    that endpoint is available; if the lookup fails or returns an unusable shape,
+    validation is skipped with a warning log (fail open). Only a successfully
+    fetched list that lacks the agent is a hard error. Nothing is created at this
+    point.
+7. **(f) `baseBranch`.** Resolved per the table above, against the **target**
+    directory. A hard error here creates nothing and sends nothing.
+8. **(g) `session.create({ body: { title }, query: { directory } })`** — a real,
+    brand-new, EMPTY session. No `parentID`; never `session.fork`, which would
+    copy this session's history.
+9. **(h) `session.promptAsync({ path: { id }, body: { model, agent, parts: [{ type: "text", text: sentPrompt }] }, query: { directory } })`**
+     — sends the prompt, hop marker included. `POST /session/{id}/prompt_async`
+     answers `204` with no body and returns immediately, so this tool does not
+     block for the new session's turn. `query.directory` repeats the value used in
+     step (g): it is the same instance selector, so on a cross-project handoff a
+     missing directory would address the prompt at the wrong project. Both `model`
+     and `agent` are sent: the new session runs on the resolved model and agent.
+10. If step (h) fails, the created session is reported and **not** deleted: the
+    error names its id and states the prompt was not sent. No success keys are
+    returned alongside it.
 
 **Status:** implemented (Phase 4a, prompt sending 4b, hop cap 11a). Covered by
 `tests/tools/session-handoff.test.ts` (schema, verbatim sent prompt, model
@@ -992,6 +1010,9 @@ messages:
 | `Cannot validate baseBranch "<branch>": <directory> is not a git repository, or git is not installed`            | `session_handoff` with a `baseBranch` in a non-repo directory, or without git |
 | `Invalid model "<value>": expected "provider/model" (e.g. "anthropic/claude-opus-5"), with a non-empty provider and model on either side of the first "/"` | `session_handoff` with a `model` that is not `provider/model` — nothing is created |
 | `Could not resolve the calling session's current model: no assistant message was found in this session's history (or its provider/model fields were missing). Pass model: "provider/model" explicitly (e.g. "anthropic/claude-opus-5").` | `session_handoff` without `model`, when the caller's model cannot be read — nothing is created |
+| `Invalid agent "<value>": expected a non-empty agent name` | `session_handoff` with an explicit `agent` that is empty or whitespace-only — nothing is created |
+| `Could not resolve the calling session's current agent. Pass agent: "<name>" explicitly.` | `session_handoff` without `agent`, when the caller's agent cannot be read from `ToolContext.agent` — nothing is created |
+| `Unknown agent "<name>". Available agents: <list>` | `session_handoff` with an agent (explicit or inherited) that is not in the target project's agent list — nothing is created. Validation is best-effort; this error only fires when the list was successfully fetched |
 | `Session <id> was created, but sending the prompt failed: <detail>`                                              | `session_handoff`'s `session.promptAsync` threw. The session exists and is **not** deleted |
 | `Session <id> was created, but the prompt was rejected by OpenCode: <detail>`                                    | `session_handoff`'s `session.promptAsync` answered with an error. The session exists and is **not** deleted |
 | `Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in session-manager.jsonc.`           | `handoff.maxHops` is `0` (Phase 11a). Raised in step (b), **before** any history is read — nothing is read, created or sent |
