@@ -9,12 +9,73 @@ While the major version is `0`, breaking changes ship in **minor** releases.
 
 ---
 
+## [Unreleased]
+
+`session_handoff` gains an optional `agent` argument, and the new session now
+runs as the calling session's agent instead of the server default. That changes
+behaviour for every caller and breaks subagent callers that omit `agent`, so read
+[BREAKING CHANGES](#breaking-changes) before upgrading. Design record:
+[ADR-0005](docs/adr/0005_handoff_agent_inheritance.md).
+
+### Added
+
+- **`session_handoff` gains an optional `agent` argument** (`037e1f0`, `ba9d0ef`,
+  `30b09f8`). It resolves like `model`: `agent` (trimmed) when given, otherwise
+  the calling session's own agent (`ToolContext.agent`). The resolved name is
+  validated against the **target** project's agent list
+  (`client.app.agents({ query: { directory } })`) **before** `session.create`,
+  so an agent the list rejects leaves no orphan session. Only a primary-capable,
+  visible agent is a valid target: a fetched entry with `mode !== "subagent"` and
+  `hidden !== true`, for inherited and explicit agents alike. The agent is sent
+  as `body.agent` on `session.promptAsync` and echoed as `agent` in the
+  response.
+  - The lookup **fails closed**: if it throws or answers an error, the handoff is
+    refused. Validation is skipped only when the client has no `app.agents` or
+    the response carries no agent list (debug or warning log); in those two
+    cases an unvalidated agent is sent and the no-orphan guarantee does not hold.
+  - Not verified against a live server: whether `promptAsync` reports an unknown
+    agent only through an asynchronous `session.error` event (open item in
+    ADR-0005).
+
+### BREAKING CHANGES
+
+#### 1. The handed-off session runs as the calling agent, not the server default
+
+- **Was:** the new session always ran on OpenCode's default agent; only the
+  model was inherited.
+- **Now:** it runs as `agent` when passed, otherwise as the calling session's
+  own agent.
+- **You must:** pass `agent` explicitly if you relied on the server default.
+
+#### 2. New hard errors, all raised before anything is created
+
+- **Was:** no agent was involved, so no agent error existed.
+- **Now:** `session_handoff` refuses with `{ error }` for an empty explicit
+  agent, an unresolvable caller agent, an agent missing from the target
+  project's list (`Unknown agent`), a subagent or hidden agent (`cannot be used
+  for a handoff`), and a failed agent lookup (`Could not verify agent`). Exact
+  strings: [docs/TOOL_SPEC.md](docs/TOOL_SPEC.md#tool-3-session_handoff).
+- **You must:** expect a handoff to fail while the agent endpoint is
+  unreachable, and treat the `Available agents` list in the error as the valid
+  choices. A cross-project handoff is checked against the **target** project's
+  agents.
+
+#### 3. Subagent callers must pass `agent`
+
+- **Was:** a handoff from an executor or researcher subagent worked with no
+  agent argument.
+- **Now:** omitting `agent` from a subagent (or hidden-agent) caller is a hard
+  error, because the inherited agent is not a valid target.
+- **You must:** pass a primary agent explicitly, e.g. `agent: "build"`.
+
+---
+
 ## [0.4.0] - 2026-09-29
 
 Bug fixes only — and every one of them was found by **real use of the shipped
 0.3.0 bundle**, not by the test suite: all 537 tests passed while all three
 defects were live. Two of the fixes change observable behaviour, so read
-[BREAKING CHANGES](#breaking-changes) before upgrading.
+[BREAKING CHANGES](#breaking-changes-1) before upgrading.
 
 ### Fixed
 
@@ -97,21 +158,10 @@ defects were live. Two of the fixes change observable behaviour, so read
     cross-project call never plants a file in a worktree the caller may not
     control — and `session_list` reads the same way, so visibility matches.
   - The log level and log file now come from the **calling** project's
-     `session-manager.jsonc`, re-resolved in the shared `withLogging` wrapper
-     and memoised per directory. Environment variables still win over file
-     config. The one exception is the `plugin initialised` line emitted before
-     any tool call, which uses the default level plus environment only.
-
-### Added
-
-- **`session_handoff` gains optional `agent` argument** (commits 037e1f0, ba9d0ef).
-  The new session inherits the calling session's agent by default, just like
-  `model`. An explicit `agent` argument overrides the default. The resolved agent
-  is validated against the target project's agent list before `session.create` is
-  called, so a rejected agent leaves no orphan session. Validation is best-effort:
-  if the client has no `app.agents` endpoint or the lookup fails, validation is
-  skipped with a warning log (fail open). The agent is sent as `body.agent` on
-  `session.promptAsync` and echoed in the tool's response.
+    `session-manager.jsonc`, re-resolved in the shared `withLogging` wrapper
+    and memoised per directory. Environment variables still win over file
+    config. The one exception is the `plugin initialised` line emitted before
+    any tool call, which uses the default level plus environment only.
 
 ### Changed
 
@@ -178,7 +228,7 @@ defects were live. Two of the fixes change observable behaviour, so read
 Three commits (`ff92212`, `7197018`, `f6a6b8e`). This release adds date-range
 filtering to `session_list` and `session_search`, and caps the depth of
 `session_handoff` chains. The cap changes `session_handoff`'s behaviour — read
-[BREAKING CHANGES](#breaking-changes-1) before upgrading.
+[BREAKING CHANGES](#breaking-changes-2) before upgrading.
 
 ### Added
 
@@ -303,7 +353,7 @@ Seven commits (`7cc4809` … `5fc68ad`). This release adds project scoping, a
 settings file, persisted exports and transcript pagination, and it rewrites
 `session_handoff` from a draft generator into a dispatcher that actually sends
 the prompt. Five of the seven commits change existing behaviour — read
-[BREAKING CHANGES](#breaking-changes-2) before upgrading.
+[BREAKING CHANGES](#breaking-changes-3) before upgrading.
 
 ### Added
 
@@ -407,7 +457,7 @@ the prompt. Five of the seven commits change existing behaviour — read
 - **A failed model resolution leaves no stray session** (`5fc68ad`). The model
   is resolved and validated **before** `session.create` is called.
 - **The unscoped fallback was fail-open** (`d0de215`, review finding H1) — see
-  [BREAKING CHANGES](#breaking-changes-2) below.
+  [BREAKING CHANGES](#breaking-changes-3) below.
 
 ### BREAKING CHANGES
 
