@@ -14,6 +14,8 @@
  */
 
 import { tool } from "@opencode-ai/plugin";
+import { mkdirSync } from "node:fs";
+import { join, sep } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -52,6 +54,25 @@ vi.mock("../../src/runtime/git", () => ({
     return gitMock.isRepo ? gitMock.mainWorktreeBranch : null;
   },
 }));
+
+/**
+ * Pass-through over the real `getProjectIdForDirectory`, with per-directory
+ * overrides. Empty by default, so every other suite sees the real lookup. Lets
+ * a test make a directory that is NOT the stored worktree (a linked worktree)
+ * resolve to the current project, which the real exact-path lookup never does.
+ */
+const projectIdMock = vi.hoisted(() => ({
+  overrides: new Map<string, string>(),
+}));
+
+vi.mock("../../src/runtime/db", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/runtime/db")>();
+  return {
+    ...actual,
+    getProjectIdForDirectory: (directory: string): string | null =>
+      projectIdMock.overrides.get(directory) ?? actual.getProjectIdForDirectory(directory),
+  };
+});
 
 import { crossProjectDeniedMessage } from "../../src/runtime/settings";
 import {
@@ -1046,7 +1067,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
         expect(output.error).toBe(
           'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
-            `Available agents: ${MIXED_AVAILABLE} Pass agent: "<name>" explicitly.`
+            `Available agents: ${MIXED_AVAILABLE}. Pass agent: "<name>" explicitly.`
         );
         expectNothingCreated();
       });
@@ -1055,8 +1076,22 @@ describe("session_handoff (unscoped fixture)", () => {
         const output = await runAs("ghost", { title: "t", prompt: "p" });
 
         expect(output.error).toBe(
-          'Unknown agent "ghost". Available agents: build, plan, general ' +
+          'Unknown agent "ghost". Available agents: build, plan, general. ' +
             'Pass agent: "<name>" explicitly.'
+        );
+        expectNothingCreated();
+      });
+
+      it("omits the pass-explicitly hint when no valid agent is available", async () => {
+        fixture.setAgentsResult({ data: [{ name: "helper", mode: "subagent" }] });
+
+        const inherited = await runAs("ghost", { title: "t", prompt: "p" });
+        expect(inherited.error).toBe('Unknown agent "ghost". Available agents: (none)');
+
+        const inheritedSubagent = await runAs("helper", { title: "t", prompt: "p" });
+        expect(inheritedSubagent.error).toBe(
+          'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
+            "Available agents: (none)"
         );
         expectNothingCreated();
       });
@@ -1427,6 +1462,64 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
 
     expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
   });
+
+  // "Same project" is decided by PROJECT ID, never by comparing the call's
+  // directory with the stored worktree path.
+  describe("an explicit OWN projectId from a directory that is not the stored path", () => {
+    const runIn = async (
+      directory: string,
+      args: Record<string, unknown>
+    ): Promise<Record<string, any>> =>
+      JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(directory)));
+
+    it("linked-worktree-like directory: lists agents there, creates there, no note", async () => {
+      const linked = join(fixture.directory, "linked-worktree");
+      mkdirSync(linked, { recursive: true });
+      projectIdMock.overrides.set(linked, PROJECTS.main);
+      try {
+        const accepted = await runIn(linked, { title: "t", prompt: "p", projectId: PROJECTS.main });
+        expect(accepted.error).toBeUndefined();
+        expect(accepted.projectId).toBe(PROJECTS.main);
+        expect(fixture.agentsCalls).toEqual([{ query: { directory: linked } }]);
+        expect(fixture.created[0].query?.directory).toBe(linked);
+
+        const rejected = await runIn(linked, {
+          title: "t",
+          prompt: "p",
+          projectId: PROJECTS.main,
+          agent: "nope",
+        });
+        expect(rejected.error).toBe('Unknown agent "nope". Available agents: build, plan, general');
+      } finally {
+        projectIdMock.overrides.clear();
+      }
+    });
+
+    it("stored path differing in case/separators: no note, lookup in the call's directory", async () => {
+      // Case and a trailing separator on every OS; forward slashes on Windows.
+      let variant = fixture.directory.toUpperCase() + sep;
+      if (process.platform === "win32") {
+        variant = variant.replace(/\\/g, "/");
+      }
+      expect(variant).not.toBe(fixture.directory);
+
+      const output = await runIn(variant, {
+        title: "t",
+        prompt: "p",
+        projectId: PROJECTS.main,
+        agent: "nope",
+      });
+
+      expect(output.error).toBe('Unknown agent "nope". Available agents: build, plan, general');
+      expect(fixture.agentsCalls).toEqual([{ query: { directory: variant } }]);
+      expectNothingCreatedHere();
+    });
+
+    const expectNothingCreatedHere = (): void => {
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    };
+  });
 });
 
 describe("session_handoff scoping (cross-project enabled)", () => {
@@ -1556,7 +1649,7 @@ describe("session_handoff scoping (cross-project enabled)", () => {
 
     expect(output.error).toBe(
       'Unknown agent "build". Available agents: reviewer ' +
-        `(checked against the agents of ${PROJECT_PATHS.other}) ` +
+        `(checked against the agents of ${PROJECT_PATHS.other}). ` +
         'Pass agent: "<name>" explicitly.'
     );
     expect(fixture.created).toEqual([]);

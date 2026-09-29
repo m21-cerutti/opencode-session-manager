@@ -332,6 +332,7 @@ describe("project scoping (cross-project enabled for some tools)", () => {
       expect(resolveProjectScope("session_list", fixture.directory, PROJECTS.other)).toEqual({
         ok: true,
         projectId: PROJECTS.other,
+        crossProject: true,
       });
     });
 

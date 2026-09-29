@@ -416,7 +416,9 @@ const session_handoff = tool({
       .string()
       .optional()
       .describe(
-        "The agent the new session should run as (defaults to the agent the calling session is using)"
+        "The agent the new session should run as (defaults to the agent the calling session is " +
+          "using). Subagents and hidden agents are not valid targets: a subagent caller must pass " +
+          "a primary agent explicitly."
       ),
     baseBranch: tool.schema
       .string()
@@ -452,9 +454,13 @@ const session_handoff = tool({
       // The SDK has no `projectId` param on session.create (only
       // `query.directory`), so an explicit target project is mapped to its
       // `worktree` path first. No arg / same-as-current keeps using the
-      // CALL's directory as before.
+      // CALL's directory as before. "Same as current" is decided by PROJECT ID
+      // (scope.crossProject, set by resolveProjectScope), never by comparing
+      // paths: the stored worktree may differ from the call's directory in
+      // case/separators, or the call may come from a linked worktree.
+      const crossProject = scope.crossProject === true;
       let targetDirectory = context.directory;
-      if (args.projectId !== undefined) {
+      if (crossProject) {
         const target = listProjects().projects.find((project) => project.id === scope.projectId);
         if (!target) {
           throw new Error(`Unknown project id: ${scope.projectId}`);
@@ -619,11 +625,12 @@ const session_handoff = tool({
               ? `Agent "${agent}" cannot be used for a handoff: it is a subagent or hidden agent.`
               : `Unknown agent "${agent}".`;
             // Fixed suffix order: cross-project note, then the inherited hint.
-            const crossProjectNote =
-              targetDirectory !== context.directory
-                ? ` (checked against the agents of ${targetDirectory})`
-                : "";
-            const inheritedHint = agentInherited ? ' Pass agent: "<name>" explicitly.' : "";
+            // The hint is omitted when no valid agent exists to pass.
+            const crossProjectNote = crossProject
+              ? ` (checked against the agents of ${targetDirectory})`
+              : "";
+            const inheritedHint =
+              agentInherited && validNames.length > 0 ? '. Pass agent: "<name>" explicitly.' : "";
             throw new Error(
               `${reason} Available agents: ${available}${crossProjectNote}${inheritedHint}`
             );
@@ -1347,8 +1354,8 @@ type SessionHistoryMessage = {
  * message history by scanning backwards for the newest assistant message's
  * `providerID`/`modelID` (mirrors `opencode-git-worktree`'s
  * `resolveCallerAgentAndModel`; the agent half comes from `ToolContext.agent`
- * instead — see docs/adr/0005). Returns `null` when no assistant
- * message is found, or the newest one is missing those fields, so
+ * instead — see docs/adr/0005_handoff_agent_inheritance.md). Returns `null`
+ * when no assistant message is found, or the newest one is missing those fields, so
  * `session_handoff` can hard-error instead of silently defaulting.
  */
 function extractModelFromMessages(
@@ -1392,7 +1399,7 @@ function scanHighestHop(messages: SessionHistoryMessage[]): number {
 }
 
 export type ProjectScopeResult =
-  | { ok: true; projectId: string | null; unscoped?: true }
+  | { ok: true; projectId: string | null; unscoped?: true; crossProject?: true }
   | { ok: false; error: string };
 
 /**
@@ -1411,7 +1418,8 @@ export type ProjectScopeResult =
  * - `requestedProjectId` different from the current project: allowed only
  *   when `isCrossProjectAllowed(toolName, ...)` — i.e. the tool's
  *   `crossProject.tools.<toolName>` flag is on in session-manager.jsonc AND
- *   `crossProject.enabled` is on.
+ *   `crossProject.enabled` is on. Such a grant is marked `crossProject: true`,
+ *   so callers can tell it from the current project by id, not by path.
  * - Unknown/nonexistent `requestedProjectId`: a clear "unknown project" error.
  *
  * Exported so the scoping rules can be unit-tested directly (tests/tools/
@@ -1473,7 +1481,7 @@ export function resolveProjectScope(
     };
   }
 
-  return { ok: true, projectId: requestedProjectId };
+  return { ok: true, projectId: requestedProjectId, crossProject: true };
 }
 
 /**
