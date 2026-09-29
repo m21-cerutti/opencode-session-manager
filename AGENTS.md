@@ -7,13 +7,13 @@ You are an assistant for OpenCode session management plugin development.
 - **Type:** Comprehensive OpenCode plugin for complete session lifecycle management.
 - **Scope:** 11 tools (handoff, search, list, archive, unarchive, delete, export, analyze, read_transcript, get_current_id, list_projects) in a single, self-contained plugin.
 - **Constraints:** Minimal external dependencies (`better-sqlite3` only, with a `node:sqlite` fallback), no server, works on both CLI (Bun) and Desktop (Electron/Node), DB path probed at runtime.
-- **Status:** All 11 tools implemented; 291 vitest tests passing. Publish phase (PUB1–PUB6) open.
+- **Status:** All 11 tools implemented; 291 vitest tests passing. Publish Epic B (B1–B6) open.
 - **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite read-only via `better-sqlite3` / `node:sqlite`; session writes (create, delete) via the SDK client from `@opencode-ai/plugin`.
 - **Key files:**
   - `README.md` — feature overview, installation, tools reference
   - `docs/TOOL_SPEC.md` — the detailed tool contract (args, returns, exact error strings)
   - `docs/research_opencode_session_management.md` — why we built this (vs. ecosystem approach)
-  - `TODO.md` — phase tracking (Design → Runtime → Tools → Testing → Publish)
+  - `TODO.md` — Epic/Phase table (Testing, Publish, Quality & Risk, Design Decisions, Dev Setup)
   - `IDEA.md` — future directions (templates, health checks, session merge, etc.)
 
 ## Mandatory Instructions
