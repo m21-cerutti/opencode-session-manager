@@ -7,7 +7,7 @@ You are an assistant for OpenCode session management plugin development.
 - **Type:** Comprehensive OpenCode plugin for complete session lifecycle management.
 - **Scope:** 11 tools (handoff, search, list, archive, unarchive, delete, export, analyze, read_transcript, get_current_id, list_projects) in a single, self-contained plugin.
 - **Constraints:** Minimal external dependencies (`better-sqlite3` only, with a `node:sqlite` fallback), no server, works on both CLI (Bun) and Desktop (Electron/Node), DB path probed at runtime.
-- **Status:** All 11 tools implemented; 291 vitest tests passing. Publish Epic B (B1–B6) open.
+- **Status:** All 11 tools implemented. Publish Epic B (B1–B6) open.
 - **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite read-only via `better-sqlite3` / `node:sqlite`; session writes (create, delete) via the SDK client from `@opencode-ai/plugin`.
 - **Key files:**
   - `README.md` — feature overview, installation, tools reference
@@ -85,6 +85,7 @@ pnpm test:desktop  # PowerShell: load dist/ under Electron/Node, then query the 
 pnpm test:vitest   # full vitest suite
 pnpm test:cli      # vitest, tests/cli.test.ts only
 pnpm test:watch    # vitest in watch mode
+pnpm test:live     # opt-in live suite against a real `opencode serve`; needs OPENCODE_LIVE=1 (not part of `pnpm test`)
 ```
 
 `pnpm test:desktop` requires PowerShell 7+ and a **running** OpenCode Desktop for
@@ -141,13 +142,17 @@ opencode-session-manager/
 │   ├── TOOL_SPEC.md
 │   ├── research_opencode_session_management.md
 │   └── adr/                    # 0001 plugin, 0002 sqlite-vs-cli-vs-api,
-│                               # 0003 dev wiring, 0004 cross-project permissions
+│                               # 0003 dev wiring, 0004 cross-project permissions,
+│                               # 0005 handoff agent inheritance,
+│                               # 0006 handoff auto approval
 ├── tests/
 │   ├── cli.test.ts
 │   ├── desktop.test.ts
 │   ├── load-plugin.mjs         # runtime-agnostic load probe (LOAD_OK / LOAD_FAIL)
 │   ├── verify-desktop.ps1      # test:desktop — static load + live Desktop tool-list check
 │   ├── test-utils.ts
+│   ├── live/                   # opt-in (OPENCODE_LIVE=1) live-server suite: global-setup.ts,
+│   │                           # helpers/live-server.ts, session-handoff.test.ts
 │   ├── runtime/                # db-projects, db-schema, git, logger, settings
 │   └── tools/                  # fixture.ts + project-scope, session-export-write,
 │                               # session-handoff, session-list,
