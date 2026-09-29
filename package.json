@@ -30,6 +30,7 @@
     "test:watch": "vitest",
     "test:cli": "vitest run --reporter=verbose tests/cli.test.ts",
     "test:desktop": "pwsh -NoProfile -File tests/verify-desktop.ps1",
+    "test:live": "vitest run -c tests/live/vitest.config.ts",
     "setup:dev": "node --import tsx scripts/setup-dev.ts",
     "prepublishOnly": "pnpm build"
   },

@@ -5,7 +5,9 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     include: ['tests/**/*.test.ts'],
-    exclude: ['node_modules', 'dist'],
+    // tests/live/** is the opt-in live suite: `pnpm test:live` with
+    // OPENCODE_LIVE=1 (own config: tests/live/vitest.config.ts).
+    exclude: ['node_modules', 'dist', 'tests/live/**'],
     server: {
       deps: {
         // @opencode-ai/plugin ships extensionless relative imports in its ESM
