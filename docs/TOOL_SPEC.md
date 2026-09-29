@@ -587,8 +587,16 @@ keyed by session id, so lookups are O(1):
 }
 ```
 
-The path can be overridden with `SESSION_MANAGER_ARCHIVE_INDEX`; otherwise it is
-`<plugin directory>/.opencode/session-archive.json`.
+The path is resolved **per call** from `ToolContext.directory`, so the index
+always belongs to the project the call was made in. A **cross-project** call
+(one passing `projectId`) is no exception: it still writes the calling
+project's index, because the index is plugin-owned bookkeeping rather than
+OpenCode session data, and `session_list` reads it the same way. Until 0.4.0
+the path was pinned once at plugin init, which on Desktop funnelled every
+project's archive metadata into the server's launch project.
+
+The path can be overridden with `SESSION_MANAGER_ARCHIVE_INDEX`, which wins
+over the per-call resolution.
 
 ---
 

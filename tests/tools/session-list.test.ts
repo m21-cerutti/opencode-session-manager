@@ -148,12 +148,16 @@ describe("session_list tool", () => {
     // tool, so it (correctly) refuses to act while the current project is
     // unresolvable. What is under test here is how session_list READS the
     // index, not how the entry got there.
+    //
+    // The directory comes first and must be the SAME one `list()` calls from
+    // (`toolContext(fixture)`), because the index is resolved per call from
+    // `ToolContext.directory` — see CHANGELOG 0.4.0, Defect D.
     beforeAll(() => {
-      archiveSession(SESSIONS.beta, "list filter test");
+      archiveSession(fixture.directory, SESSIONS.beta, "list filter test");
     });
 
     afterAll(() => {
-      unarchiveSession(SESSIONS.beta);
+      unarchiveSession(fixture.directory, SESSIONS.beta);
     });
 
     it("counts index-archived sessions as archived", async () => {

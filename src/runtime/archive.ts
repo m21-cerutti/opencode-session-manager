@@ -33,12 +33,21 @@ export interface ArchiveIndex {
   records: Record<string, ArchiveRecord>;
 }
 
+/**
+ * TEST-ONLY override of the archive index path. Production never sets this —
+ * every exported function below takes the CALLING directory as its first
+ * parameter and resolves the index path from it, per call (Defect D: a
+ * module-level path set once at plugin init leaked one project's archive
+ * index into every other project on Desktop). Tests still want a single
+ * fixed path regardless of which directory a call claims, so the override
+ * is kept and, when set, wins over the per-call `directory`.
+ */
 let indexPathOverride: string | null = null;
 
 /**
- * Point the archive index at an explicit file.
- * Called at plugin init with the project `directory`, and by tests.
- * Pass `null` to fall back to auto-detection.
+ * Point the archive index at an explicit file, overriding the per-call
+ * resolution below. TEST-ONLY. Pass `null` to fall back to per-call
+ * resolution again.
  */
 export function __setArchiveIndexPath(path: string | null): void {
   indexPathOverride = path;
@@ -46,11 +55,16 @@ export function __setArchiveIndexPath(path: string | null): void {
 }
 
 /**
- * Resolve the archive index path.
- * Precedence: explicit override > `SESSION_MANAGER_ARCHIVE_INDEX` env >
- * `<cwd>/.opencode/session-archive.json`.
+ * Resolve the archive index path for `directory` — the CALLING tool
+ * invocation's own directory (`ToolContext.directory`), the same value
+ * `resolveProjectScope` scopes a call from. The archive index is plugin-owned
+ * metadata for the project the call is made in, not the target project of a
+ * cross-project `projectId` argument.
+ *
+ * Precedence: `__setArchiveIndexPath` override (tests only) >
+ * `SESSION_MANAGER_ARCHIVE_INDEX` env > `<directory>/.opencode/session-archive.json`.
  */
-export function getArchiveIndexPath(): string {
+export function getArchiveIndexPath(directory: string): string {
   if (indexPathOverride) {
     return indexPathOverride;
   }
@@ -60,15 +74,15 @@ export function getArchiveIndexPath(): string {
     return fromEnv;
   }
 
-  return join(process.cwd(), ".opencode", INDEX_FILENAME);
+  return join(directory, ".opencode", INDEX_FILENAME);
 }
 
 /**
  * Read the index. A missing or unreadable file yields an empty index rather
  * than throwing — an absent index simply means "nothing archived yet".
  */
-export function readArchiveIndex(): ArchiveIndex {
-  const path = getArchiveIndexPath();
+export function readArchiveIndex(directory: string): ArchiveIndex {
+  const path = getArchiveIndexPath(directory);
 
   if (!existsSync(path)) {
     return { version: INDEX_VERSION, records: {} };
@@ -89,8 +103,8 @@ export function readArchiveIndex(): ArchiveIndex {
   }
 }
 
-function writeArchiveIndex(index: ArchiveIndex): void {
-  const path = getArchiveIndexPath();
+function writeArchiveIndex(directory: string, index: ArchiveIndex): void {
+  const path = getArchiveIndexPath(directory);
 
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -110,15 +124,19 @@ function archivedByOpencode(sessionId: string): boolean {
 }
 
 /**
- * Archive a session by recording it in the plugin index.
- * Does not touch `opencode.db`.
+ * Archive a session by recording it in the plugin index for `directory` —
+ * the CALLING tool invocation's directory. Does not touch `opencode.db`.
  */
-export function archiveSession(sessionId: string, reason?: string): ArchiveRecord {
+export function archiveSession(
+  directory: string,
+  sessionId: string,
+  reason?: string
+): ArchiveRecord {
   if (archivedByOpencode(sessionId)) {
     throw new Error(`Session is already archived by OpenCode: ${sessionId}`);
   }
 
-  const index = readArchiveIndex();
+  const index = readArchiveIndex(directory);
   if (index.records[sessionId]) {
     throw new Error(`Session is already archived: ${sessionId}`);
   }
@@ -130,18 +148,19 @@ export function archiveSession(sessionId: string, reason?: string): ArchiveRecor
   };
 
   index.records[sessionId] = record;
-  writeArchiveIndex(index);
-  logInfo("session archived", { sessionId, index: getArchiveIndexPath() });
+  writeArchiveIndex(directory, index);
+  logInfo("session archived", { sessionId, index: getArchiveIndexPath(directory) });
 
   return record;
 }
 
 /**
- * Restore a session archived by this plugin, by dropping it from the index.
- * Sessions archived by OpenCode itself cannot be restored here.
+ * Restore a session archived by this plugin, by dropping it from the index
+ * for `directory` — the CALLING tool invocation's directory. Sessions
+ * archived by OpenCode itself cannot be restored here.
  */
-export function unarchiveSession(sessionId: string): ArchiveRecord {
-  const index = readArchiveIndex();
+export function unarchiveSession(directory: string, sessionId: string): ArchiveRecord {
+  const index = readArchiveIndex(directory);
   const record = index.records[sessionId];
 
   if (!record) {
@@ -155,17 +174,18 @@ export function unarchiveSession(sessionId: string): ArchiveRecord {
   }
 
   delete index.records[sessionId];
-  writeArchiveIndex(index);
-  logInfo("session unarchived", { sessionId, index: getArchiveIndexPath() });
+  writeArchiveIndex(directory, index);
+  logInfo("session unarchived", { sessionId, index: getArchiveIndexPath(directory) });
 
   return { ...record, restoredAt: new Date().toISOString() };
 }
 
 /**
- * Archived per OpenCode's own flag OR per the plugin index.
+ * Archived per OpenCode's own flag OR per the plugin index for `directory` —
+ * the CALLING tool invocation's directory.
  */
-export function isSessionArchived(sessionId: string): boolean {
-  if (readArchiveIndex().records[sessionId]) {
+export function isSessionArchived(directory: string, sessionId: string): boolean {
+  if (readArchiveIndex(directory).records[sessionId]) {
     return true;
   }
   return archivedByOpencode(sessionId);
@@ -173,10 +193,11 @@ export function isSessionArchived(sessionId: string): boolean {
 
 /**
  * Archive timestamp (ISO 8601), or null when the session is not archived.
- * The plugin index wins over OpenCode's flag when both are present.
+ * The plugin index for `directory` — the CALLING tool invocation's directory
+ * — wins over OpenCode's flag when both are present.
  */
-export function getArchiveTimestamp(sessionId: string): string | null {
-  const record = readArchiveIndex().records[sessionId];
+export function getArchiveTimestamp(directory: string, sessionId: string): string | null {
+  const record = readArchiveIndex(directory).records[sessionId];
   if (record) {
     return record.archivedAt;
   }
@@ -185,7 +206,7 @@ export function getArchiveTimestamp(sessionId: string): string | null {
   return getSession(sessionId)?.timeArchived ?? null;
 }
 
-/** Session ids currently archived by this plugin. */
-export function listArchivedSessionIds(): string[] {
-  return Object.keys(readArchiveIndex().records);
+/** Session ids currently archived by this plugin, for `directory`. */
+export function listArchivedSessionIds(directory: string): string[] {
+  return Object.keys(readArchiveIndex(directory).records);
 }

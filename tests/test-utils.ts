@@ -6,6 +6,15 @@
 export type RuntimeEnv = 'cli' | 'desktop';
 
 /**
+ * `Bun` exists only under the Bun runtime. Declaring it keeps the check
+ * type-safe under `tsconfig.test.json` without widening it to `any`.
+ */
+declare global {
+  // eslint-disable-next-line no-var
+  var Bun: unknown | undefined;
+}
+
+/**
  * Detect the current runtime environment
  */
 export function detectRuntime(): RuntimeEnv {

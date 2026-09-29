@@ -40,14 +40,14 @@ import {
   unarchiveSession,
   isSessionArchived,
   listArchivedSessionIds,
-  __setArchiveIndexPath,
 } from "../runtime/archive";
 import {
-  configureLogger,
+  configureLoggerForDirectory,
   logDebug,
   logError,
   logInfo,
   logWarn,
+  setLogClient,
   truncate,
   type LogClient,
 } from "../runtime/logger";
@@ -73,6 +73,14 @@ function withLogging<T extends { execute: (...callArgs: never[]) => Promise<unkn
   ) => Promise<unknown>;
 
   const execute = async (...callArgs: unknown[]): Promise<unknown> => {
+    // Re-apply the log level/file for the CALLING tool's own directory
+    // before anything else runs (Defect D): the level must never lag behind
+    // whichever project the call actually belongs to.
+    const context = callArgs[1] as { directory?: unknown } | undefined;
+    if (typeof context?.directory === "string") {
+      configureLoggerForDirectory(context.directory);
+    }
+
     const started = Date.now();
     logDebug(`tool ${name} invoked`, { args: truncate(callArgs[0]) });
 
@@ -196,7 +204,7 @@ const session_list = tool({
       }
 
       // Sessions archived by this plugin live in a local index, not in the DB.
-      const archivedIds = listArchivedSessionIds();
+      const archivedIds = listArchivedSessionIds(context.directory);
 
       const { sessions, total } = listSessions({
         archived: args.archived,
@@ -695,7 +703,7 @@ const session_archive = tool({
         throw new Error(mismatch);
       }
 
-      const result = archiveSession(args.sessionId, args.reason);
+      const result = archiveSession(context.directory, args.sessionId, args.reason);
 
       return JSON.stringify(
         {
@@ -750,11 +758,11 @@ const session_unarchive = tool({
         throw new Error(mismatch);
       }
 
-      if (!isSessionArchived(args.sessionId)) {
+      if (!isSessionArchived(context.directory, args.sessionId)) {
         throw new Error(`Session is not archived: ${args.sessionId}`);
       }
 
-      const result = unarchiveSession(args.sessionId);
+      const result = unarchiveSession(context.directory, args.sessionId);
 
       return JSON.stringify(
         {
@@ -1637,13 +1645,16 @@ const session_list_projects = tool({
 
 // Export the plugin with all 11 tools
 const plugin: Plugin = async ({ client, directory }) => {
-  // Logs go to OpenCode's own server log via client.app.log; level comes from
-  // .opencode/session-manager.jsonc, overridden by SESSION_MANAGER_LOG_LEVEL.
-  configureLogger({ client: client as unknown as LogClient, directory });
+  // Logs go to OpenCode's own server log via client.app.log. Only the client
+  // is registered here: `directory` is the plugin HOST's launch directory
+  // (see the comment below), not any given call's project, so the log
+  // level/file are re-resolved from EACH call's own `ToolContext.directory`
+  // by `withLogging` -> `configureLoggerForDirectory` instead (Defect D).
+  setLogClient(client as unknown as LogClient);
 
   // Archive metadata is plugin-owned and lives beside the project, never in
-  // opencode.db (D2).
-  __setArchiveIndexPath(join(directory, ".opencode", "session-archive.json"));
+  // opencode.db (D2). Like the logger above, the index path is resolved per
+  // call from `ToolContext.directory` (`archiveSession` et al.), not here.
 
   // session_delete and session_handoff are the only tools that write, and they
   // write through OpenCode itself — never against opencode.db (D2).

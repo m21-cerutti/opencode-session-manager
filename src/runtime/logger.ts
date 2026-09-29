@@ -157,6 +157,44 @@ export function setLogClient(client: LogClient | null): void {
   state.client = client;
 }
 
+/**
+ * `readLoggerConfig` results, cached per `directory` so a chatty session
+ * does not re-parse `session-manager.jsonc` on every tool call.
+ */
+const directoryConfigCache = new Map<string, { logLevel?: LogLevel; logFile?: string | boolean }>();
+
+/**
+ * Re-apply `level`/`logFile` from the CALLING tool invocation's own
+ * directory (`ToolContext.directory`), per call (Defect D: `configureLogger`
+ * was only ever called once, at plugin init, with the Desktop server's
+ * launch directory — every tool call after that read the launch project's
+ * log level instead of its own).
+ *
+ * The client is left untouched: it is registered once via `setLogClient` at
+ * plugin init and does not vary per project. Level precedence is the same as
+ * `configureLogger`: `SESSION_MANAGER_LOG_LEVEL` env > this directory's
+ * `.opencode/session-manager.jsonc` > "info".
+ */
+export function configureLoggerForDirectory(directory: string): void {
+  let fromFile = directoryConfigCache.get(directory);
+  if (fromFile === undefined) {
+    fromFile = readLoggerConfig(directory);
+    directoryConfigCache.set(directory, fromFile);
+  }
+
+  const fromEnv = process.env[ENV_LEVEL];
+  state.level = isLogLevel(fromEnv) ? fromEnv : (fromFile.logLevel ?? DEFAULT_LEVEL);
+
+  const logFile = fromFile.logFile;
+  if (logFile === true) {
+    state.logFile = defaultLogFilePath();
+  } else if (typeof logFile === "string" && logFile.length > 0) {
+    state.logFile = logFile;
+  } else {
+    state.logFile = null;
+  }
+}
+
 export function getLogLevel(): LogLevel {
   return state.level;
 }
@@ -170,6 +208,7 @@ export function resetLogger(): void {
   state.client = null;
   state.level = DEFAULT_LEVEL;
   state.logFile = null;
+  directoryConfigCache.clear();
 }
 
 export function truncate(value: unknown, max: number = MAX_VALUE_LENGTH): string {

@@ -1,0 +1,16 @@
+{
+  // The base config covers `src/**` only, so nothing used to type-check the
+  // suite: vitest transpiles tests with esbuild and never checks them. That is
+  // how 26 call sites survived a signature change in 0.4.0 (Defect A) and how
+  // a wrong-arity `archiveSession` call silently archived the wrong id
+  // (Defect D). `pnpm typecheck` runs this project too.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": ".",
+    "types": ["node", "vitest/globals"],
+    "allowJs": true
+  },
+  "include": ["tests/**/*.ts", "scripts/**/*.ts", "vitest.config.ts", "tsup.config.ts"],
+  "exclude": ["node_modules", "dist"]
+}

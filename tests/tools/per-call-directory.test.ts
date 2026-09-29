@@ -20,12 +20,14 @@
  *   prj_other -> `PROJECT_PATHS.other`    owns gamma
  */
 
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { listArchivedSessionIds } from "../../src/runtime/archive";
+import { resetSettingsCache } from "../../src/runtime/settings";
 import {
   createFixture,
   PROJECT_PATHS,
@@ -373,5 +375,109 @@ describe("per-call directory: the refusal names the calling directory", () => {
 
     expect(output.unscoped).toBe(true);
     expect(output.total).toBe(4);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Defect D — the archive index is per project, resolved per call
+// ---------------------------------------------------------------------------
+
+/** `<project>/.opencode/session-archive.json` — the plugin-owned archive index. */
+function archiveIndexPath(projectDirectory: string): string {
+  return join(projectDirectory, ".opencode", "session-archive.json");
+}
+
+describe("per-call directory: the archive index belongs to the calling project", () => {
+  let fixture: Fixture;
+
+  const runFrom = async (
+    directory: string,
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools[name].execute(args, toolContext(directory)));
+
+  const crossProjectConfig = {
+    crossProject: {
+      enabled: true,
+      tools: { session_archive: true, session_unarchive: true, session_list: true },
+    },
+  };
+
+  beforeAll(async () => {
+    // Cross-project archiving is exercised below, so both switches are on.
+    fixture = await createFixture({ registerProject: true, settings: crossProjectConfig });
+
+    // The gate is read from the CALLING project, so prj_other needs its own
+    // copy — `createFixture` only writes one into the fixture's directory.
+    mkdirSync(join(PROJECT_PATHS.other, ".opencode"), { recursive: true });
+    writeFileSync(
+      join(PROJECT_PATHS.other, ".opencode", "session-manager.jsonc"),
+      JSON.stringify(crossProjectConfig, null, 2),
+      "utf8"
+    );
+    resetSettingsCache();
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+  });
+
+  it("writes the index under the CALLING project, not the plugin's launch directory", async () => {
+    const output = await runFrom(fixture.directory, "session_archive", {
+      sessionId: SESSIONS.alpha,
+      reason: "per-call index",
+    });
+
+    expect(output.success).toBe(true);
+    expect(existsSync(archiveIndexPath(fixture.directory))).toBe(true);
+
+    // Nothing may appear in the OTHER project just because the plugin was
+    // loaded there: before 0.4.0 a single init-time path served every call.
+    expect(existsSync(archiveIndexPath(PROJECT_PATHS.other))).toBe(false);
+  });
+
+  it("keeps two projects' indexes disjoint, in one run", async () => {
+    // Called from prj_other, targeting a prj_main session. The index is
+    // plugin-owned bookkeeping, so it lands in the CALLING project (0.4.0
+    // design choice) — never in the worktree the caller merely points at.
+    const archived = await runFrom(PROJECT_PATHS.other, "session_archive", {
+      sessionId: SESSIONS.beta,
+      projectId: PROJECTS.main,
+    });
+    expect(archived.error).toBeUndefined();
+
+    expect(listArchivedSessionIds(fixture.directory)).toEqual([SESSIONS.alpha]);
+    expect(listArchivedSessionIds(PROJECT_PATHS.other)).toEqual([SESSIONS.beta]);
+  });
+
+  it("makes session_list read the calling project's index", async () => {
+    // alpha is archived in prj_main only, so prj_main must hide it from the
+    // active list while the OTHER project still counts it as active.
+    const fromMain = await runFrom(
+      fixture.directory,
+      "session_list",
+      listArgs({ archived: false })
+    );
+    expect(fromMain.sessions.map((s: any) => s.id)).not.toContain(SESSIONS.alpha);
+
+    const archivedFromMain = await runFrom(
+      fixture.directory,
+      "session_list",
+      listArgs({ archived: true })
+    );
+    expect(archivedFromMain.sessions.map((s: any) => s.id)).toContain(SESSIONS.alpha);
+  });
+
+  it("round-trips archive -> unarchive from a non-launch directory", async () => {
+    const output = await runFrom(PROJECT_PATHS.other, "session_unarchive", {
+      sessionId: SESSIONS.beta,
+      projectId: PROJECTS.main,
+    });
+
+    expect(output.success).toBe(true);
+    expect(listArchivedSessionIds(PROJECT_PATHS.other)).toEqual([]);
+    // The neighbour's round trip leaves this project's entry untouched.
+    expect(listArchivedSessionIds(fixture.directory)).toEqual([SESSIONS.alpha]);
   });
 });

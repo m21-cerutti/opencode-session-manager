@@ -347,7 +347,9 @@ lives in the plugin's own JSON index (`.opencode/session-archive.json`), never i
 `opencode.db`, which is opened read-only. `session_list` treats both notions of
 archived as one, so a session OpenCode itself flagged still filters correctly —
 but it cannot be *un*archived by this plugin, and the tool says so instead of
-failing silently.
+failing silently. The index belongs to the project the call was made in and is
+resolved per call, so two projects never share archive state; a cross-project
+call writes the **calling** project's index (see `docs/TOOL_SPEC.md`).
 
 ### Delete sessions
 Permanently remove a session. Useful for: cleanup, removing failed experiments, freeing storage.

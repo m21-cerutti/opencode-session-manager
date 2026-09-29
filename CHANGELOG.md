@@ -78,9 +78,40 @@ defects were live. Two of the fixes change observable behaviour, so read
     literal `%`, `_` or `\` in the value matches itself. Backslashes are doubled
     before `%` / `_` are escaped, so Windows paths work unmodified.
 
+- **The archive index and the log level were also bound to the launch
+  directory** (Defect D, same class as the first entry above). Every export of
+  `src/runtime/archive.ts` now takes the call's `directory` as its FIRST
+  argument (`archiveSession`, `unarchiveSession`, `isSessionArchived`,
+  `getArchiveTimestamp`, `listArchivedSessionIds`, `readArchiveIndex`,
+  `getArchiveIndexPath`), and the plugin no longer pins a single path at init.
+  - Before: on Desktop, **every** project's archive metadata was written into
+    the launch project's single `.opencode/session-archive.json`, and
+    `session_list`'s archived filter read that one file — so archived state was
+    shared across projects and stored under the wrong one.
+  - After: the index is `<calling project>/.opencode/session-archive.json`,
+    resolved per call. `__setArchiveIndexPath` survives unchanged as a
+    test-only override and still wins.
+  - A **cross-project** `session_archive` / `session_unarchive` (one that
+    passes `projectId`) still writes the index under the **calling** project.
+    The index is plugin-owned bookkeeping, not OpenCode session data, so a
+    cross-project call never plants a file in a worktree the caller may not
+    control — and `session_list` reads the same way, so visibility matches.
+  - The log level and log file now come from the **calling** project's
+    `session-manager.jsonc`, re-resolved in the shared `withLogging` wrapper
+    and memoised per directory. Environment variables still win over file
+    config. The one exception is the `plugin initialised` line emitted before
+    any tool call, which uses the default level plus environment only.
+
 ### Changed
 
-- **Test suite** now 616 vitest tests over 17 files (`pnpm test:vitest`,
+- **`pnpm typecheck` now also type-checks `tests/**`.** `tsconfig.json` covers
+  `src/**` only and vitest transpiles tests without checking them, so no gate
+  ever looked at the suite — which is how 26 call sites survived the signature
+  change above, and how a wrong-arity `archiveSession(SESSIONS.beta, "…")` call
+  silently archived a session named after its own reason string instead of
+  failing. The new `tsconfig.test.json` extends the base config and covers
+  `tests/**`, `scripts/**` and the two build configs.
+- **Test suite** now 620 vitest tests over 17 files (`pnpm test:vitest`,
   verified 2026-09-29), up from 537. The new files are the three regression
   suites that would have caught the defects above in CI:
   `tests/tools/per-call-directory.test.ts` (the same tool called twice with two
