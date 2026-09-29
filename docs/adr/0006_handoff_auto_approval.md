@@ -151,6 +151,7 @@ implemented.
 event-hook machinery here should be replaced by it: same behaviour, no event
 plumbing, no untyped variant, and no in-memory session map.
 
-**Split from ADR-0005.** The agent half of the original combined record shipped
-independently in commits 037e1f0 and ba9d0ef. This record contains only the
-auto-approval half, which remains proposed pending the blocking gate.
+**Split from [ADR-0005](0005_handoff_agent_inheritance.md).** The agent half of
+the original combined record shipped independently in commits 037e1f0 and
+ba9d0ef. This record contains only the auto-approval half, which remains
+proposed pending the blocking gate.
