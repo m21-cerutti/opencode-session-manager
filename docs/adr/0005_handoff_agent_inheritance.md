@@ -19,7 +19,7 @@ lookup blocks the handoff.
 `session_handoff` creates a session with `session.create` and prompts it with
 `session.promptAsync`. Before this ADR, it passed `model` but deliberately not
 `agent`, so the new session ran on the server's default agent — a decision
-[TODO.md `HANDOFF-AGENT`](../../TODO.md) (row D5) left open and which
+[TODO.md D5](../../TODO.md) left open and which
 [docs/TOOL_SPEC.md](../TOOL_SPEC.md) documented as intentional.
 
 Two facts make inheritance cheap:
@@ -98,14 +98,35 @@ context object passed to every tool's `execute` function.
 
 **Agent entries carry `mode`.** The SDK's `Agent` type
 (`dist/gen/types.gen.d.ts`, `export type Agent`) declares
-`mode: "subagent" | "primary" | "all"`. It does not declare `hidden`; the plugin
-reads `hidden` defensively as an optional field and treats an absent `mode` or
-`hidden` as valid.
+`mode: "subagent" | "primary" | "all"`. The v1 SDK types do not declare `hidden`
+(the v2 types declare `hidden?: boolean`); the plugin reads `hidden` defensively
+as an optional field and treats an absent `mode` or `hidden` as valid.
+
+**Observed on a live server** (opt-in live suite, probe L1, `opencode 1.18.31`).
+`client.app.agents` entries carry `name`, `mode` (`primary`, `subagent` or
+`all`), `hidden` and `native`. `hidden` is `true` on the hidden built-ins
+(`compaction`, `summary`, `title`), `null` on user-config agents, and **absent**
+on `plan`, `build`, `explore` and `general`. The plugin's `hidden !== true` test
+therefore matches the real data: `null` and absent both count as visible.
+
+**`session.promptAsync` with an unknown agent** (probe L6, same version, bypassing
+the plugin). The call answers HTTP `204` with no synchronous error, and **no
+message is recorded** in the session. The failure surfaces only later, as a
+`session.error` event (`Agent not found: "<name>". Available agents: …`). This
+closes the earlier open verification: the server gives the caller no signal at
+send time, so validating **before** `session.create` is required, not optional,
+and the two fail-open cases can indeed leave a created session whose prompt fails
+silently.
+
+**Inheritance** was verified through a probe plugin that echoes
+`ToolContext.agent` from `opencode debug agent <name> --tool …`, then a handoff
+with that exact `context.agent` and no `agent` argument: the new session's first
+user message runs as it.
 
 ## Consequences
 
 - `session_handoff` stops silently downgrading a specialised primary caller to
-  the server's default agent, closing `HANDOFF-AGENT` in `TODO.md`.
+  the server's default agent, closing D5 in `TODO.md`.
 - **Breaking, for a subagent caller.** An executor, researcher or any other
   subagent that omits `agent` now gets a hard error and must pass a primary
   agent explicitly (for example `agent: "build"`). The earlier statement that a
@@ -123,7 +144,8 @@ reads `hidden` defensively as an optional field and treats an absent `mode` or
   leaves a session behind. This guarantee does not hold in the two fail-open
   cases (no `app.agents` on the client, or non-array `data`): there an
   unvalidated agent is sent, and if the server rejects it after
-  `session.create` the session exists (see the open verification below).
+  `session.create` the session exists (confirmed by the live probe in Research:
+  the server reports it only through a later `session.error` event).
 - **Availability cost.** Because a failed lookup is fatal, an unreachable or
   erroring agent endpoint now blocks handoff. Accepted: an unverifiable agent
   is treated as an unusable one.
@@ -133,8 +155,10 @@ reads `hidden` defensively as an optional field and treats an absent `mode` or
 
 ## Notes
 
-**Implemented in commits 037e1f0 (code), ba9d0ef (tests) and 30b09f8 (fail
-closed on lookup errors, subagent and hidden agents rejected).**
+**Implemented in commits 037e1f0 (code), ba9d0ef (tests), 30b09f8 (fail
+closed on lookup errors, subagent and hidden agents rejected) and b8c09e8
+(cross-project decided by project id, error text polish). Verified against a live
+server in 1149f0d (opt-in live suite, `tests/live/`).**
 
 **Validation lookup.** The agent is validated by calling
 `client.app.agents({ query: { directory: targetDirectory } })` against the
@@ -159,18 +183,33 @@ target project's directory. Outcomes:
   agent. Available agents: a, b` (listed but not a valid target);
 - `Could not verify agent "<name>": agent lookup failed (<detail>).`
 
-`Available agents` names only valid targets. Two optional suffixes follow the
-list, always in this order: ` (checked against the agents of <targetDirectory>)`
-when the target project differs from the caller's, then, when the agent was
-inherited rather than passed, ` Pass agent: "<name>" explicitly.`
+`Available agents` names only valid targets, or `(none)` when there is none.
+Two optional suffixes follow the list, always in this order:
 
-**Open verification.** Not verified against a live server: whether
-`session.promptAsync` surfaces an unknown agent only through an asynchronous
-`session.error` event, after the `204` reply, rather than as an error response.
-If so, the pre-`session.create` validation is the only synchronous guard, and
-the two fail-open cases can leave a created session whose prompt fails silently
-on the server. Check with a throwaway handoff to an agent name absent from the
-list, in a build whose `event` hook logs `session.error`.
+1. ` (checked against the agents of <targetDirectory>)`, only when the target is
+   a **genuinely different project**. That is decided by project id
+   (`resolveProjectScope` reports `crossProject: true` only when the target id
+   differs from the caller's), never by comparing paths. An explicit `projectId`
+   equal to the caller's own project keeps the call's directory as the lookup
+   directory and shows no note.
+2. `. Pass agent: "<name>" explicitly.` (a period before it), only when the agent
+   was inherited rather than passed **and** at least one valid agent exists.
+   With `(none)` the hint is omitted: there is nothing to pass.
+
+For example, an inherited agent in the same project reads
+`Unknown agent "x". Available agents: a, b. Pass agent: "<name>" explicitly.`
+
+**Live verification.** Probes L1 (field shapes), L5 (inheritance) and L6
+(`promptAsync` with an unknown agent) in `tests/live/session-handoff.test.ts` ran
+against `opencode 1.18.31`; the results are in Research. The suite is opt-in
+(`OPENCODE_LIVE=1 pnpm test:live`) and is not part of `pnpm test`.
+
+**Related finding (not fixed here).** With the opencode 1.18.31 CLI (embedded Bun
+1.3.14), DB-reading tools crash the whole process (`NAPI FATAL ERROR`, exit 3),
+for example `session_list` and `session_handoff`; `session_get_current_id` works
+and Desktop is fine. The suspected cause is `better-sqlite3` loading under that
+Bun; unverified beyond the live suite's probe L7. It is why the live suite runs
+the built bundle in-process instead of through the CLI. Tracked in `TODO.md`.
 
 **Split from the original combined record.** Auto-approval of handed-off
 sessions lives in [ADR-0006](0006_handoff_auto_approval.md).
