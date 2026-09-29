@@ -241,6 +241,19 @@ describe("session_handoff (unscoped fixture)", () => {
       expect(result.success && result.data.model).toBe("anthropic/claude-opus-5");
     });
 
+    it("accepts the optional `agent`, and omits it from the minimal call", () => {
+      const withAgent = parse({ title: "t", prompt: "p", agent: "plan" });
+
+      expect(withAgent.success).toBe(true);
+      expect(withAgent.success && withAgent.data.agent).toBe("plan");
+      expect(Object.keys(parse({ title: "t", prompt: "p" }).data ?? {})).not.toContain("agent");
+    });
+
+    it("rejects a non-string agent", () => {
+      expect(parse({ title: "t", prompt: "p", agent: 42 }).success).toBe(false);
+      expect(parse({ title: "t", prompt: "p", agent: null }).success).toBe(false);
+    });
+
     it("treats `model` as optional: the minimal call omits it entirely", () => {
       const result = parse({ title: "t", prompt: "p" });
 
@@ -258,8 +271,9 @@ describe("session_handoff (unscoped fixture)", () => {
       ).toBe(false);
     });
 
-    it("exposes exactly the five documented args, `goal`/`files` gone", () => {
+    it("exposes exactly the six documented args, `goal`/`files` gone", () => {
       expect(Object.keys(fixture.tools.session_handoff.args).sort()).toEqual([
+        "agent",
         "baseBranch",
         "model",
         "projectId",
@@ -411,6 +425,7 @@ describe("session_handoff (unscoped fixture)", () => {
       // the scope is the unscoped fallback (`projectId: null`) — reported as
       // `unscoped: true` instead.
       expect(Object.keys(output).sort()).toEqual([
+        "agent",
         "baseBranch",
         "hop",
         "instruction",
@@ -733,6 +748,254 @@ describe("session_handoff (unscoped fixture)", () => {
   });
 
   // -------------------------------------------------------------------------
+  // 7b. Agent resolution and validation (Phase A1)
+  // -------------------------------------------------------------------------
+
+  describe("agent resolution", () => {
+    /** Run with a ToolContext whose `agent` is replaced (or unset). */
+    const runAs = async (
+      agent: string | undefined,
+      args: Record<string, unknown>
+    ): Promise<Record<string, any>> =>
+      JSON.parse(
+        await fixture.tools.session_handoff.execute(args, toolContext(fixture, { agent } as never))
+      );
+
+    /** Assert the tool refused and touched nothing on the server. */
+    const expectNothingCreated = (): void => {
+      expect(fixture.created).toEqual([]);
+      expect(fixture.prompted).toEqual([]);
+    };
+
+    it("inherits the calling session's agent when no `agent` arg is given", async () => {
+      const output = await run({ title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(fixture.prompted).toHaveLength(1);
+      expect(fixture.prompted[0].body.agent).toBe("build");
+      expect(output.agent).toBe("build");
+    });
+
+    it("sends `{ model, agent, parts }` as the promptAsync body, and nothing else", async () => {
+      await run({ title: "t", prompt: "p" });
+
+      expect(Object.keys(fixture.prompted[0].body).sort()).toEqual(["agent", "model", "parts"]);
+    });
+
+    it("puts `agent` right after `model` in the response", async () => {
+      const output = await run({ title: "t", prompt: "p" });
+
+      const keys = Object.keys(output);
+      expect(keys.indexOf("agent")).toBe(keys.indexOf("model") + 1);
+    });
+
+    it("lets an explicit `agent` override the caller's, sent and echoed", async () => {
+      const output = await run({ title: "t", prompt: "p", agent: "plan" });
+
+      expect(output.error).toBeUndefined();
+      expect(fixture.prompted[0].body.agent).toBe("plan");
+      expect(output.agent).toBe("plan");
+    });
+
+    it("trims an explicit `agent` before validating and sending", async () => {
+      const output = await run({ title: "t", prompt: "p", agent: "  plan  " });
+
+      expect(output.error).toBeUndefined();
+      expect(fixture.prompted[0].body.agent).toBe("plan");
+      expect(output.agent).toBe("plan");
+    });
+
+    it("trims the calling session's agent too", async () => {
+      const output = await runAs("  build  ", { title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(fixture.prompted[0].body.agent).toBe("build");
+      expect(output.agent).toBe("build");
+    });
+
+    it("rejects an unknown agent, listing the available ones, and creates nothing", async () => {
+      const output = await run({ title: "t", prompt: "p", agent: "nope" });
+
+      expect(output.error).toBe("Unknown agent \"nope\". Available agents: build, plan, general");
+      expect(Object.keys(output)).toEqual(["error"]);
+      expectNothingCreated();
+    });
+
+    it("validates against a fixture-overridden agent list", async () => {
+      fixture.setAgentsResult({ data: [{ name: "reviewer" }, { name: "docs" }] });
+
+      const rejected = await run({ title: "t", prompt: "p", agent: "plan" });
+      expect(rejected.error).toContain('Unknown agent "plan"');
+      expect(rejected.error).toContain("Available agents: reviewer, docs");
+      expectNothingCreated();
+
+      const accepted = await run({ title: "t", prompt: "p", agent: "reviewer" });
+      expect(accepted.error).toBeUndefined();
+      expect(fixture.prompted[0].body.agent).toBe("reviewer");
+    });
+
+    it("rejects an unknown INHERITED agent the same way", async () => {
+      const output = await runAs("ghost", { title: "t", prompt: "p" });
+
+      expect(output.error).toContain('Unknown agent "ghost"');
+      expect(output.error).toContain("build, plan, general");
+      expectNothingCreated();
+    });
+
+    it("rejects an unknown agent before git is consulted", async () => {
+      const output = await run({ title: "t", prompt: "p", agent: "nope", baseBranch: "main" });
+
+      expect(output.error).toContain('Unknown agent "nope"');
+      expect(gitMock.calls).toEqual([]);
+      expectNothingCreated();
+    });
+
+    it.each([
+      ["the empty string", ""],
+      ["only spaces", "   "],
+      ["only whitespace characters", " \t\n "],
+    ])("rejects an explicit agent that is %s and creates nothing", async (_label, value) => {
+      const output = await run({ title: "t", prompt: "p", agent: value });
+
+      expect(output.error).toBe(`Invalid agent "${value}": expected a non-empty agent name`);
+      expectNothingCreated();
+      // Never silently falls back to the caller's agent, and never validated.
+      expect(fixture.agentsCalls).toEqual([]);
+    });
+
+    it.each([
+      ["undefined", undefined],
+      ["the empty string", ""],
+      ["only whitespace", "   "],
+    ])("hard-errors when the caller's agent is %s and no `agent` arg is given", async (_label, value) => {
+      const output = await runAs(value, { title: "t", prompt: "p" });
+
+      expect(output.error).toBe(
+        "Could not resolve the calling session's current agent. " +
+          'Pass agent: "<name>" explicitly.'
+      );
+      expectNothingCreated();
+      expect(fixture.agentsCalls).toEqual([]);
+    });
+
+    it("an explicit agent still works when the caller's own agent is unresolvable", async () => {
+      const output = await runAs(undefined, { title: "t", prompt: "p", agent: "plan" });
+
+      expect(output.error).toBeUndefined();
+      expect(fixture.prompted[0].body.agent).toBe("plan");
+    });
+
+    it("lists agents in the current directory before session.create", async () => {
+      await run({ title: "t", prompt: "p" });
+
+      expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
+    });
+
+    it("validates the agent even when `model` is explicit", async () => {
+      const output = await run({
+        title: "t",
+        prompt: "p",
+        model: "anthropic/claude-opus-5",
+        agent: "nope",
+      });
+
+      expect(output.error).toContain('Unknown agent "nope"');
+      expect(fixture.agentsCalls).toHaveLength(1);
+      expectNothingCreated();
+    });
+
+    it("sends both the explicit model and the explicit agent", async () => {
+      const output = await run({
+        title: "t",
+        prompt: "p",
+        model: "anthropic/claude-opus-5",
+        agent: "plan",
+      });
+
+      expect(output.error).toBeUndefined();
+      expect(fixture.agentsCalls).toHaveLength(1);
+      expect(fixture.prompted[0].body.model).toEqual({
+        providerID: "anthropic",
+        modelID: "claude-opus-5",
+      });
+      expect(fixture.prompted[0].body.agent).toBe("plan");
+    });
+
+    describe("agent-list validation fails open", () => {
+      it("proceeds when `app.agents` throws", async () => {
+        fixture.setAgentsRejection(new Error("connection refused"));
+
+        const output = await run({ title: "t", prompt: "p", agent: "whatever" });
+
+        expect(output.error).toBeUndefined();
+        expect(output.sessionId).toBe(CREATED_SESSION_ID);
+        expect(output.agent).toBe("whatever");
+        expect(fixture.agentsCalls).toHaveLength(1);
+        expect(fixture.created).toHaveLength(1);
+        expect(fixture.prompted[0].body.agent).toBe("whatever");
+      });
+
+      it("proceeds when `app.agents` rejects with a non-Error", async () => {
+        fixture.setAgentsRejection("ECONNRESET");
+
+        const output = await run({ title: "t", prompt: "p" });
+
+        expect(output.error).toBeUndefined();
+        expect(fixture.prompted[0].body.agent).toBe("build");
+      });
+
+      it("proceeds when `app.agents` answers with an `{ error }` payload", async () => {
+        fixture.setAgentsResult({ error: { data: { message: "instance unavailable" } } });
+
+        const output = await run({ title: "t", prompt: "p", agent: "whatever" });
+
+        expect(output.error).toBeUndefined();
+        expect(output.agent).toBe("whatever");
+        expect(fixture.created).toHaveLength(1);
+        expect(fixture.prompted[0].body.agent).toBe("whatever");
+      });
+
+      it.each([
+        ["undefined", undefined],
+        ["null", null],
+        ["an object", { name: "build" }],
+        ["a string", "build"],
+      ])("proceeds when `data` is %s instead of an array", async (_label, data) => {
+        fixture.setAgentsResult({ data });
+
+        const output = await run({ title: "t", prompt: "p", agent: "whatever" });
+
+        expect(output.error).toBeUndefined();
+        expect(output.agent).toBe("whatever");
+        expect(fixture.created).toHaveLength(1);
+        expect(fixture.prompted[0].body.agent).toBe("whatever");
+      });
+
+      it("proceeds silently when the client has no `app` at all", async () => {
+        fixture.setAppOmitted(true);
+
+        const output = await run({ title: "t", prompt: "p", agent: "whatever" });
+
+        expect(output.error).toBeUndefined();
+        expect(output.agent).toBe("whatever");
+        expect(fixture.agentsCalls).toEqual([]);
+        expect(fixture.created).toHaveLength(1);
+        expect(fixture.prompted[0].body.agent).toBe("whatever");
+      });
+
+      it("an EMPTY list is a fetched list: it rejects every agent", async () => {
+        // Only a failed / unusable lookup fails open. `[]` is a real answer.
+        fixture.setAgentsResult({ data: [] });
+
+        const output = await run({ title: "t", prompt: "p" });
+
+        expect(output.error).toBe('Unknown agent "build". Available agents: ');
+        expectNothingCreated();
+      });
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // 8. Sending the prompt — failures leave the created session behind
   // -------------------------------------------------------------------------
 
@@ -958,6 +1221,7 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     const output = await run({ title: "t", prompt: "p" });
 
     expect(Object.keys(output).sort()).toEqual([
+      "agent",
       "baseBranch",
       "hop",
       "instruction",
@@ -1002,6 +1266,14 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     // and the single `session.messages` call is (c). A denied scope must never
     // spend a request.
     expect(fixture.messagesCalls).toEqual([]);
+    // ...and before any agent lookup.
+    expect(fixture.agentsCalls).toEqual([]);
+  });
+
+  it("lists agents in the current project's directory when no projectId is given", async () => {
+    await run({ title: "t", prompt: "p" });
+
+    expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
   });
 });
 
@@ -1065,6 +1337,57 @@ describe("session_handoff scoping (cross-project enabled)", () => {
       { fn: "isGitRepo", directory: PROJECT_PATHS.other },
       { fn: "branchExists", directory: PROJECT_PATHS.other, branch: "other-main" },
     ]);
+  });
+
+  it("lists agents in the TARGET project's directory, not the caller's", async () => {
+    // `query.directory` selects the instance whose agents are configured: the
+    // new session lives in the TARGET project, so its agents are the ones that
+    // count.
+    const output = await run({ title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(output.error).toBeUndefined();
+    expect(fixture.agentsCalls).toEqual([{ query: { directory: PROJECT_PATHS.other } }]);
+    expect(fixture.agentsCalls[0].query?.directory).not.toBe(fixture.directory);
+  });
+
+  it("sends the inherited agent to the target project and echoes it", async () => {
+    const output = await run({ title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(output.agent).toBe("build");
+    expect(fixture.prompted[0].body.agent).toBe("build");
+    expect(fixture.prompted[0].query).toEqual({ directory: PROJECT_PATHS.other });
+  });
+
+  it("rejects an agent unknown to the target project before creating anything", async () => {
+    // The target's list is what is consulted: here it only knows "reviewer".
+    fixture.setAgentsResult({ data: [{ name: "reviewer" }] });
+
+    const output = await run({
+      title: "t",
+      prompt: "p",
+      projectId: PROJECTS.other,
+      agent: "plan",
+    });
+
+    expect(output.error).toBe('Unknown agent "plan". Available agents: reviewer');
+    expect(fixture.agentsCalls).toEqual([{ query: { directory: PROJECT_PATHS.other } }]);
+    // Validation runs before session.create: nothing exists to clean up.
+    expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
+  });
+
+  it("validates the agent before git is touched on a cross-project call", async () => {
+    const output = await run({
+      title: "t",
+      prompt: "p",
+      projectId: PROJECTS.other,
+      agent: "nope",
+      baseBranch: "main",
+    });
+
+    expect(output.error).toContain('Unknown agent "nope"');
+    expect(gitMock.calls).toEqual([]);
+    expect(fixture.created).toEqual([]);
   });
 
   it("reports an unknown projectId once access is granted", async () => {
@@ -1404,6 +1727,7 @@ describe("session_handoff hop cap (default handoff.maxHops: 3)", () => {
       const output = await run({ title: "Keys", prompt: "p" });
 
       expect(Object.keys(output).sort()).toEqual([
+        "agent",
         "baseBranch",
         "hop",
         "instruction",

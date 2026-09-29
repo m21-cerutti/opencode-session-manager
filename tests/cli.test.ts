@@ -91,7 +91,9 @@ describe('CLI (Bun runtime)', () => {
       // and the build has been ~209KB since settings.ts landed. The budget is
       // back to what it is for: catching an unexpected jump, not the known
       // cost of the vendored dependencies.
-      expect(stats.size).toBeLessThan(230000);
+      // Raised 230KB -> 235KB (Phase A2): session_handoff's `agent` arg
+      // (resolution + validation) took the bundle to ~230.8KB.
+      expect(stats.size).toBeLessThan(235000);
     });
   });
 

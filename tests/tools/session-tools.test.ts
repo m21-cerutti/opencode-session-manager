@@ -207,6 +207,9 @@ describe("plugin tools", () => {
         path: { id: CREATED_SESSION_ID },
         body: {
           model: { providerID: CALLER_MODEL.providerID, modelID: CALLER_MODEL.modelID },
+          // No `agent` arg: the new session inherits the caller's (the
+          // fixture ToolContext's `build`).
+          agent: "build",
           parts: [{ type: "text", text: output.sentPrompt }],
         },
         query: { directory: fixture.directory },

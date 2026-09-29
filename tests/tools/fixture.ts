@@ -167,6 +167,33 @@ export interface SessionCreateCall {
 }
 
 /**
+ * Agent names the fixture's DEFAULT `client.app.agents` reply lists. Includes
+ * `"build"`, the agent `toolContext()` reports as the CALLING session's, so a
+ * plain handoff (no `agent` arg) validates successfully.
+ */
+export const DEFAULT_AGENT_NAMES = ["build", "plan", "general"] as const;
+
+/** The default `client.app.agents` reply: one `{ name }` entry per default agent. */
+export function defaultAgentsResult(): SessionAgentsResult {
+  return { data: DEFAULT_AGENT_NAMES.map((name) => ({ name })) };
+}
+
+/** One recorded `client.app.agents` call, exactly as the plugin made it. */
+export interface AgentsCall {
+  query?: { directory?: string };
+}
+
+/**
+ * What the mocked `client.app.agents` resolves to (hey-api "fields" shape).
+ * `data` is `unknown` on purpose: one test feeds it a non-array to prove the
+ * plugin fails open on an unusable reply.
+ */
+export interface SessionAgentsResult {
+  data?: unknown;
+  error?: unknown;
+}
+
+/**
  * One entry of a mocked `client.session.messages` reply. Models both fields
  * `session_handoff` reads out of a history: `info` (model resolution) and
  * `parts` (the hop-marker scan). `parts` is optional — the real payload always
@@ -195,6 +222,7 @@ export interface SessionPromptAsyncCall {
   path: { id: string };
   body: {
     model?: { providerID: string; modelID: string };
+    agent?: string;
     parts: Array<{ type: string; text: string }>;
   };
   query?: { directory?: string };
@@ -315,6 +343,23 @@ export interface Fixture {
   prompted: SessionPromptAsyncCall[];
   /** Every `client.session.messages` call the plugin made, in call order. */
   messagesCalls: SessionMessagesCall[];
+  /** Every `client.app.agents` call the plugin made, in call order. */
+  agentsCalls: AgentsCall[];
+  /**
+   * Swap what the mocked `client.app.agents` returns. Defaults to
+   * `defaultAgentsResult()` (build, plan, general). Pass `{ data: [...] }` to
+   * override the list, `{ error }` for an SDK error payload, or a non-array
+   * `data` for an unusable reply.
+   */
+  setAgentsResult(result: SessionAgentsResult): void;
+  /** Make the mocked `client.app.agents` reject instead of resolve. */
+  setAgentsRejection(error: unknown | null): void;
+  /**
+   * Remove `client.app` entirely (`true`), like an SDK client that predates
+   * `app.agents`. Note this also silences `client.app.log`, so `logs` stays
+   * empty while omitted. Defaults to `false`.
+   */
+  setAppOmitted(omitted: boolean): void;
   /** Swap what the mocked `client.session.delete` returns. Defaults to `{ data: true }`. */
   setDeleteResult(result: SessionDeleteResult): void;
   /** Make the mocked `client.session.delete` reject instead of resolve (network failure). */
@@ -586,6 +631,16 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
   const created: SessionCreateCall[] = [];
   const prompted: SessionPromptAsyncCall[] = [];
   const messagesCalls: SessionMessagesCall[] = [];
+  const agentsCalls: AgentsCall[] = [];
+  const agentsState: {
+    result: SessionAgentsResult;
+    rejection: unknown | null;
+    appOmitted: boolean;
+  } = {
+    result: defaultAgentsResult(),
+    rejection: null,
+    appOmitted: false,
+  };
   const deleteState: { result: SessionDeleteResult; rejection: unknown | null } = {
     result: { data: true },
     rejection: null,
@@ -599,12 +654,28 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
     rejection: null,
   };
 
+  const app = {
+    log: async (options: { body: Record<string, unknown> }) => {
+      logs.push(options.body);
+      return { data: true };
+    },
+    // The agents configured for the instance `query.directory` selects. Records
+    // the full call: `query.directory` is the proof of WHICH project's agent
+    // list the handoff was validated against.
+    agents: async (options?: AgentsCall) => {
+      agentsCalls.push(options ?? {});
+      if (agentsState.rejection !== null) {
+        throw agentsState.rejection;
+      }
+      return agentsState.result;
+    },
+  };
+
   const client = {
-    app: {
-      log: async (options: { body: Record<string, unknown> }) => {
-        logs.push(options.body);
-        return { data: true };
-      },
+    // A getter, not a plain property: the plugin keeps this same object and
+    // reads `client.app` per call, so `setAppOmitted` takes effect mid-suite.
+    get app() {
+      return agentsState.appOmitted ? undefined : app;
     },
     // The real deletion happens server-side; the fixture DB is never mutated.
     session: {
@@ -665,6 +736,16 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
     created,
     prompted,
     messagesCalls,
+    agentsCalls,
+    setAgentsResult(result: SessionAgentsResult) {
+      agentsState.result = result;
+    },
+    setAgentsRejection(error: unknown | null) {
+      agentsState.rejection = error;
+    },
+    setAppOmitted(omitted: boolean) {
+      agentsState.appOmitted = omitted;
+    },
     setDeleteResult(result: SessionDeleteResult) {
       deleteState.result = result;
     },
@@ -688,6 +769,10 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
       deleted.length = 0;
       prompted.length = 0;
       messagesCalls.length = 0;
+      agentsCalls.length = 0;
+      agentsState.result = defaultAgentsResult();
+      agentsState.rejection = null;
+      agentsState.appOmitted = false;
       deleteState.result = { data: true };
       deleteState.rejection = null;
       messagesState.result = { data: defaultCallerMessages() };
