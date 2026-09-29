@@ -299,10 +299,17 @@ subagent or hidden agent all abort the call before anything is created. The agen
 lookup **fails closed**: an error there refuses the handoff, and validation is
 skipped only when the client has no agent endpoint or the answer has no agent list
 (then an unvalidated agent is sent). A subagent caller that omits `agent` gets a
-hard error and must pass a primary agent explicitly. The response reports
-`sentPrompt`, `model`, and `agent`; if the send fails after the session exists,
-the error says so and names the session instead of silently claiming success.
-Design record: [ADR-0005](adr/0005_handoff_agent_inheritance.md).
+hard error and must pass a primary agent explicitly. A rejected agent's error
+lists the valid ones (`Available agents: a, b`, or `(none)`); for an inherited
+agent it ends with a hint to pass `agent` explicitly (omitted when nothing valid
+exists), and it names the target directory (`checked against the agents of …`)
+only when the target is a genuinely different project, decided by project id, so
+an explicit `projectId` equal to the caller's own adds no such note. The response
+reports `sentPrompt`, `model`, and `agent`; if the send fails after the session
+exists, the error says so and names the session instead of silently claiming
+success. Design record: [ADR-0005](adr/0005_handoff_agent_inheritance.md).
+The agent behaviour is also checked against a real `opencode serve` by the
+opt-in live suite (`OPENCODE_LIVE=1 pnpm test:live`, `tests/live/`).
 
 **The chain is bounded (Phase 11a).** Because the handed-off session inherits the
 same tools and the same config, it can hand off again — unbounded and billable.

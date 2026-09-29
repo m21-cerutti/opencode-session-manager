@@ -70,7 +70,7 @@ Nine tools (`session_list`, `session_search`, `session_handoff`,
 | `projectId` | Result |
 | --- | --- |
 | omitted | Scoped to the current project (the calling invocation's own directory). |
-| equal to the current project's id | Always allowed. |
+| equal to the current project's id | Always allowed. Not a cross-project call: `session_handoff` keeps using the **call's own directory** (for the agent lookup and the new session) and adds no cross-project note to its errors. |
 | a different project's id | Allowed **only** when both switches are on for that tool; otherwise the canonical denial message above. |
 | a different project's id that does not exist (and access is granted) | `Unknown project id: <id>` |
 
@@ -143,9 +143,12 @@ the database. The unscoped fallback does **not** pass — it refuses with its ow
 message, see [Unresolvable current project](#unresolvable-current-project--the-fallback-is-not-a-permission).
 
 `session_handoff` is scoped the same way, but has no session to check: with an
-allowed `projectId` it creates the new session **in that project's `worktree`
-directory** (the SDK's `session.create` has no `projectId` parameter, only
-`query.directory`).
+allowed `projectId` **of a different project** it creates the new session **in
+that project's `worktree` directory** (the SDK's `session.create` has no
+`projectId` parameter, only `query.directory`). "Different" is decided by project
+**id**, never by comparing paths: an explicit `projectId` equal to the caller's
+own project keeps the call's directory, however the stored `worktree` is spelled
+(case, separators) or whether the call comes from a linked worktree.
 
 **Status:** implemented in Phase 3a. Covered by
 `tests/tools/project-scope.test.ts`, `tests/runtime/db-projects.test.ts`,
@@ -411,7 +414,7 @@ plugin-owned index file, or `parentID` plus a `session.parent_id` walk) and give
 | `title`      | `string`    | —       | **Required.** Title of the created session. Passed as `session.create`'s `body.title`; never derived from `prompt`.                                   |
 | `prompt`     | `string`    | —       | **Required.** The text that is sent, used **verbatim** — see below.                                                                                  |
 | `model`      | `string?`   | the calling session's current model | The model the new session runs on, as `"provider/model"`. Split on the **first** `/`, both halves must be non-empty — see below. |
-| `agent`      | `string?`   | the calling session's current agent | The agent the new session runs as. A non-empty agent name; must be a valid handoff target (not a subagent, not hidden) in the target project's agent list, checked before the session is created — see below. |
+| `agent`      | `string?`   | the calling session's current agent | The agent the new session runs as. A non-empty agent name; must be a valid handoff target (not a subagent, not hidden) in the target project's agent list, checked before the session is created. Subagents and hidden agents are not valid targets, so a subagent caller must pass a primary agent explicitly — see below. |
 | `baseBranch` | `string?`   | the main worktree's current branch | A branch that must **already exist** locally. Validated, never created and never checked out. A missing branch is a hard error. |
 | `projectId`  | `string?`   | current project | Project the NEW session is created in. A foreign project needs both cross-project switches — see [The `projectId` argument](#the-projectid-argument) |
 
@@ -466,17 +469,28 @@ primary agent explicitly.
 | --- | --- |
 | throws, rejects, or answers `{ error }` | **Hard error, fail closed:** `Could not verify agent "<agent>": agent lookup failed (<detail>).` Nothing is created |
 | list fetched, agent is a valid target | Proceeds |
-| list fetched, agent not listed | **Hard error** `Unknown agent "<agent>". Available agents: <list>` |
-| list fetched, agent listed but a subagent or hidden | **Hard error** `Agent "<agent>" cannot be used for a handoff: it is a subagent or hidden agent. Available agents: <list>` |
+| list fetched, agent not listed | **Hard error** `Unknown agent "<agent>". Available agents: <list>` (plus the suffixes below) |
+| list fetched, agent listed but a subagent or hidden | **Hard error** `Agent "<agent>" cannot be used for a handoff: it is a subagent or hidden agent. Available agents: <list>` (plus the suffixes below) |
 | client has no `app.agents` | Validation **skipped** (fail open), `debug` log. The agent is sent unvalidated |
 | response `data` is not an array | Validation **skipped** (fail open), `warn` log. The agent is sent unvalidated |
 
 `<list>` holds only valid targets, comma-separated, and reads `(none)` when there
 is none (an empty fetched list rejects every agent). Entries without a string
-`name` are ignored. Two suffixes may follow the list, always in this order: first
-` (checked against the agents of <targetDirectory>)` when the target project is not
-the caller's, then, when the agent was inherited rather than passed,
-` Pass agent: "<name>" explicitly.`
+`name` are ignored. Two suffixes may follow the list, always in this order:
+
+1. ` (checked against the agents of <targetDirectory>)`, only when the target is a
+   **genuinely different project** (its id differs from the caller's). An explicit
+   `projectId` equal to the caller's own project adds no note and looks the agent
+   up in the call's own directory.
+2. `. Pass agent: "<name>" explicitly.` (note the period before it), only when
+   the agent was **inherited** rather than passed **and** at least one valid agent
+   exists. With `(none)` the hint is omitted: there is nothing to pass.
+
+Examples: `Unknown agent "x". Available agents: build, plan` (explicit, same
+project); `Unknown agent "x". Available agents: build, plan. Pass agent: "<name>"
+explicitly.` (inherited); `... Available agents: build (checked against the agents
+of D:\other). Pass agent: "<name>" explicitly.` (inherited, cross-project);
+`... Available agents: (none)` (nothing valid, no hint).
 
 **No orphan session from a rejected agent — when the list was fetched.** The
 check runs before `session.create`, so an agent the list rejects creates nothing.
@@ -484,9 +498,13 @@ The two fail-open cases send an unvalidated agent instead: there the guarantee
 does not hold, and a server-side rejection after `session.create` would leave the
 created session behind (error path of step (h)).
 
-**Not verified against a live server:** whether `session.promptAsync` reports an
-unknown agent only through an asynchronous `session.error` event after its `204`
-reply, rather than in the response. See the open verification in ADR-0005.
+**Verified against a live server** (opt-in live suite, probe L6, opencode
+1.18.31): `session.promptAsync` with an **unknown** agent answers HTTP `204` with
+no synchronous error and records **no message**; the failure surfaces only later,
+as a `session.error` event (`Agent not found: "<name>". Available agents: …`).
+The server therefore gives the caller no signal at send time, which is why the
+agent is validated **before** `session.create`. See ADR-0005 for the observed
+`app.agents` field names (`name`, `mode`, `hidden`, `native`).
 
 The agent is sent as `body.agent` on `session.promptAsync` and echoed as `agent`
 in the response.
@@ -559,10 +577,12 @@ steps after it unexecuted:
 
 1. **(a) Project scope.** A denied or unknown `projectId` fails the call before
    any settings, history, model, git or SDK work happens — a denied scope must
-   never read a history or spend anything. With an **allowed** foreign
-   `projectId`, that project's `project.worktree` becomes the target directory
-   (the SDK has no `projectId` parameter on `session.create`;
-   `query.directory` is the only scoping mechanism).
+   never read a history or spend anything. With an **allowed** `projectId` of a
+   **different** project (decided by id, see above), that project's
+   `project.worktree` becomes the target directory (the SDK has no `projectId`
+   parameter on `session.create`; `query.directory` is the only scoping
+   mechanism). No `projectId`, or one equal to the caller's own, keeps the call's
+   directory.
 2. **(b) Hop cap.** `loadSettings(<caller's directory>)` → `handoff.maxHops`.
    The **caller's** cap, even for a cross-project handoff.
    `handoff.maxHops === 0` refuses **here**, before any history is read, so a
@@ -613,6 +633,12 @@ cap: the depth walk, the marker scan, `maxHops` 0 / 1 / 5 / 10, a malformed
 config, unusable `maxHops` values, and the cross-project caller-cap rule),
 `tests/runtime/settings.test.ts` (`handoff.maxHops` merge and fallbacks) and
 `tests/runtime/git.test.ts` (the git helpers against throwaway repositories).
+The agent behaviour is additionally exercised against a **real** `opencode serve`
+by the opt-in live suite, `tests/live/session-handoff.test.ts`
+(`OPENCODE_LIVE=1 pnpm test:live`; not part of `pnpm test`): the `app.agents`
+field shapes, a valid primary agent, an unknown agent, a subagent and a hidden
+agent, inheritance from `ToolContext.agent`, and the `promptAsync` unknown-agent
+probe.
 
 ---
 
@@ -1059,8 +1085,8 @@ messages:
 | `Could not resolve the calling session's current model: no assistant message was found in this session's history (or its provider/model fields were missing). Pass model: "provider/model" explicitly (e.g. "anthropic/claude-opus-5").` | `session_handoff` without `model`, when the caller's model cannot be read — nothing is created |
 | `Invalid agent "<value>": expected a non-empty agent name` | `session_handoff` with an explicit `agent` that is empty or whitespace-only — nothing is created |
 | `Could not resolve the calling session's current agent. Pass agent: "<name>" explicitly.` | `session_handoff` without `agent`, when the caller's agent cannot be read from `ToolContext.agent` — nothing is created |
-| `Unknown agent "<name>". Available agents: <list>[ (checked against the agents of <targetDirectory>)][ Pass agent: "<name>" explicitly.]` | `session_handoff` with an agent (explicit or inherited) that is not in the target project's agent list — nothing is created. Fires only when the list was fetched. `<list>` names valid targets only, or `(none)`. The bracketed suffixes appear in this order: the cross-project note when the target project is not the caller's, then the hint when the agent was inherited |
-| `Agent "<name>" cannot be used for a handoff: it is a subagent or hidden agent. Available agents: <list>[ (checked against the agents of <targetDirectory>)][ Pass agent: "<name>" explicitly.]` | `session_handoff` with an agent (explicit or inherited) that is listed but has `mode: "subagent"` or `hidden: true` — nothing is created. Same list and suffix rules as `Unknown agent` |
+| `Unknown agent "<name>". Available agents: <list>[ (checked against the agents of <targetDirectory>)][. Pass agent: "<name>" explicitly.]` | `session_handoff` with an agent (explicit or inherited) that is not in the target project's agent list — nothing is created. Fires only when the list was fetched. `<list>` names valid targets only, or `(none)`. The bracketed suffixes appear in this order: the cross-project note only when the target project's id differs from the caller's, then the hint (with a period before it) only when the agent was inherited and `<list>` is not `(none)` |
+| `Agent "<name>" cannot be used for a handoff: it is a subagent or hidden agent. Available agents: <list>[ (checked against the agents of <targetDirectory>)][. Pass agent: "<name>" explicitly.]` | `session_handoff` with an agent (explicit or inherited) that is listed but has `mode: "subagent"` or `hidden: true` — nothing is created. Same list and suffix rules as `Unknown agent` |
 | `Could not verify agent "<name>": agent lookup failed (<detail>).` | `session_handoff`'s `client.app.agents` lookup threw, rejected, or answered `{ error }` — fail closed, nothing is created. Not raised when the client has no `app.agents` or the response has no agent list (validation is skipped there) |
 | `Session <id> was created, but sending the prompt failed: <detail>`                                              | `session_handoff`'s `session.promptAsync` threw. The session exists and is **not** deleted |
 | `Session <id> was created, but the prompt was rejected by OpenCode: <detail>`                                    | `session_handoff`'s `session.promptAsync` answered with an error. The session exists and is **not** deleted |
@@ -1176,7 +1202,7 @@ rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
    trailing `[session-manager:hop=N/MAX]` marker. The session is
    really created (`session.create`) and the prompt is really sent
    (`session.promptAsync`, fire-and-forget: `204`, no body), on the resolved
-   `model`. Only the model is inherited from the caller, never the agent. Chain
+   `model` and `agent`, both inherited from the caller unless passed (ADR-0005). Chain
    depth is capped by `handoff.maxHops` (default 3), enforced from the marker
    scanned out of the caller's history — see
    [The hop cap](#the-hop-cap-phase-11a).

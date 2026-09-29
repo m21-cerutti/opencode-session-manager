@@ -33,9 +33,48 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
     refused. Validation is skipped only when the client has no `app.agents` or
     the response carries no agent list (debug or warning log); in those two
     cases an unvalidated agent is sent and the no-orphan guarantee does not hold.
-  - Not verified against a live server: whether `promptAsync` reports an unknown
-    agent only through an asynchronous `session.error` event (open item in
-    ADR-0005).
+  - Verified against a live server (`1149f0d`, opencode 1.18.31): `promptAsync`
+    with an **unknown** agent answers HTTP `204`, records no message, and
+    reports the failure only through a later `session.error` event. That is why
+    validation must run before `session.create`. Recorded in ADR-0005.
+- **Opt-in live test suite** (`1149f0d`), tests and tooling only, no runtime
+  change. `OPENCODE_LIVE=1 pnpm test:live` (PowerShell:
+  `$env:OPENCODE_LIVE="1"; pnpm test:live`) runs `tests/live/` against a real
+  `opencode serve`. It is excluded from `pnpm test` and `pnpm test:vitest`, needs
+  the `opencode` CLI on `PATH`, runs `pnpm build` first and tests the built
+  `dist/` bundle in the test process. Handoff sessions use a fake model,
+  `session-manager-live/no-llm`, so it costs zero tokens;
+  `OPENCODE_TEST_MODEL=provider/model` overrides it. The test project lives
+  under the gitignored `tmp/live/project` and its sessions are deleted before and
+  after. It covers the `app.agents` field shapes, a valid primary agent, an
+  unknown agent, a subagent and a hidden agent, inheritance from
+  `ToolContext.agent`, and the `promptAsync` probe above.
+
+### Fixed
+
+- **`session_handoff` decides "cross-project" by project id, not by path**
+  (`b8c09e8`). `resolveProjectScope` now returns `crossProject: true` only when
+  the requested project id differs from the caller's and passes the ADR-0004
+  gate. Before, any explicit `projectId` was mapped to the stored `worktree`
+  path, so passing your **own** project's id could point the new session and the
+  agent lookup at a differently spelled path (case, separators, or a linked
+  worktree). Now an explicit own `projectId` keeps the **call's** directory.
+
+### Changed
+
+- **Agent error text polished** (`b8c09e8`), same conditions, new wording:
+  - The cross-project note ` (checked against the agents of <directory>)` shows
+    only for a genuinely different project. An explicit own `projectId` shows no
+    note.
+  - The inherited-agent hint now follows a period:
+    `Unknown agent "x". Available agents: a, b. Pass agent: "<name>" explicitly.`
+    (an explicit agent gets no hint). It is **omitted** when no valid agent
+    exists, and the list then reads `(none)`.
+  - Suffix order is fixed: cross-project note, then hint. Both `Unknown agent`
+    and `cannot be used for a handoff` follow the same rules.
+- **The `agent` argument description** now says subagents and hidden agents are
+  not valid targets and that a subagent caller must pass a primary agent
+  explicitly (`b8c09e8`).
 
 ### BREAKING CHANGES
 
@@ -59,6 +98,11 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
   unreachable, and treat the `Available agents` list in the error as the valid
   choices. A cross-project handoff is checked against the **target** project's
   agents.
+- **Also:** a host whose `ToolContext` has no `agent` field now hard-errors on
+  every handoff that omits `agent` (`Could not resolve the calling session's
+  current agent`). `@opencode-ai/plugin` 1.18 types `ToolContext.agent` as
+  required, so this only affects an older or non-conforming host. Pass `agent`
+  explicitly there.
 
 #### 3. Subagent callers must pass `agent`
 
@@ -73,7 +117,7 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
 ## [0.4.0] - 2026-09-29
 
 Bug fixes only — and every one of them was found by **real use of the shipped
-0.3.0 bundle**, not by the test suite: all 537 tests passed while all three
+0.3.0 bundle**, not by the test suite: the whole suite passed while all three
 defects were live. Two of the fixes change observable behaviour, so read
 [BREAKING CHANGES](#breaking-changes-1) before upgrading.
 
@@ -172,9 +216,8 @@ defects were live. Two of the fixes change observable behaviour, so read
   silently archived a session named after its own reason string instead of
   failing. The new `tsconfig.test.json` extends the base config and covers
   `tests/**`, `scripts/**` and the two build configs.
-- **Test suite** now 620 vitest tests over 17 files (`pnpm test:vitest`,
-  verified 2026-09-29), up from 537. The new files are the three regression
-  suites that would have caught the defects above in CI:
+- **Test suite** gains three regression suites (`pnpm test:vitest`, verified
+  2026-09-29) that would have caught the defects above in CI:
   `tests/tools/per-call-directory.test.ts` (the same tool called twice with two
   different `ToolContext.directory` values must answer per project),
   `tests/tools/omitted-args.test.ts` (tools invoked with raw, never
@@ -309,11 +352,10 @@ filtering to `session_list` and `session_search`, and caps the depth of
 
 ### Changed
 
-- **Test suite** now 537 vitest tests over 14 files (`pnpm test:vitest`,
-  verified 2026-09-29), up from 332 at `fb0b96f`. The jumps are
-  `tests/tools/date-filters.test.ts` (109 cases, `ff92212`, +16 at `7197018`)
-  and the hop-cap coverage in `tests/tools/session-handoff.test.ts` (62 → 120)
-  and `tests/runtime/settings.test.ts` (29 → 51).
+- **Test suite** extended since `fb0b96f` (`pnpm test:vitest`, verified
+  2026-09-29). The main additions are `tests/tools/date-filters.test.ts`
+  (`ff92212`, extended at `7197018`) and the hop-cap coverage in
+  `tests/tools/session-handoff.test.ts` and `tests/runtime/settings.test.ts`.
 
 ### BREAKING CHANGES
 
@@ -440,8 +482,7 @@ the prompt. Five of the seven commits change existing behaviour — read
   count is standardised to 11 everywhere, and the README lost a fictional
   architecture tree, a stale hello-world block and a false "auto-export on
   idle" claim (moved to `IDEA.md` as a future direction).
-- **Test suite** now 332 vitest tests over 13 files (`pnpm test:vitest`), up
-  from 302 at `d0de215`.
+- **Test suite** extended since `d0de215` (`pnpm test:vitest`).
 
 ### Fixed
 
