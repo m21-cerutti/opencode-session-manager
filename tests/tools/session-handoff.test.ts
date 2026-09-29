@@ -68,6 +68,7 @@ import {
   PROJECTS,
   toolContext,
   type Fixture,
+  type FixtureAgent,
 } from "./fixture";
 
 /** The exact hard error for a `model` argument that is not "provider/model". */
@@ -119,6 +120,10 @@ const historyUnreadableMessage = (detail: string): string =>
 const historyRejectedMessage = (detail: string): string =>
   "Refusing session_handoff: OpenCode rejected the message-history lookup needed to " +
   `determine the handoff depth: ${detail}`;
+
+/** The exact hard error when the `app.agents` lookup throws or answers `{ error }`. */
+const lookupFailedMessage = (agent: string, detail: string): string =>
+  `Could not verify agent "${agent}": agent lookup failed (${detail}).`;
 
 /** The exact hard error when the caller's own model cannot be resolved. */
 const UNRESOLVED_MODEL_MESSAGE =
@@ -921,47 +926,46 @@ describe("session_handoff (unscoped fixture)", () => {
       expect(fixture.prompted[0].body.agent).toBe("plan");
     });
 
-    describe("agent-list validation fails open", () => {
-      it("proceeds when `app.agents` throws", async () => {
+    describe("agent-list lookup failures fail CLOSED", () => {
+      it("hard-errors when `app.agents` throws, and creates nothing", async () => {
         fixture.setAgentsRejection(new Error("connection refused"));
 
         const output = await run({ title: "t", prompt: "p", agent: "whatever" });
 
-        expect(output.error).toBeUndefined();
-        expect(output.sessionId).toBe(CREATED_SESSION_ID);
-        expect(output.agent).toBe("whatever");
+        expect(output.error).toBe(lookupFailedMessage("whatever", "connection refused"));
+        expect(Object.keys(output)).toEqual(["error"]);
         expect(fixture.agentsCalls).toHaveLength(1);
-        expect(fixture.created).toHaveLength(1);
-        expect(fixture.prompted[0].body.agent).toBe("whatever");
+        expectNothingCreated();
       });
 
-      it("proceeds when `app.agents` rejects with a non-Error", async () => {
+      it("hard-errors when `app.agents` rejects with a non-Error", async () => {
         fixture.setAgentsRejection("ECONNRESET");
 
         const output = await run({ title: "t", prompt: "p" });
 
-        expect(output.error).toBeUndefined();
-        expect(fixture.prompted[0].body.agent).toBe("build");
+        expect(output.error).toBe(lookupFailedMessage("build", "ECONNRESET"));
+        expectNothingCreated();
       });
 
-      it("proceeds when `app.agents` answers with an `{ error }` payload", async () => {
+      it("hard-errors when `app.agents` answers with an `{ error }` payload", async () => {
         fixture.setAgentsResult({ error: { data: { message: "instance unavailable" } } });
 
         const output = await run({ title: "t", prompt: "p", agent: "whatever" });
 
-        expect(output.error).toBeUndefined();
-        expect(output.agent).toBe("whatever");
-        expect(fixture.created).toHaveLength(1);
-        expect(fixture.prompted[0].body.agent).toBe("whatever");
+        expect(output.error).toBe(lookupFailedMessage("whatever", "instance unavailable"));
+        expectNothingCreated();
       });
+    });
 
+    describe("agent-list validation still fails OPEN on an unusable reply", () => {
       it.each([
         ["undefined", undefined],
         ["null", null],
         ["an object", { name: "build" }],
         ["a string", "build"],
-      ])("proceeds when `data` is %s instead of an array", async (_label, data) => {
+      ])("proceeds, with a warning, when `data` is %s instead of an array", async (_label, data) => {
         fixture.setAgentsResult({ data });
+        fixture.logs.length = 0;
 
         const output = await run({ title: "t", prompt: "p", agent: "whatever" });
 
@@ -969,6 +973,13 @@ describe("session_handoff (unscoped fixture)", () => {
         expect(output.agent).toBe("whatever");
         expect(fixture.created).toHaveLength(1);
         expect(fixture.prompted[0].body.agent).toBe("whatever");
+        expect(
+          fixture.logs.filter(
+            (entry) =>
+              entry.level === "warn" &&
+              entry.message === "session_handoff: agent list unavailable, skipping agent validation"
+          )
+        ).toHaveLength(1);
       });
 
       it("proceeds silently when the client has no `app` at all", async () => {
@@ -983,14 +994,155 @@ describe("session_handoff (unscoped fixture)", () => {
         expect(fixture.prompted[0].body.agent).toBe("whatever");
       });
 
-      it("an EMPTY list is a fetched list: it rejects every agent", async () => {
-        // Only a failed / unusable lookup fails open. `[]` is a real answer.
+      it("an EMPTY list is a fetched list: it rejects every agent, listing (none)", async () => {
+        // Only an unusable reply fails open. `[]` is a real answer.
         fixture.setAgentsResult({ data: [] });
+
+        const output = await run({ title: "t", prompt: "p", agent: "build" });
+
+        expect(output.error).toBe('Unknown agent "build". Available agents: (none)');
+        expectNothingCreated();
+      });
+    });
+
+    describe("subagent / hidden policy", () => {
+      const MIXED: FixtureAgent[] = [
+        { name: "build", mode: "primary" },
+        { name: "helper", mode: "subagent" },
+        { name: "secret", hidden: true },
+        { name: "everywhere", mode: "all" },
+        { name: "plain" },
+      ];
+      const MIXED_AVAILABLE = "build, everywhere, plain";
+
+      it("rejects an explicit subagent and creates nothing", async () => {
+        fixture.setAgentsResult({ data: MIXED });
+
+        const output = await run({ title: "t", prompt: "p", agent: "helper" });
+
+        expect(output.error).toBe(
+          'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
+            `Available agents: ${MIXED_AVAILABLE}`
+        );
+        expectNothingCreated();
+      });
+
+      it("rejects an explicit hidden agent and creates nothing", async () => {
+        fixture.setAgentsResult({ data: MIXED });
+
+        const output = await run({ title: "t", prompt: "p", agent: "secret" });
+
+        expect(output.error).toBe(
+          'Agent "secret" cannot be used for a handoff: it is a subagent or hidden agent. ' +
+            `Available agents: ${MIXED_AVAILABLE}`
+        );
+        expectNothingCreated();
+      });
+
+      it("rejects an INHERITED subagent, with the pass-explicitly hint", async () => {
+        fixture.setAgentsResult({ data: MIXED });
+
+        const output = await runAs("helper", { title: "t", prompt: "p" });
+
+        expect(output.error).toBe(
+          'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
+            `Available agents: ${MIXED_AVAILABLE} Pass agent: "<name>" explicitly.`
+        );
+        expectNothingCreated();
+      });
+
+      it("adds the pass-explicitly hint to an unknown INHERITED agent", async () => {
+        const output = await runAs("ghost", { title: "t", prompt: "p" });
+
+        expect(output.error).toBe(
+          'Unknown agent "ghost". Available agents: build, plan, general ' +
+            'Pass agent: "<name>" explicitly.'
+        );
+        expectNothingCreated();
+      });
+
+      it.each([
+        ["primary", "build"],
+        ["all", "everywhere"],
+        ["unset", "plain"],
+      ])("accepts an agent whose mode is %s", async (_label, name) => {
+        fixture.setAgentsResult({ data: MIXED });
+
+        const output = await run({ title: "t", prompt: "p", agent: name });
+
+        expect(output.error).toBeUndefined();
+        expect(fixture.prompted[0].body.agent).toBe(name);
+      });
+
+      it("lists only valid targets, and (none) when none remain", async () => {
+        fixture.setAgentsResult({
+          data: [
+            { name: "helper", mode: "subagent" },
+            { name: "secret", hidden: true },
+          ],
+        });
+
+        const output = await run({ title: "t", prompt: "p", agent: "nope" });
+
+        expect(output.error).toBe('Unknown agent "nope". Available agents: (none)');
+        expectNothingCreated();
+      });
+
+      it("ignores malformed entries inside a fetched array, without crashing", async () => {
+        fixture.setAgentsResult({
+          data: [null, {}, { name: 42 }, "build", { name: "plan" }, { mode: "primary" }],
+        });
+
+        const rejected = await run({ title: "t", prompt: "p", agent: "build" });
+        expect(rejected.error).toBe('Unknown agent "build". Available agents: plan');
+        expectNothingCreated();
+
+        const accepted = await run({ title: "t", prompt: "p", agent: "plan" });
+        expect(accepted.error).toBeUndefined();
+        expect(fixture.prompted[0].body.agent).toBe("plan");
+      });
+    });
+
+    describe("app.agents is never called when an earlier guard refuses", () => {
+      it("skips it (and the history read) for an invalid explicit agent", async () => {
+        const output = await run({ title: "t", prompt: "p", agent: "  " });
+
+        expect(output.error).toBe('Invalid agent "  ": expected a non-empty agent name');
+        expect(fixture.messagesCalls).toEqual([]);
+        expect(fixture.agentsCalls).toEqual([]);
+      });
+
+      it("skips it (and the history read) for an unresolvable caller agent", async () => {
+        const output = await runAs(undefined, { title: "t", prompt: "p" });
+
+        expect(output.error).toContain("Could not resolve the calling session's current agent.");
+        expect(fixture.messagesCalls).toEqual([]);
+        expect(fixture.agentsCalls).toEqual([]);
+      });
+
+      it("skips it when the history read fails", async () => {
+        fixture.setMessagesRejection(new Error("socket hang up"));
 
         const output = await run({ title: "t", prompt: "p" });
 
-        expect(output.error).toBe('Unknown agent "build". Available agents: ');
-        expectNothingCreated();
+        expect(output.error).toBe(historyUnreadableMessage("socket hang up"));
+        expect(fixture.agentsCalls).toEqual([]);
+      });
+
+      it("skips it when the hop cap refuses", async () => {
+        fixture.setMessagesResult({ data: callerMessagesAtHop(3) });
+
+        const output = await run({ title: "t", prompt: "p" });
+
+        expect(output.error).toBe(hopCapMessage(3, 3));
+        expect(fixture.agentsCalls).toEqual([]);
+      });
+
+      it("skips it when the model is invalid", async () => {
+        const output = await run({ title: "t", prompt: "p", model: "noslash" });
+
+        expect(output.error).toBe(invalidModelMessage("noslash"));
+        expect(fixture.agentsCalls).toEqual([]);
       });
     });
   });
@@ -1369,11 +1521,53 @@ describe("session_handoff scoping (cross-project enabled)", () => {
       agent: "plan",
     });
 
-    expect(output.error).toBe('Unknown agent "plan". Available agents: reviewer');
+    expect(output.error).toBe(
+      'Unknown agent "plan". Available agents: reviewer ' +
+        `(checked against the agents of ${PROJECT_PATHS.other})`
+    );
     expect(fixture.agentsCalls).toEqual([{ query: { directory: PROJECT_PATHS.other } }]);
     // Validation runs before session.create: nothing exists to clean up.
     expect(fixture.created).toEqual([]);
     expect(fixture.prompted).toEqual([]);
+  });
+
+  it("names the target project on a cannot-be-used rejection too", async () => {
+    fixture.setAgentsResult({ data: [{ name: "reviewer" }, { name: "helper", mode: "subagent" }] });
+
+    const output = await run({
+      title: "t",
+      prompt: "p",
+      projectId: PROJECTS.other,
+      agent: "helper",
+    });
+
+    expect(output.error).toBe(
+      'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
+        `Available agents: reviewer (checked against the agents of ${PROJECT_PATHS.other})`
+    );
+    expect(fixture.created).toEqual([]);
+  });
+
+  it("puts the target-project note BEFORE the inherited hint", async () => {
+    // The caller's inherited "build" is unknown to the target project.
+    fixture.setAgentsResult({ data: [{ name: "reviewer" }] });
+
+    const output = await run({ title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(output.error).toBe(
+      'Unknown agent "build". Available agents: reviewer ' +
+        `(checked against the agents of ${PROJECT_PATHS.other}) ` +
+        'Pass agent: "<name>" explicitly.'
+    );
+    expect(fixture.created).toEqual([]);
+  });
+
+  it("adds no target-project note when the handoff stays in the current directory", async () => {
+    fixture.setAgentsResult({ data: [{ name: "reviewer" }] });
+
+    const output = await run({ title: "t", prompt: "p", agent: "plan" });
+
+    expect(output.error).toBe('Unknown agent "plan". Available agents: reviewer');
   });
 
   it("validates the agent before git is touched on a cross-project call", async () => {
@@ -1838,6 +2032,7 @@ describe("session_handoff hop cap (handoff.maxHops: 0 disables handoff)", () => 
     expect(Object.keys(output)).toEqual(["error"]);
     // The whole point of the early exit: a disabled handoff costs nothing.
     expect(fixture.messagesCalls).toEqual([]);
+    expect(fixture.agentsCalls).toEqual([]);
     expect(fixture.created).toEqual([]);
     expect(fixture.prompted).toEqual([]);
     expect(gitMock.calls).toEqual([]);

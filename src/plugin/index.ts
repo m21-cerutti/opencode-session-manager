@@ -475,6 +475,29 @@ const session_handoff = tool({
         );
       }
 
+      // (b2) agent resolution (pure, no RPC) — hard error on failure, nothing
+      // read or created yet. Runs before the history read so bad input costs
+      // nothing. Explicit args.agent wins; otherwise inherit the calling
+      // session's agent from `context.agent`. An explicit but
+      // empty/whitespace-only value is invalid (never silently falls back to
+      // the caller's agent). Validation against the agent list is (e2) below.
+      const agentInherited = args.agent === undefined;
+      let agent: string;
+      if (!agentInherited) {
+        agent = (args.agent as string).trim();
+        if (agent === "") {
+          throw new Error(`Invalid agent "${args.agent}": expected a non-empty agent name`);
+        }
+      } else {
+        agent = typeof context.agent === "string" ? context.agent.trim() : "";
+        if (agent === "") {
+          throw new Error(
+            "Could not resolve the calling session's current agent. " +
+              'Pass agent: "<name>" explicitly.'
+          );
+        }
+      }
+
       // (c) read the calling session's message history ONCE — reused below
       // for both the hop scan (d) and, when args.model is omitted, model
       // resolution (e). A failed/rejected lookup is now ALWAYS a hard
@@ -545,60 +568,66 @@ const session_handoff = tool({
       }
       const modelString = `${model.providerID}/${model.modelID}`;
 
-      // (e2) agent resolution — hard error on failure, nothing created yet.
-      // Explicit args.agent wins; otherwise inherit the calling session's
-      // agent from `context.agent`. An explicit but empty/whitespace-only
-      // value is invalid (never silently falls back to the caller's agent).
-      let agent: string;
-      if (args.agent !== undefined) {
-        agent = args.agent.trim();
-        if (agent === "") {
-          throw new Error(`Invalid agent "${args.agent}": expected a non-empty agent name`);
-        }
-      } else {
-        agent = typeof context.agent === "string" ? context.agent.trim() : "";
-        if (agent === "") {
-          throw new Error(
-            "Could not resolve the calling session's current agent. " +
-              'Pass agent: "<name>" explicitly.'
-          );
-        }
-      }
-
-      // Validate against the target project's agent list (the instance the new
-      // session will live in). Best-effort: if the client has no `app.agents`,
-      // or the lookup fails/returns an unusable shape, validation is skipped
-      // (fail open, with a warning) rather than blocking the handoff. Only a
-      // successfully fetched list that lacks `agent` is a hard error.
+      // (e2) agent validation against the target project's agent list (the
+      // instance the new session will live in), before session.create.
+      // - no `app.agents` on the client: skipped (debug log), fail open;
+      // - lookup throws or answers `{ error }`: hard error (fail closed);
+      // - `data` not an array: skipped with a warning, fail open;
+      // - otherwise the agent must be a valid handoff target: listed, not a
+      //   subagent, not hidden. Malformed entries are ignored.
       if (sessionClient.app?.agents) {
-        let agentList: Array<{ name: string }> | null = null;
-        let agentListProblem: string | null = null;
+        let agentsResponse;
         try {
-          const agentsResponse = await sessionClient.app.agents({
+          agentsResponse = await sessionClient.app.agents({
             query: { directory: targetDirectory },
           });
-          if (agentsResponse?.error !== undefined && agentsResponse.error !== null) {
-            agentListProblem = describeSdkError(agentsResponse.error);
-          } else if (!Array.isArray(agentsResponse?.data)) {
-            agentListProblem = "response carried no agent list";
-          } else {
-            agentList = agentsResponse.data;
-          }
         } catch (error) {
-          agentListProblem = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `Could not verify agent "${agent}": agent lookup failed (${
+              error instanceof Error ? error.message : String(error)
+            }).`
+          );
+        }
+        if (agentsResponse?.error !== undefined && agentsResponse.error !== null) {
+          throw new Error(
+            `Could not verify agent "${agent}": agent lookup failed (${describeSdkError(
+              agentsResponse.error
+            )}).`
+          );
         }
 
-        if (agentList === null) {
+        if (!Array.isArray(agentsResponse?.data)) {
           logWarn("session_handoff: agent list unavailable, skipping agent validation", {
             agent,
             directory: targetDirectory,
-            detail: agentListProblem,
+            detail: "response carried no agent list",
           });
-        } else if (!agentList.some((entry) => entry?.name === agent)) {
-          const names = agentList
-            .map((entry) => entry?.name)
-            .filter((name): name is string => typeof name === "string");
-          throw new Error(`Unknown agent "${agent}". Available agents: ${names.join(", ")}`);
+        } else {
+          const entries = (agentsResponse.data as unknown[]).filter(
+            (entry): entry is HandoffAgentEntry =>
+              typeof entry === "object" &&
+              entry !== null &&
+              typeof (entry as { name?: unknown }).name === "string"
+          );
+          const validNames = entries
+            .filter((entry) => entry.mode !== "subagent" && entry.hidden !== true)
+            .map((entry) => entry.name);
+
+          if (!validNames.includes(agent)) {
+            const available = validNames.length > 0 ? validNames.join(", ") : "(none)";
+            const reason = entries.some((entry) => entry.name === agent)
+              ? `Agent "${agent}" cannot be used for a handoff: it is a subagent or hidden agent.`
+              : `Unknown agent "${agent}".`;
+            // Fixed suffix order: cross-project note, then the inherited hint.
+            const crossProjectNote =
+              targetDirectory !== context.directory
+                ? ` (checked against the agents of ${targetDirectory})`
+                : "";
+            const inheritedHint = agentInherited ? ' Pass agent: "<name>" explicitly.' : "";
+            throw new Error(
+              `${reason} Available agents: ${available}${crossProjectNote}${inheritedHint}`
+            );
+          }
         }
       } else {
         logDebug("session_handoff: client has no app.agents, skipping agent validation", {
@@ -1269,10 +1298,21 @@ interface SessionClient {
   // `session_handoff` to validate `agent`, and skipped when absent.
   app?: {
     agents: (options?: { query?: { directory?: string } }) => Promise<{
-      data?: Array<{ name: string }>;
+      data?: HandoffAgentEntry[];
       error?: unknown;
     }>;
   };
+}
+
+/**
+ * One `client.app.agents` entry, reduced to what `session_handoff` reads.
+ * A valid handoff target has `mode !== "subagent"` and `hidden !== true`;
+ * missing fields count as valid ("primary"/"all" are valid too).
+ */
+interface HandoffAgentEntry {
+  name: string;
+  mode?: string;
+  hidden?: boolean;
 }
 
 /** Set once, inside the plugin factory — the only place the SDK client exists. */

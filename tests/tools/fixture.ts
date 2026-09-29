@@ -173,9 +173,23 @@ export interface SessionCreateCall {
  */
 export const DEFAULT_AGENT_NAMES = ["build", "plan", "general"] as const;
 
-/** The default `client.app.agents` reply: one `{ name }` entry per default agent. */
+/**
+ * One `client.app.agents` entry as the real SDK shapes it, reduced to the
+ * fields `session_handoff` reads. `mode: "subagent"` or `hidden: true` makes
+ * the agent an invalid handoff target; omitted fields count as valid.
+ */
+export interface FixtureAgent {
+  name: string;
+  mode?: "primary" | "subagent" | "all";
+  hidden?: boolean;
+}
+
+/**
+ * The default `client.app.agents` reply: one `{ name }` entry per default
+ * agent, no `mode`/`hidden`, so all three are valid handoff targets.
+ */
 export function defaultAgentsResult(): SessionAgentsResult {
-  return { data: DEFAULT_AGENT_NAMES.map((name) => ({ name })) };
+  return { data: DEFAULT_AGENT_NAMES.map((name): FixtureAgent => ({ name })) };
 }
 
 /** One recorded `client.app.agents` call, exactly as the plugin made it. */
@@ -185,8 +199,9 @@ export interface AgentsCall {
 
 /**
  * What the mocked `client.app.agents` resolves to (hey-api "fields" shape).
- * `data` is `unknown` on purpose: one test feeds it a non-array to prove the
- * plugin fails open on an unusable reply.
+ * `data` is normally a `FixtureAgent[]`, but typed `unknown` on purpose: tests
+ * feed it a non-array (fail-open path) or malformed entries (null, `{}`, a
+ * non-string `name`) that the plugin must ignore.
  */
 export interface SessionAgentsResult {
   data?: unknown;
