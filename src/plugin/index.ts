@@ -931,7 +931,8 @@ function generateTimestamp(): string {
  * Tool 6: Export session
  */
 const session_export = tool({
-  description: "Export session as Markdown or JSON",
+  description:
+    "Export a session as Markdown or JSON and WRITE it to a file under <project>/.opencode/exports/<sessionId>-<timestamp>.<ext> (also returns the content). Not read-only: it creates a file in the project.",
   args: {
     sessionId: tool.schema.string().describe("Session ID to export"),
     format: tool.schema
