@@ -49,6 +49,15 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
   after. It covers the `app.agents` field shapes, a valid primary agent, an
   unknown agent, a subagent and a hidden agent, inheritance from
   `ToolContext.agent`, and the `promptAsync` probe above.
+- **More live and linked-worktree tests**, tests only, no runtime change:
+  - Live L7: the real `opencode` CLI runs a DB-reading tool of this checkout's
+    bundle without crashing, plus `tests/live/bun-driver.test.ts`, which proves
+    the `bun:sqlite` driver under the embedded Bun (`e01fdb9`).
+  - Linked-worktree coverage with real `project.sandboxes` rows: git tiebreak,
+    tolerant parsing, the new handoff refusals, scope from a linked directory,
+    and live L8 (`eae1469`).
+  - `tests/live/all-tools.test.ts`: a minimal live smoke call for all 11 tools
+    (`5e42d46`).
 
 ### Fixed
 
@@ -59,6 +68,39 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
   path, so passing your **own** project's id could point the new session and the
   agent lookup at a differently spelled path (case, separators, or a linked
   worktree). Now an explicit own `projectId` keeps the **call's** directory.
+  *Superseded by `a474c69`:* a scoped handoff now always targets the project's
+  main `project.worktree`; see the linked-worktree entry under
+  [Changed](#changed).
+- **OpenCode CLI no longer crashes in the DB-reading tools** (`e7a80f1`). With
+  the opencode CLI (embedded Bun 1.3.14), every tool that reads the database
+  aborted the whole process inside `new Database()` with
+  `NAPI FATAL ERROR: Error::New napi_get_last_error_info` (exit 3). The cause is
+  a Bun Node-API 10 bug in loading `better-sqlite3@13`, fixed upstream by
+  [oven-sh/bun#36089](https://github.com/oven-sh/bun/pull/36089). The abort is
+  native, so the existing `try`/`catch` driver fallback never ran. Under Bun the
+  plugin now uses the built-in `bun:sqlite` (then `node:sqlite` as last resort)
+  and **never loads** `better-sqlite3`. Node and Electron (Desktop) are
+  unchanged: `better-sqlite3`, then `node:sqlite`. Design record:
+  [ADR-0002 addendum](docs/adr/0002_sqlite_vs_cli_vs_api.md#addendum-2026-10-05-per-runtime-driver-order)
+  (`7f25300`).
+- **The plugin entry exports only `default`** (`999616b`). OpenCode's loader
+  treats every named export as a plugin factory, so when the bundle was
+  referenced directly the exported scope helpers were called as plugins. They
+  moved to `src/runtime/scope.ts`, and a test guards the bundle's export list.
+- **Linked git worktrees resolve to their project** (`34c7fc5`, `fc31c84`).
+  A caller in a linked worktree was unscoped before, because only
+  `project.worktree` was matched. The current project is now the one whose
+  `project.worktree` matches the calling directory, or, failing that, the one
+  whose `project.sandboxes` lists it (both path-normalized), so a linked worktree
+  gets **same-project** access with no cross-project switch. Matching is
+  deterministic: a `worktree` match beats a `sandboxes` match, duplicate
+  `worktree` rows take the most recently updated project with a warning, and
+  several projects listing the same directory in `sandboxes` are decided by git
+  (`git rev-parse --path-format=absolute --git-common-dir`), else the most
+  recently updated one with a warning. An OpenCode without the `sandboxes`
+  column falls back to `worktree`-only matching. Design record:
+  [ADR-0004, linked-worktrees correction](docs/adr/0004_cross_project_permission_model.md#correction--linked-worktrees-2026-10-05)
+  (`2d12262`).
 
 ### Changed
 
@@ -75,6 +117,21 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
 - **The `agent` argument description** now says subagents and hidden agents are
   not valid targets and that a subagent caller must pass a primary agent
   explicitly (`b8c09e8`).
+- **Behaviour change: a scoped `session_handoff` always creates the session in
+  the project's main `project.worktree`** (`a474c69`), also when called from a
+  linked worktree, never in the caller's worktree or branch. When the call's own
+  directory already is the main worktree (equal up to case and separators), the
+  caller's spelling is kept. Only the unscoped fallback keeps the call's own
+  directory. New refusals, raised before the hop cap, history, git or any SDK
+  call, so nothing is created:
+  - `Refusing session_handoff: project <id> has no worktree recorded in OpenCode's project table.`
+  - `Refusing session_handoff: project <id> has no repository worktree (resolved to filesystem root <path>).`
+    (e.g. OpenCode's `global` project, `/`)
+  - `Project worktree not found on disk: <path> (project <id>); refusing to create a session in a missing directory.`
+
+  A project id with no `project` row at all still fails with
+  `Unknown project id: <id>`. Exact strings:
+  [docs/TOOL_SPEC.md](docs/TOOL_SPEC.md#tool-3-session_handoff).
 
 ### BREAKING CHANGES
 
