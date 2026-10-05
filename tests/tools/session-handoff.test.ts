@@ -14,9 +14,11 @@
  */
 
 import { tool } from "@opencode-ai/plugin";
-import { mkdirSync } from "node:fs";
-import { join, sep } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, parse, sep } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * Controllable stand-in for the three git helpers. `vi.hoisted` is required:
@@ -53,26 +55,11 @@ vi.mock("../../src/runtime/git", () => ({
     gitMock.calls.push({ fn: "getMainWorktreeBranch", directory });
     return gitMock.isRepo ? gitMock.mainWorktreeBranch : null;
   },
+  // Used by runtime/db.ts only to break a tie between two projects that list the
+  // same linked worktree. Never recorded in `gitMock.calls`: those assertions are
+  // about the handoff's own git use. `null` = "cannot decide".
+  getGitCommonDir: (): string | null => null,
 }));
-
-/**
- * Pass-through over the real `getProjectIdForDirectory`, with per-directory
- * overrides. Empty by default, so every other suite sees the real lookup. Lets
- * a test make a directory that is NOT the stored worktree (a linked worktree)
- * resolve to the current project, which the real exact-path lookup never does.
- */
-const projectIdMock = vi.hoisted(() => ({
-  overrides: new Map<string, string>(),
-}));
-
-vi.mock("../../src/runtime/db", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../src/runtime/db")>();
-  return {
-    ...actual,
-    getProjectIdForDirectory: (directory: string): string | null =>
-      projectIdMock.overrides.get(directory) ?? actual.getProjectIdForDirectory(directory),
-  };
-});
 
 import { crossProjectDeniedMessage } from "../../src/runtime/settings";
 import {
@@ -1472,29 +1459,6 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     ): Promise<Record<string, any>> =>
       JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(directory)));
 
-    it("linked-worktree-like directory: lists agents in and creates in the MAIN worktree, no note", async () => {
-      const linked = join(fixture.directory, "linked-worktree");
-      mkdirSync(linked, { recursive: true });
-      projectIdMock.overrides.set(linked, PROJECTS.main);
-      try {
-        const accepted = await runIn(linked, { title: "t", prompt: "p", projectId: PROJECTS.main });
-        expect(accepted.error).toBeUndefined();
-        expect(accepted.projectId).toBe(PROJECTS.main);
-        expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
-        expect(fixture.created[0].query?.directory).toBe(fixture.directory);
-
-        const rejected = await runIn(linked, {
-          title: "t",
-          prompt: "p",
-          projectId: PROJECTS.main,
-          agent: "nope",
-        });
-        expect(rejected.error).toBe('Unknown agent "nope". Available agents: build, plan, general');
-      } finally {
-        projectIdMock.overrides.clear();
-      }
-    });
-
     it("stored path differing in case/separators: no note, lookup in the call's directory", async () => {
       // Case and a trailing separator on every OS; forward slashes on Windows.
       let variant = fixture.directory.toUpperCase() + sep;
@@ -1519,6 +1483,309 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
       expect(fixture.created).toEqual([]);
       expect(fixture.prompted).toEqual([]);
     };
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Linked worktrees: a REAL `project.sandboxes` row, no lookup override
+//
+// OpenCode records a linked git worktree in the main project's `sandboxes`.
+// A handoff made from there is a same-project handoff and must land in the
+// project's MAIN worktree, never in the linked directory it was called from.
+// ---------------------------------------------------------------------------
+
+describe("session_handoff from a linked worktree (project.sandboxes)", () => {
+  let fixture: Fixture;
+  let linked: string;
+
+  const runIn = async (
+    directory: string,
+    args: Record<string, unknown>
+  ): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(directory)));
+
+  beforeAll(async () => {
+    linked = mkdtempSync(join(tmpdir(), "session-manager-linked-"));
+    fixture = await createFixture({
+      registerProject: true,
+      sandboxes: { [PROJECTS.main]: [linked] },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+    rmSync(linked, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  it("the linked directory is not the stored worktree (premise of the suite)", () => {
+    expect(linked).not.toBe(fixture.directory);
+  });
+
+  it("no projectId: allowed, resolved to the current project, targets the MAIN worktree", async () => {
+    const output = await runIn(linked, { title: "t", prompt: "p" });
+
+    expect(output.error).toBeUndefined();
+    expect(output.projectId).toBe(PROJECTS.main);
+    // Resolved through the sandbox row, so it is NOT the unscoped fallback.
+    expect(output.unscoped).toBeUndefined();
+    expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
+    expect(fixture.created).toEqual([
+      { body: { title: "t" }, query: { directory: fixture.directory } },
+    ]);
+    expect(fixture.prompted).toHaveLength(1);
+    expect(fixture.prompted[0].query).toEqual({ directory: fixture.directory });
+  });
+
+  it("its own explicit projectId: allowed, targets the MAIN worktree", async () => {
+    const output = await runIn(linked, { title: "t", prompt: "p", projectId: PROJECTS.main });
+
+    expect(output.error).toBeUndefined();
+    expect(output.projectId).toBe(PROJECTS.main);
+    expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
+    expect(fixture.created[0].query?.directory).toBe(fixture.directory);
+    expect(fixture.prompted[0].query?.directory).toBe(fixture.directory);
+  });
+
+  it("never addresses the linked directory in any SDK call", async () => {
+    await runIn(linked, { title: "t", prompt: "p" });
+
+    const directories = [
+      ...fixture.agentsCalls.map((call) => call.query?.directory),
+      ...fixture.created.map((call) => call.query?.directory),
+      ...fixture.prompted.map((call) => call.query?.directory),
+    ];
+    expect(directories).toHaveLength(3);
+    expect(directories).not.toContain(linked);
+  });
+
+  it("validates the agent against the MAIN worktree, with no cross-project note", async () => {
+    const output = await runIn(linked, {
+      title: "t",
+      prompt: "p",
+      projectId: PROJECTS.main,
+      agent: "nope",
+    });
+
+    expect(output.error).toBe('Unknown agent "nope". Available agents: build, plan, general');
+    expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
+    expect(fixture.created).toEqual([]);
+  });
+
+  it("resolves the base branch in the MAIN worktree", async () => {
+    const output = await runIn(linked, { title: "t", prompt: "p", baseBranch: "main" });
+
+    expect(output.error).toBeUndefined();
+    expect(output.baseBranch).toBe("main");
+    expect(gitMock.calls).toEqual([
+      { fn: "isGitRepo", directory: fixture.directory },
+      { fn: "branchExists", directory: fixture.directory, branch: "main" },
+    ]);
+  });
+
+  it("still denies a foreign projectId from the linked worktree", async () => {
+    const output = await runIn(linked, { title: "t", prompt: "p", projectId: PROJECTS.other });
+
+    expect(output.error).toBe(crossProjectDeniedMessage("session_handoff"));
+    expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
+    expect(fixture.agentsCalls).toEqual([]);
+    expect(fixture.messagesCalls).toEqual([]);
+  });
+
+  it("an unregistered sibling directory is still the unscoped fallback", async () => {
+    const stranger = mkdtempSync(join(tmpdir(), "session-manager-stranger-"));
+    try {
+      const output = await runIn(stranger, { title: "t", prompt: "p" });
+
+      expect(output.error).toBeUndefined();
+      expect(output.unscoped).toBe(true);
+      expect(fixture.created[0].query?.directory).toBe(stranger);
+    } finally {
+      rmSync(stranger, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// An unusable project worktree is a HARD error, raised before ANYTHING else
+//
+// The target is the project's MAIN `project.worktree`. If that is missing on
+// disk, empty, or a filesystem root, creating a session there would land it in
+// the wrong place (or nowhere), so the handoff refuses up front: no history
+// read, no agent lookup, no git, no session.
+// ---------------------------------------------------------------------------
+
+describe("session_handoff refuses an unusable project worktree", () => {
+  let fixture: Fixture;
+  /** A linked worktree registered in `prj_main.sandboxes`: the CALLER, so the
+   *  project still resolves while `prj_main.worktree` is being broken. */
+  let caller: string;
+
+  /** Rewrite `project.worktree` through a second connection to the fixture DB. */
+  const setWorktree = (projectId: string, worktree: string): void => {
+    const handle = new Database(fixture.dbPath);
+    try {
+      handle.prepare(`UPDATE project SET worktree = ? WHERE id = ?`).run(worktree, projectId);
+    } finally {
+      handle.close();
+    }
+  };
+
+  const runFrom = async (
+    directory: string,
+    args: Record<string, unknown> = {}
+  ): Promise<Record<string, any>> =>
+    JSON.parse(
+      await fixture.tools.session_handoff.execute({ title: "t", prompt: "p", ...args }, toolContext(directory))
+    );
+
+  const run = (args: Record<string, unknown> = {}): Promise<Record<string, any>> =>
+    runFrom(caller, args);
+
+  /** Nothing was read, listed, validated or created. */
+  const expectNothingHappened = (): void => {
+    expect(fixture.created).toEqual([]);
+    expect(fixture.prompted).toEqual([]);
+    expect(fixture.agentsCalls).toEqual([]);
+    // The history read (hop scan / model resolution) never ran.
+    expect(fixture.messagesCalls).toEqual([]);
+    expect(gitMock.calls).toEqual([]);
+  };
+
+  beforeAll(async () => {
+    caller = mkdtempSync(join(tmpdir(), "session-manager-caller-"));
+    fixture = await createFixture({
+      registerProject: true,
+      sandboxes: { [PROJECTS.main]: [caller] },
+      settings: { crossProject: { enabled: true, tools: { session_handoff: true } } },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+    rmSync(caller, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    gitMock.reset();
+    fixture.resetSessionMocks();
+  });
+
+  afterEach(() => {
+    setWorktree(PROJECTS.main, fixture.directory);
+    mkdirSync(PROJECT_PATHS.other, { recursive: true });
+  });
+
+  it("control: with a usable worktree the same call succeeds", async () => {
+    const output = await run();
+
+    expect(output.error).toBeUndefined();
+    expect(fixture.created).toHaveLength(1);
+  });
+
+  it("main worktree removed from disk: exact error, nothing created or read", async () => {
+    const removed = mkdtempSync(join(tmpdir(), "session-manager-removed-"));
+    rmSync(removed, { recursive: true, force: true });
+    setWorktree(PROJECTS.main, removed);
+
+    const output = await run();
+
+    expect(output.error).toBe(
+      `Project worktree not found on disk: ${removed} (project ${PROJECTS.main}); ` +
+        "refusing to create a session in a missing directory."
+    );
+    expect(output.sessionId).toBeUndefined();
+    expectNothingHappened();
+  });
+
+  it("the same refusal with an explicit own projectId", async () => {
+    const missing = join(fixture.directory, "no-such-worktree");
+    setWorktree(PROJECTS.main, missing);
+
+    const output = await run({ projectId: PROJECTS.main });
+
+    expect(output.error).toBe(
+      `Project worktree not found on disk: ${missing} (project ${PROJECTS.main}); ` +
+        "refusing to create a session in a missing directory."
+    );
+    expectNothingHappened();
+  });
+
+  it("a worktree that is a FILE, not a directory, counts as missing", async () => {
+    const file = join(fixture.directory, "worktree-is-a-file");
+    writeFileSync(file, "not a directory", "utf8");
+    setWorktree(PROJECTS.main, file);
+
+    const output = await run();
+
+    expect(output.error).toBe(
+      `Project worktree not found on disk: ${file} (project ${PROJECTS.main}); ` +
+        "refusing to create a session in a missing directory."
+    );
+    expectNothingHappened();
+  });
+
+  it("empty worktree: exact error, nothing created or read", async () => {
+    setWorktree(PROJECTS.main, "");
+
+    const output = await run();
+
+    expect(output.error).toBe(
+      `Refusing session_handoff: project ${PROJECTS.main} has no worktree recorded in ` +
+        "OpenCode's project table."
+    );
+    expect(output.sessionId).toBeUndefined();
+    expectNothingHappened();
+  });
+
+  it("filesystem-root worktree (like project `global`): exact error, nothing created or read", async () => {
+    const root = parse(tmpdir()).root;
+    setWorktree(PROJECTS.main, root);
+
+    const output = await run();
+
+    expect(output.error).toBe(
+      `Refusing session_handoff: project ${PROJECTS.main} has no repository worktree ` +
+        `(resolved to filesystem root ${root}).`
+    );
+    expect(output.sessionId).toBeUndefined();
+    expectNothingHappened();
+  });
+
+  it("cross-project target whose worktree is missing on disk: exact error, nothing created or read", async () => {
+    rmSync(PROJECT_PATHS.other, { recursive: true, force: true });
+
+    // Called from the fixture directory: the project-level settings file that
+    // enables cross-project access lives there, not in the linked `caller`.
+    const output = await runFrom(fixture.directory, { projectId: PROJECTS.other });
+
+    expect(output.error).toBe(
+      `Project worktree not found on disk: ${PROJECT_PATHS.other} (project ${PROJECTS.other}); ` +
+        "refusing to create a session in a missing directory."
+    );
+    expect(output.sessionId).toBeUndefined();
+    expectNothingHappened();
+  });
+
+  it("cross-project target with an empty worktree: exact error, nothing created or read", async () => {
+    setWorktree(PROJECTS.other, "");
+
+    try {
+      const output = await runFrom(fixture.directory, { projectId: PROJECTS.other });
+
+      expect(output.error).toBe(
+        `Refusing session_handoff: project ${PROJECTS.other} has no worktree recorded in ` +
+          "OpenCode's project table."
+      );
+      expectNothingHappened();
+    } finally {
+      setWorktree(PROJECTS.other, PROJECT_PATHS.other);
+    }
   });
 });
 

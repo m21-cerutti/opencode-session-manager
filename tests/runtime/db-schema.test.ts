@@ -20,6 +20,7 @@
  * `$OPENCODE_DB` is honoured first, via the plugin's own probe list.
  */
 
+import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -29,6 +30,7 @@ import { dbPathCandidates, inspectSchema, REQUIRED_COLUMNS } from "../../src/run
 import { __setDb, listProjects, listSessions } from "../../src/runtime/db";
 import { resetLogger } from "../../src/runtime/logger";
 import { openReadOnly, type SqlDatabase } from "../../src/runtime/sqlite";
+import { asSqlDatabase, FIXTURE_SCHEMA } from "../tools/fixture";
 
 /** First existing candidate from the plugin's own probe list, or null. */
 const candidates = dbPathCandidates();
@@ -228,6 +230,57 @@ describe.skipIf(dbPath === null)("real OpenCode database schema", () => {
 
       expect(typeof total).toBe("number");
       expect(sessions.length).toBeLessThanOrEqual(3);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// `project.sandboxes` is OPTIONAL (linked-worktree resolution, B1/B2)
+//
+// Older OpenCode versions have no such column. `getProjectIdForDirectory` reads
+// it only when `PRAGMA table_info(project)` lists it, so the drift guard must
+// NOT demand it: requiring it would make `assertSchema` refuse to initialise
+// the plugin on a database that works fine. Runs on throwaway in-memory
+// databases, so it is not skipped on CI (unlike the real-database suite above).
+// ---------------------------------------------------------------------------
+
+describe("project.sandboxes is optional for the drift guard", () => {
+  const withHandle = (dropSandboxes: boolean, check: (db: SqlDatabase) => void): void => {
+    const handle = new Database(":memory:");
+    try {
+      handle.exec(FIXTURE_SCHEMA);
+      if (dropSandboxes) {
+        handle.exec(`ALTER TABLE project DROP COLUMN sandboxes`);
+      }
+      check(asSqlDatabase(handle, ":memory:"));
+    } finally {
+      handle.close();
+    }
+  };
+
+  it("is not listed in REQUIRED_COLUMNS", () => {
+    expect(REQUIRED_COLUMNS.project).not.toContain("sandboxes");
+  });
+
+  it("the guard reports no drift on a schema WITHOUT the column (older OpenCode)", () => {
+    withHandle(true, (db) => {
+      const columns = (db.prepare(`PRAGMA table_info(project)`).all() as Array<{ name: string }>).map(
+        (row) => row.name
+      );
+      expect(columns).not.toContain("sandboxes");
+
+      expect(inspectSchema(db)).toEqual({ missingTables: [], missingColumns: [] });
+    });
+  });
+
+  it("the guard reports no drift on a schema WITH the column either", () => {
+    withHandle(false, (db) => {
+      const columns = (db.prepare(`PRAGMA table_info(project)`).all() as Array<{ name: string }>).map(
+        (row) => row.name
+      );
+      expect(columns).toContain("sandboxes");
+
+      expect(inspectSchema(db)).toEqual({ missingTables: [], missingColumns: [] });
     });
   });
 });

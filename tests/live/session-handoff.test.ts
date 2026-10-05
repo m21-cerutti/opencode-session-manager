@@ -15,13 +15,17 @@
  * is deleted in afterAll (and swept again at the next run's start).
  */
 
+import Database from "better-sqlite3";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { OpencodeClient } from "@opencode-ai/sdk";
 
+import { dbPathCandidates } from "../../src/runtime/config";
 import {
   CONTEXT_PROBE_TOOL,
   createFixtureProject,
   createIsolatedConfigHome,
+  canonicalDirectory,
+  createLinkedWorktree,
   FIXTURE_DIR,
   LIVE,
   LIVE_TEST_MODEL,
@@ -29,8 +33,10 @@ import {
   listFixtureSessions,
   loadBuiltPlugin,
   NO_LLM_MODEL,
+  removeLinkedWorktree,
   rmWithRetry,
   runDebugTool,
+  sameDirectory,
   startLiveServer,
   sweepFixtureSessions,
   waitForUserMessage,
@@ -297,6 +303,120 @@ describe.skipIf(!LIVE)("live: session_handoff on a real opencode server (A8)", (
       expect(Array.isArray(parsed.sessions), `session_list output has no sessions array: ${probe.output}`).toBe(true);
     } finally {
       await rmWithRetry(isolated.dir);
+    }
+  });
+
+  /**
+   * `project.sandboxes` of the project that owns `directory`, as OpenCode
+   * recorded it: first from the server's own `project.current` payload (the
+   * published SDK type omits the field, the payload may carry it), else from the
+   * real DB, read-only. `null` = could not be determined.
+   */
+  async function recordedSandboxes(directory: string): Promise<string[] | null> {
+    const current = await client.project.current({ query: { directory } });
+    const project = current.data as unknown as { id?: string; sandboxes?: unknown } | undefined;
+    if (Array.isArray(project?.sandboxes)) {
+      return project.sandboxes.filter((entry): entry is string => typeof entry === "string");
+    }
+    const dbPath = dbPathCandidates().find((candidate) => candidate.exists)?.path;
+    if (!dbPath || !project?.id) return null;
+    const handle = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      const row = handle.prepare("SELECT sandboxes FROM project WHERE id = ?").get(project.id) as
+        | { sandboxes?: unknown }
+        | undefined;
+      if (typeof row?.sandboxes !== "string") return null;
+      const parsed: unknown = JSON.parse(row.sandboxes);
+      return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : null;
+    } catch {
+      return null;
+    } finally {
+      handle.close();
+    }
+  }
+
+  test("L8: a handoff made from a LINKED git worktree creates its session in the MAIN worktree", async (context) => {
+    const primary = pickAgent((a) => a.mode === "primary" && a.hidden !== true, ["build", "plan"]);
+    expect(primary, "no visible primary agent on the live server").toBeDefined();
+
+    const created = createLinkedWorktree();
+    // OpenCode records and reports CANONICAL paths (symlinks resolved; `tmp/` is
+    // a symlink in a worktree checkout), and is what hands a tool its
+    // `ToolContext.directory`. Use that spelling for everything below.
+    const linked = canonicalDirectory(created);
+    const isLinked = (path: string): boolean => sameDirectory(canonicalDirectory(path), linked);
+    // Every session this test creates, so the `finally` deletes exactly those.
+    const createdSessions: Array<{ id: string; directory?: string }> = [];
+    try {
+      // OpenCode records a linked worktree in `project.sandboxes` when an
+      // instance boots in it. Any request addressed at that directory does it.
+      await client.session.list({ query: { directory: linked } });
+
+      let sandboxes: string[] | null = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        sandboxes = await recordedSandboxes(linked);
+        if (sandboxes?.some(isLinked)) break;
+        await new Promise((done) => setTimeout(done, 500));
+      }
+      console.info(`[live][L8] project.sandboxes after booting an instance in ${linked}: ${JSON.stringify(sandboxes)}`);
+      if (!sandboxes?.some(isLinked)) {
+        // Not faked: without the registration there is no linked-worktree row to
+        // resolve, so there is nothing for the plugin to be tested against.
+        console.info(
+          "[live][L8] SKIPPED: this OpenCode did not record the linked worktree in project.sandboxes " +
+            "(or the field could not be read), so the scenario cannot be set up for real."
+        );
+        context.skip();
+        return;
+      }
+
+      const current = await client.project.current({ query: { directory: linked } });
+      const projectId = current.data?.id;
+      expect(projectId, "project.current returned no id for the linked worktree").toBeDefined();
+
+      // The same handoff twice: with no projectId (resolved from the linked
+      // directory through `sandboxes`) and with the project's OWN id.
+      for (const variant of [{ label: "no projectId", extra: {} }, { label: "own projectId", extra: { projectId } }]) {
+        const prompt = `live-test L8 prompt (${variant.label})`;
+        const result = await tools.session_handoff.execute(
+          { title: `live-test L8 ${variant.label}`, prompt, agent: primary!.name, model: LIVE_TEST_MODEL, ...variant.extra },
+          { ...liveToolContext(callerId, primary!.name), directory: linked, worktree: linked }
+        );
+        const handoffResult = JSON.parse(result) as HandoffResult;
+        expect(handoffResult.error, `${variant.label}: ${handoffResult.error}`).toBeUndefined();
+        expect(handoffResult.sessionId).toMatch(/^ses_/);
+        const sessionId = handoffResult.sessionId!;
+        createdSessions.push({ id: sessionId });
+
+        const fetched = await client.session.get({ path: { id: sessionId }, query: { directory: FIXTURE_DIR } });
+        expect(fetched.error, JSON.stringify(fetched.error)).toBeUndefined();
+        const directory = fetched.data?.directory;
+        createdSessions[createdSessions.length - 1].directory = directory;
+        console.info(`[live][L8] handoff (${variant.label}) from ${linked} created session ${sessionId} in ${directory}`);
+
+        expect(directory, "the session has no directory").toBeDefined();
+        expect(
+          sameDirectory(canonicalDirectory(directory!), canonicalDirectory(FIXTURE_DIR)),
+          `${variant.label}: created in ${directory}, expected the main fixture directory ${FIXTURE_DIR}`
+        ).toBe(true);
+        expect(isLinked(directory!), `${variant.label}: the session was created in the LINKED worktree`).toBe(false);
+
+        // The prompt was delivered to that session, in the main worktree's instance.
+        const message = await waitForUserMessage(client, sessionId);
+        await stopIfRealModel(sessionId);
+        expect(message, `${variant.label}: the handoff session never recorded a user message`).not.toBeNull();
+        expect(message!.text).toContain(prompt);
+      }
+    } finally {
+      for (const session of createdSessions) {
+        // Only sessions this test created, in the fixture project.
+        await client.session
+          .delete({ path: { id: session.id }, query: { directory: session.directory ?? FIXTURE_DIR } })
+          .catch(() => undefined);
+      }
+      // Release the server's hold on the linked directory before removing it.
+      await client.instance.dispose({ query: { directory: linked } }).catch(() => undefined);
+      await removeLinkedWorktree();
     }
   });
 });

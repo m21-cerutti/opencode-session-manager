@@ -10,14 +10,38 @@
  */
 
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __setDb, getProjectIdForDirectory, listProjects } from "../../src/runtime/db";
-import { resetLogger } from "../../src/runtime/logger";
+/**
+ * Controllable stand-in for `getGitCommonDir`, the only git helper db.ts uses
+ * (the sandbox tie-break). `vi.hoisted`: the mock factory runs before any plain
+ * top-level `const` of this file is initialised. Never shells out to a real repo.
+ */
+const gitMock = vi.hoisted(() => ({
+  /** What `getGitCommonDir` answers; `null` = git cannot decide. */
+  commonDir: null as string | null,
+  /** Every directory `getGitCommonDir` was asked about, in call order. */
+  calls: [] as string[],
+}));
+
+vi.mock("../../src/runtime/git", () => ({
+  getGitCommonDir: (directory: string): string | null => {
+    gitMock.calls.push(directory);
+    return gitMock.commonDir;
+  },
+}));
+
+import {
+  __setDb,
+  getProjectIdForDirectory,
+  getProjectWorktree,
+  listProjects,
+} from "../../src/runtime/db";
+import { resetLogger, setLogClient } from "../../src/runtime/logger";
 import { asSqlDatabase } from "../tools/fixture";
 
 /** Epoch MILLISECONDS, like the real schema. */
@@ -375,6 +399,402 @@ describe("listProjects pagination and pathContains", () => {
 
       expect(total).toBe(5);
       expect(projects.map((project) => project.id)).toEqual(["prj_plain"]);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// `project.sandboxes` — linked git worktrees (B1/B2 behaviour, tested in B3)
+//
+// OpenCode records a linked worktree of a repo in the MAIN project's
+// `sandboxes` (a JSON array of paths), not in `worktree`. A call made from such
+// a directory must resolve to the main project, deterministically, and never
+// throw on a malformed value. `getGitCommonDir` is mocked (see the top of this
+// file) so the tie-break is exercised without a real repository.
+// ---------------------------------------------------------------------------
+
+describe("getProjectIdForDirectory with project.sandboxes", () => {
+  const MAIN_A = resolve("/sb/main-a");
+  const MAIN_B = resolve("/sb/main-b");
+  /** A linked worktree directory. Never created on disk. */
+  const LINKED = resolve("/sb/linked");
+
+  const WITH_SANDBOXES = `
+    CREATE TABLE project (
+      id           TEXT PRIMARY KEY,
+      worktree     TEXT,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL,
+      sandboxes    TEXT
+    );`;
+  const WITHOUT_SANDBOXES = `
+    CREATE TABLE project (
+      id           TEXT PRIMARY KEY,
+      worktree     TEXT,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL
+    );`;
+
+  let directory: string;
+  let handle: Database.Database;
+  let hasColumn: boolean;
+  let warnings: Array<Record<string, any>>;
+
+  /** A fresh DB (one per test) injected into the runtime. */
+  const open = (schema: string, column = true): void => {
+    hasColumn = column;
+    const dbPath = join(directory, "sandboxes.db");
+    handle = new Database(dbPath);
+    handle.exec(schema);
+    __setDb(asSqlDatabase(handle, dbPath));
+  };
+
+  /** `sandboxes` is a JSON array, a raw string (malformed on purpose), or NULL. */
+  const add = (
+    id: string,
+    worktree: string | null,
+    sandboxes: string[] | string | null = [],
+    updated = T0
+  ): void => {
+    if (!hasColumn) {
+      handle
+        .prepare(`INSERT INTO project (id, worktree, time_created, time_updated) VALUES (?, ?, ?, ?)`)
+        .run(id, worktree, T0, updated);
+      return;
+    }
+    const raw = Array.isArray(sandboxes) ? JSON.stringify(sandboxes) : sandboxes;
+    handle
+      .prepare(
+        `INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, worktree, T0, updated, raw);
+  };
+
+  const warned = (): Array<Record<string, any>> =>
+    warnings.filter((entry) => entry.level === "warn");
+
+  const posix = (path: string): string => path.replace(/\\/g, "/");
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), "session-manager-sandboxes-"));
+    gitMock.commonDir = null;
+    gitMock.calls = [];
+    warnings = [];
+    setLogClient({
+      app: {
+        log: async ({ body }) => {
+          warnings.push(body);
+          return {};
+        },
+      },
+    });
+  });
+
+  afterEach(() => {
+    __setDb(null);
+    resetLogger();
+    handle?.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  describe("sandbox match", () => {
+    it("returns the project that lists the directory in its sandboxes", () => {
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, [LINKED]);
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_main");
+      // The main worktree itself still resolves to the same project.
+      expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_main");
+      expect(warned()).toEqual([]);
+      expect(gitMock.calls).toEqual([]);
+    });
+
+    it("matches any entry of a multi-entry sandboxes array", () => {
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, [resolve("/sb/other-linked"), LINKED]);
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_main");
+    });
+
+    it("returns null for a directory no worktree or sandbox owns", () => {
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, [LINKED]);
+
+      expect(getProjectIdForDirectory(resolve("/sb/unrelated"))).toBeNull();
+    });
+
+    // Stored spelling x queried spelling: separators, case, trailing separator.
+    const spellings: Array<[label: string, apply: (path: string) => string]> = [
+      ["as resolved", (path) => path],
+      ["with forward slashes", posix],
+      ["upper-cased", (path) => path.toUpperCase()],
+      ["with a trailing separator", (path) => `${path}${sep}`],
+    ];
+
+    it.each(spellings)("matches a sandbox STORED %s, whichever way it is queried", (_label, store) => {
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, [store(LINKED)]);
+
+      for (const [queriedLabel, query] of spellings) {
+        expect(getProjectIdForDirectory(query(LINKED)), `queried ${queriedLabel}`).toBe("prj_main");
+      }
+      expect(warned()).toEqual([]);
+    });
+  });
+
+  describe("stale sandbox entries", () => {
+    it("matches only the EXACT recorded path, never a parent or a child", () => {
+      const gone = resolve("/sb/gone/linked");
+      expect(existsSync(gone), "the recorded sandbox must be missing on disk").toBe(false);
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, [gone]);
+
+      // The directory is gone, but the row is still authoritative for its path.
+      expect(getProjectIdForDirectory(gone)).toBe("prj_main");
+      expect(getProjectIdForDirectory(resolve("/sb/gone"))).toBeNull();
+      expect(getProjectIdForDirectory(resolve("/sb/gone/linked/src"))).toBeNull();
+      expect(getProjectIdForDirectory(resolve("/sb"))).toBeNull();
+    });
+  });
+
+  describe("worktree vs sandbox", () => {
+    it("a worktree match beats a sandbox match, and warns", () => {
+      open(WITH_SANDBOXES);
+      // prj_sb is the MORE recently updated, so row order alone would pick it.
+      add("prj_wt", MAIN_A, [], T0);
+      add("prj_sb", MAIN_B, [MAIN_A], T0 + 1_000);
+
+      expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_wt");
+
+      const [warning, ...rest] = warned();
+      expect(rest).toEqual([]);
+      expect(warning.message).toBe(
+        "directory matches more than one project; using first worktree match"
+      );
+      expect(warning.extra?.chosen).toBe("prj_wt");
+      expect(String(warning.extra?.projectIds)).toContain("prj_wt");
+      expect(String(warning.extra?.projectIds)).toContain("prj_sb");
+      // A worktree match needs no git help.
+      expect(gitMock.calls).toEqual([]);
+    });
+
+    it("does not warn when the directory matches exactly one project", () => {
+      open(WITH_SANDBOXES);
+      add("prj_a", MAIN_A, [LINKED]);
+      add("prj_b", MAIN_B, [resolve("/sb/b-linked")]);
+
+      expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_a");
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_a");
+      expect(warned()).toEqual([]);
+    });
+  });
+
+  describe("duplicate worktree rows (C4)", () => {
+    it("picks the most recently updated project, deterministically, and warns", () => {
+      open(WITH_SANDBOXES);
+      // The winner is inserted LAST and sorts LAST by id: only ORDER BY decides.
+      add("prj_a_old", MAIN_A, [], T0);
+      add("prj_b_mid", MAIN_A, [], T0 + 500);
+      add("prj_z_new", MAIN_A, [], T0 + 1_000);
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_z_new");
+      }
+
+      expect(warned()).toHaveLength(3);
+      for (const warning of warned()) {
+        expect(warning.message).toBe(
+          "directory matches more than one project; using first worktree match"
+        );
+        expect(warning.extra?.chosen).toBe("prj_z_new");
+      }
+    });
+
+    it("breaks a time_updated tie by project id", () => {
+      open(WITH_SANDBOXES);
+      add("prj_b", MAIN_A, [], T0);
+      add("prj_a", MAIN_A, [], T0);
+
+      expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_a");
+      expect(warned()).toHaveLength(1);
+      expect(warned()[0].extra?.chosen).toBe("prj_a");
+    });
+
+    it("also applies without a sandboxes column", () => {
+      open(WITHOUT_SANDBOXES, false);
+      add("prj_old", MAIN_A, null, T0);
+      add("prj_new", MAIN_A, null, T0 + 1_000);
+
+      expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_new");
+      expect(warned()).toHaveLength(1);
+    });
+  });
+
+  describe("two projects list the same sandbox (git tie-break)", () => {
+    // prj_a is the most recently updated, so it is "first" without git's help.
+    const seedTwoOwners = (): void => {
+      open(WITH_SANDBOXES);
+      add("prj_a", MAIN_A, [LINKED], T0 + 1_000);
+      add("prj_b", MAIN_B, [LINKED], T0);
+    };
+
+    it("picks the candidate whose worktree is the parent of the git common dir", () => {
+      seedTwoOwners();
+      gitMock.commonDir = join(MAIN_B, ".git");
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_b");
+      expect(gitMock.calls).toEqual([LINKED]);
+      expect(warned()).toEqual([]);
+    });
+
+    it("picks the other candidate when git points at the other repository", () => {
+      seedTwoOwners();
+      gitMock.commonDir = join(MAIN_A, ".git");
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_a");
+      expect(warned()).toEqual([]);
+    });
+
+    it("compares the git common dir path-normalized (case, trailing separator)", () => {
+      seedTwoOwners();
+      gitMock.commonDir = `${posix(join(MAIN_B, ".git")).toUpperCase()}`;
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_b");
+    });
+
+    it("falls back to the first candidate and warns when git cannot decide (null)", () => {
+      seedTwoOwners();
+      gitMock.commonDir = null;
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_a");
+
+      const [warning, ...rest] = warned();
+      expect(rest).toEqual([]);
+      expect(warning.message).toBe(
+        "directory is a sandbox of more than one project and git could not decide; using first"
+      );
+      expect(warning.extra?.chosen).toBe("prj_a");
+      expect(String(warning.extra?.projectIds)).toContain("prj_a");
+      expect(String(warning.extra?.projectIds)).toContain("prj_b");
+    });
+
+    it("falls back to the first candidate and warns when git names an unrelated repository", () => {
+      seedTwoOwners();
+      gitMock.commonDir = join(resolve("/sb/stranger"), ".git");
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_a");
+      expect(warned()).toHaveLength(1);
+      expect(warned()[0].extra?.chosen).toBe("prj_a");
+    });
+
+    it("is deterministic across repeated calls", () => {
+      seedTwoOwners();
+
+      const answers = [1, 2, 3].map(() => getProjectIdForDirectory(LINKED));
+
+      expect(answers).toEqual(["prj_a", "prj_a", "prj_a"]);
+    });
+
+    it("never asks git when only one project lists the sandbox", () => {
+      open(WITH_SANDBOXES);
+      add("prj_a", MAIN_A, [LINKED, LINKED]); // the same project twice is one candidate
+      add("prj_b", MAIN_B, []);
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_a");
+      expect(gitMock.calls).toEqual([]);
+      expect(warned()).toEqual([]);
+    });
+  });
+
+  describe("tolerant parsing of the sandboxes value", () => {
+    const unusable: Array<[label: string, raw: string | null]> = [
+      ["NULL", null],
+      ["an empty string", ""],
+      ["whitespace", "   "],
+      ["malformed JSON", "[not json"],
+      ["a JSON object", `{"path":"${posix(LINKED)}"}`],
+      ["a JSON string", JSON.stringify(LINKED)],
+      ["a JSON number", "42"],
+      ["JSON null", "null"],
+      ["an empty array", "[]"],
+      ["an array of non-strings", `[1, null, {"path": "x"}, [], true]`],
+      ["an array holding only an empty string", `[""]`],
+    ];
+
+    it.each(unusable)("%s: no throw, no match", (_label, raw) => {
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, raw);
+
+      expect(() => getProjectIdForDirectory(LINKED)).not.toThrow();
+      expect(getProjectIdForDirectory(LINKED)).toBeNull();
+      // The row's own worktree is unaffected.
+      expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_main");
+    });
+
+    it("an empty-string entry does NOT turn into the current directory", () => {
+      // path.resolve("") is the CWD: a naive normalize would match it.
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, [""]);
+
+      expect(getProjectIdForDirectory(process.cwd())).toBeNull();
+    });
+
+    it("ignores junk entries but still honours the string entries around them", () => {
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A, `[1, null, ${JSON.stringify(LINKED)}, {"x": 1}]`);
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_main");
+    });
+
+    it("a bad row never hides a good row", () => {
+      open(WITH_SANDBOXES);
+      add("prj_bad", MAIN_B, "[not json", T0 + 1_000);
+      add("prj_good", MAIN_A, [LINKED], T0);
+
+      expect(getProjectIdForDirectory(LINKED)).toBe("prj_good");
+    });
+  });
+
+  describe("database without a sandboxes column (older OpenCode)", () => {
+    it("still matches the worktree", () => {
+      open(WITHOUT_SANDBOXES, false);
+      add("prj_main", MAIN_A, null);
+
+      expect(getProjectIdForDirectory(MAIN_A)).toBe("prj_main");
+      expect(getProjectIdForDirectory(`${MAIN_A.toUpperCase()}${sep}`)).toBe("prj_main");
+    });
+
+    it("returns null for a directory that is not a worktree, without throwing", () => {
+      open(WITHOUT_SANDBOXES, false);
+      add("prj_main", MAIN_A, null);
+
+      expect(() => getProjectIdForDirectory(LINKED)).not.toThrow();
+      expect(getProjectIdForDirectory(LINKED)).toBeNull();
+      expect(gitMock.calls).toEqual([]);
+      expect(warned()).toEqual([]);
+    });
+  });
+
+  describe("getProjectWorktree", () => {
+    it("returns undefined / null / the path for no row / empty worktree / a worktree", () => {
+      open(WITH_SANDBOXES);
+      add("prj_main", MAIN_A);
+      add("prj_empty", "");
+      add("prj_null", null);
+      const db = asSqlDatabase(handle, join(directory, "sandboxes.db"));
+
+      expect(getProjectWorktree(db, "prj_missing")).toBeUndefined();
+      expect(getProjectWorktree(db, "prj_empty")).toBeNull();
+      expect(getProjectWorktree(db, "prj_null")).toBeNull();
+      expect(getProjectWorktree(db, "prj_main")).toBe(MAIN_A);
+    });
+
+    it("returns the stored spelling untouched (no normalization)", () => {
+      open(WITH_SANDBOXES);
+      add("prj_posix", "/sb/Mixed/Case/");
+      const db = asSqlDatabase(handle, join(directory, "sandboxes.db"));
+
+      expect(getProjectWorktree(db, "prj_posix")).toBe("/sb/Mixed/Case/");
     });
   });
 });

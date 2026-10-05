@@ -67,7 +67,8 @@ CREATE TABLE project (
   id           TEXT PRIMARY KEY,
   worktree     TEXT NOT NULL,
   time_created INTEGER NOT NULL,
-  time_updated INTEGER NOT NULL
+  time_updated INTEGER NOT NULL,
+  sandboxes    TEXT NOT NULL DEFAULT '[]'
 );
 `;
 
@@ -338,6 +339,14 @@ export interface FixtureOptions {
    * (cross-project disabled).
    */
   settings?: Record<string, unknown> | string;
+  /**
+   * Linked-worktree directories to record in `project.sandboxes`, keyed by
+   * project id (e.g. `{ [PROJECTS.main]: [linkedDir] }`). Stored as a JSON
+   * array, like OpenCode does. Projects not listed keep the default `'[]'`.
+   * The directories are NOT created: the caller makes them when a test needs
+   * them to exist on disk.
+   */
+  sandboxes?: Record<string, string[]>;
 }
 
 export interface Fixture {
@@ -408,16 +417,21 @@ export interface FixtureTool {
   execute(args: unknown, context: unknown): Promise<string>;
 }
 
-function seed(db: Database.Database, mainWorktree: string): void {
+function seed(
+  db: Database.Database,
+  mainWorktree: string,
+  sandboxes: Record<string, string[]> = {}
+): void {
   db.exec(FIXTURE_SCHEMA);
 
   const insertProject = db.prepare(
-    `INSERT INTO project (id, worktree, time_created, time_updated)
-     VALUES (?, ?, ?, ?)`
+    `INSERT INTO project (id, worktree, time_created, time_updated, sandboxes)
+     VALUES (?, ?, ?, ?, ?)`
   );
-  insertProject.run(PROJECTS.main, mainWorktree, T0, T0 + 900_000);
-  insertProject.run(PROJECTS.other, PROJECT_PATHS.other, T0, T0 + 100_000);
-  insertProject.run(PROJECTS.empty, PROJECT_PATHS.empty, T0, T0);
+  const sandboxesOf = (projectId: string): string => JSON.stringify(sandboxes[projectId] ?? []);
+  insertProject.run(PROJECTS.main, mainWorktree, T0, T0 + 900_000, sandboxesOf(PROJECTS.main));
+  insertProject.run(PROJECTS.other, PROJECT_PATHS.other, T0, T0 + 100_000, sandboxesOf(PROJECTS.other));
+  insertProject.run(PROJECTS.empty, PROJECT_PATHS.empty, T0, T0, sandboxesOf(PROJECTS.empty));
 
   const insertSession = db.prepare(
     `INSERT INTO session (id, parent_id, project_id, workspace_id, title,
@@ -612,7 +626,7 @@ export function asSqlDatabase(handle: Database.Database, path: string): SqlDatab
  * Call `cleanup()` in `afterAll`.
  */
 export async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
-  const { registerProject = true, settings } = options;
+  const { registerProject = true, settings, sandboxes } = options;
 
   const directory = mkdtempSync(join(tmpdir(), "session-manager-tools-"));
   const dbPath = join(directory, "fixture.db");
@@ -644,7 +658,7 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
   }
 
   const handle = new Database(dbPath);
-  seed(handle, registerProject ? directory : PROJECT_PATHS.unregisteredMain);
+  seed(handle, registerProject ? directory : PROJECT_PATHS.unregisteredMain, sandboxes);
 
   const db = asSqlDatabase(handle, dbPath);
   __setDb(db);

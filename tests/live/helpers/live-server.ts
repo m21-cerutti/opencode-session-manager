@@ -28,7 +28,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -253,6 +253,37 @@ export async function createFixtureProject(): Promise<string> {
   return FIXTURE_DIR;
 }
 
+/** A linked git worktree of the fixture repo (`tmp/live/linked`, gitignored). */
+export const LINKED_DIR = join(LIVE_DIR, "linked");
+const LINKED_BRANCH = "live-linked";
+
+/**
+ * `git worktree add` a linked worktree of the FIXTURE repo (never of this
+ * repository), on its own branch. Recreates it if an interrupted run left one.
+ * Pair with `removeLinkedWorktree`.
+ */
+export function createLinkedWorktree(): string {
+  rmSync(LINKED_DIR, { recursive: true, force: true });
+  git(FIXTURE_DIR, ["worktree", "prune"]);
+  git(FIXTURE_DIR, ["worktree", "add", "-q", "-B", LINKED_BRANCH, LINKED_DIR]);
+  return LINKED_DIR;
+}
+
+/** `git worktree remove --force` the linked worktree, then make sure it is gone. Never throws. */
+export async function removeLinkedWorktree(): Promise<void> {
+  try {
+    git(FIXTURE_DIR, ["worktree", "remove", "--force", LINKED_DIR]);
+  } catch {
+    // Already removed, or the fixture repo itself is gone: the rm below covers it.
+  }
+  await rmWithRetry(LINKED_DIR);
+  try {
+    git(FIXTURE_DIR, ["worktree", "prune"]);
+  } catch {
+    // Fixture repo already deleted.
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Live server
 // ---------------------------------------------------------------------------
@@ -353,7 +384,20 @@ export async function startLiveServer(cwd: string, timeoutMs = 60_000): Promise<
 // Session helpers
 // ---------------------------------------------------------------------------
 
-function sameDirectory(a: string, b: string): boolean {
+/**
+ * `path` with symlinks resolved (a junction/symlinked `tmp/` is routine in a
+ * worktree checkout), or just `resolve(path)` when it does not exist (a stale
+ * `project.sandboxes` entry). OpenCode records and reports canonical paths.
+ */
+export function canonicalDirectory(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+export function sameDirectory(a: string, b: string): boolean {
   const norm = (p: string): string => {
     const r = resolve(p);
     return process.platform === "win32" ? r.toLowerCase() : r;

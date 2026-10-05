@@ -18,7 +18,8 @@
  */
 
 import Database from "better-sqlite3";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -693,5 +694,112 @@ describe("project scoping (master switch on, per-tool flag off)", () => {
 
     expect(output.success).toBe(false);
     expect(output.error).toBe(crossProjectDeniedMessage("session_list_projects"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E — a call made from a LINKED worktree registered in `project.sandboxes`
+//
+// OpenCode records a linked git worktree of a repo under the main project's
+// `sandboxes`, not its `worktree`. A call made from there is a same-project
+// call: sessionId-scoped tools must serve the project's own sessions and still
+// refuse another project's (cross-project stays at its default, denied).
+// ---------------------------------------------------------------------------
+
+describe("project scoping (call made from a linked worktree in project.sandboxes)", () => {
+  let fixture: Fixture;
+  let linked: string;
+
+  const runFromLinked = async (
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<Record<string, any>> =>
+    JSON.parse(await fixture.tools[name].execute(args, toolContext(linked)));
+
+  beforeAll(async () => {
+    linked = mkdtempSync(join(tmpdir(), "session-manager-scope-linked-"));
+    fixture = await createFixture({
+      registerProject: true,
+      sandboxes: { [PROJECTS.main]: [linked] },
+    });
+  });
+
+  afterAll(() => {
+    fixture.cleanup();
+    rmSync(linked, { recursive: true, force: true });
+  });
+
+  it("resolves the linked directory to the main project", () => {
+    expect(resolveProjectScope("session_read_transcript", linked)).toEqual({
+      ok: true,
+      projectId: PROJECTS.main,
+    });
+  });
+
+  it("checkSessionInScope passes a session of the same project", () => {
+    const scope = resolveProjectScope("session_export", linked);
+    expect(scope.ok).toBe(true);
+    if (!scope.ok) return;
+
+    expect(
+      checkSessionInScope("session_export", linked, session(SESSIONS.alpha, PROJECTS.main), scope)
+    ).toBeNull();
+  });
+
+  it("checkSessionInScope still refuses another project's session", () => {
+    const scope = resolveProjectScope("session_export", linked);
+    expect(scope.ok).toBe(true);
+    if (!scope.ok) return;
+
+    const message = checkSessionInScope(
+      "session_export",
+      linked,
+      session(SESSIONS.gamma, PROJECTS.other),
+      scope
+    );
+
+    expect(message).not.toBeNull();
+    expect(message).toContain(`Session ${SESSIONS.gamma} belongs to project ${PROJECTS.other}`);
+    expect(message).toContain(`not the resolved scope ${PROJECTS.main}`);
+  });
+
+  it("session_read_transcript serves a session of the same project", async () => {
+    const output = await runFromLinked("session_read_transcript", { sessionId: SESSIONS.alpha });
+
+    expect(output.success).toBe(true);
+    expect(output.messageCount).toBe(2);
+  });
+
+  it("session_analyze serves a session of the same project", async () => {
+    const output = await runFromLinked("session_analyze", { sessionId: SESSIONS.alpha });
+
+    expect(output.success).toBe(true);
+  });
+
+  it("session_read_transcript refuses another project's session", async () => {
+    const output = await runFromLinked("session_read_transcript", { sessionId: SESSIONS.gamma });
+
+    expect(output.success).toBe(false);
+    expect(output.error).toContain(`Session ${SESSIONS.gamma} belongs to project ${PROJECTS.other}`);
+  });
+
+  it("session_export refuses another project's session", async () => {
+    const output = await runFromLinked("session_export", {
+      sessionId: SESSIONS.gamma,
+      format: "markdown",
+      includeMetadata: true,
+    });
+
+    expect(output.success).toBe(false);
+    expect(output.error).toContain("crossProject.tools.session_export");
+  });
+
+  it("session_list from the linked directory lists the main project's sessions, not the unscoped fallback", async () => {
+    const output = await runFromLinked("session_list", listArgs());
+
+    expect(output.unscoped).toBeUndefined();
+    expect(output.sessions.map((s: any) => s.id).sort()).toEqual(
+      [SESSIONS.alpha, SESSIONS.beta, SESSIONS.child].sort()
+    );
   });
 });
