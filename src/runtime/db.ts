@@ -23,7 +23,7 @@
 import { resolve as resolvePath, sep } from "node:path";
 
 import { assertSchema, getConfig } from "./config";
-import { logError, logInfo } from "./logger";
+import { logError, logInfo, logWarn } from "./logger";
 import { openReadOnly, type SqlDatabase } from "./sqlite";
 import type { ProjectSummary, Session, SessionMessage } from "./types";
 
@@ -679,25 +679,116 @@ export function listProjects(options?: {
 }
 
 /**
- * Resolve the `project.id` whose `worktree` matches `directory`, or `null`
- * when no project matches. Comparison is path-normalized (see
- * `normalizePathForCompare`) so Windows path-separator/case differences
- * between `directory` (as OpenCode passes it to the plugin) and the stored
- * `worktree` value don't cause a false miss.
+ * Per-handle cache of "does `project` have a `sandboxes` column?". Keyed by
+ * the db handle (WeakMap) so a test swapping handles via `__setDb` never sees
+ * a stale answer. The column is optional: older OpenCode versions lack it, so
+ * it is deliberately NOT in `REQUIRED_COLUMNS` (config.ts drift guard).
+ */
+const sandboxesColumnCache = new WeakMap<SqlDatabase, boolean>();
+
+function hasSandboxesColumn(db: SqlDatabase): boolean {
+  const cached = sandboxesColumnCache.get(db);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const rows = db.prepare(`PRAGMA table_info(project)`).all() as Array<{ name: string }>;
+  const present = rows.some((row) => row.name === "sandboxes");
+  sandboxesColumnCache.set(db, present);
+  return present;
+}
+
+/**
+ * Tolerant parse of `project.sandboxes` (TEXT JSON array of linked-worktree
+ * paths). Anything that is not a JSON array of strings yields only the string
+ * entries (or `[]` for null / malformed / non-array values); never throws.
+ */
+function parseSandboxes(raw: unknown): string[] {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((entry): entry is string => typeof entry === "string" && entry !== "");
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Resolve the `project.id` that owns `directory`, or `null` when no project
+ * matches. A directory belongs to a project when it equals the project's
+ * `worktree` (main worktree) OR one of the entries of `project.sandboxes`
+ * (linked git worktrees, which OpenCode records there instead of in
+ * `worktree`). Comparison is path-normalized (see `normalizePathForCompare`)
+ * so Windows path-separator/case differences between `directory` (as
+ * OpenCode passes it to the plugin) and the stored values don't cause a
+ * false miss.
+ *
+ * `sandboxes` is optional (older OpenCode lacks the column); when absent only
+ * `worktree` is compared.
+ *
+ * ALL matches are collected. If they span more than one distinct project id
+ * the ambiguity is logged (warn) and the winner is chosen by precedence:
+ * `worktree` matches beat `sandboxes` matches; within the same kind, row
+ * order wins.
  */
 export function getProjectIdForDirectory(directory: string): string | null {
   const db = initDb();
 
   try {
-    const rows = db.prepare(`SELECT id, worktree FROM project`).all() as Array<{
-      id: string;
-      worktree: string;
-    }>;
+    const withSandboxes = hasSandboxesColumn(db);
+    const rows = db
+      .prepare(withSandboxes ? `SELECT id, worktree, sandboxes FROM project` : `SELECT id, worktree FROM project`)
+      .all() as Array<{ id: string; worktree: string; sandboxes?: unknown }>;
 
     const target = normalizePathForCompare(directory);
-    const match = rows.find((row) => normalizePathForCompare(row.worktree) === target);
-    return match ? match.id : null;
+
+    const worktreeMatches: string[] = [];
+    const sandboxMatches: string[] = [];
+    for (const row of rows) {
+      if (normalizePathForCompare(row.worktree) === target) {
+        worktreeMatches.push(row.id);
+        continue;
+      }
+      if (withSandboxes && parseSandboxes(row.sandboxes).some((entry) => normalizePathForCompare(entry) === target)) {
+        sandboxMatches.push(row.id);
+      }
+    }
+
+    const matches = [...worktreeMatches, ...sandboxMatches];
+    if (matches.length === 0) {
+      return null;
+    }
+
+    const distinctIds = [...new Set(matches)];
+    if (distinctIds.length > 1) {
+      logWarn("directory matches more than one project; using first by precedence", {
+        directory,
+        projectIds: distinctIds.join(", "),
+        chosen: distinctIds[0],
+      });
+    }
+    return distinctIds[0];
   } catch (error) {
     return fail("resolve project id for directory", error);
+  }
+}
+
+/**
+ * The project's main `worktree` path for `projectId`, or `null` when no such
+ * project exists. Read-only single-row lookup (no session aggregation, unlike
+ * `listProjects`).
+ */
+export function getProjectWorktree(db: SqlDatabase, projectId: string): string | null {
+  try {
+    const row = db.prepare(`SELECT worktree FROM project WHERE id = ?`).get(projectId) as
+      | { worktree: string | null }
+      | undefined;
+    return row && typeof row.worktree === "string" && row.worktree !== "" ? row.worktree : null;
+  } catch (error) {
+    return fail("resolve worktree for project id", error);
   }
 }
