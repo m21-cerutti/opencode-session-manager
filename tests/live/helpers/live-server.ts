@@ -464,14 +464,60 @@ export interface DebugToolResult {
 }
 
 /**
+ * Where `createIsolatedConfigHome` puts its throwaway config home.
+ * Gitignored (under `tmp/`).
+ */
+export const ISOLATED_CONFIG_HOME = join(LIVE_DIR, "isolated-config");
+
+/**
+ * An EMPTY global OpenCode config whose only plugin is THIS checkout's built
+ * bundle. Returns env overrides to hand to `runDebugTool`.
+ *
+ * Why: the user's real global config (`~/.config/opencode/plugins/`) usually
+ * holds an npm-linked copy of this plugin pointing at ANOTHER checkout (the
+ * main one, possibly unfixed). It loads in every CLI run, so a plain CLI run
+ * cannot tell whether THIS checkout's code works. OpenCode resolves its
+ * global config dir from `XDG_CONFIG_HOME` on every OS (verified with
+ * `opencode debug paths`), so pointing that at an empty dir leaves the
+ * fixture project's own config as the only source of plugins.
+ *
+ * The plugin is loaded through a one-line `export { default }` wrapper, the
+ * same shape `pnpm setup:dev` writes. Referencing the bundle directly (the
+ * fixture's `opencode.json` does) fails on OpenCode 1.18.x: the loader also
+ * calls the bundle's extra named exports (`checkSessionInScope`,
+ * `resolveProjectScope`) as plugin factories, and they throw.
+ *
+ * Data dir (DB, auth) is untouched: only `XDG_CONFIG_HOME` is overridden.
+ */
+export function createIsolatedConfigHome(): { env: NodeJS.ProcessEnv; dir: string } {
+  rmSync(ISOLATED_CONFIG_HOME, { recursive: true, force: true });
+  const pluginsDir = join(ISOLATED_CONFIG_HOME, "opencode", "plugins");
+  mkdirSync(pluginsDir, { recursive: true });
+  writeFileSync(
+    join(pluginsDir, "session-manager.js"),
+    `// Written by tests/live/helpers/live-server.ts. Disposable.\nexport { default } from ${JSON.stringify(pathToFileURL(DIST_BUNDLE).href)};\n`,
+    "utf8"
+  );
+  return { env: { XDG_CONFIG_HOME: ISOLATED_CONFIG_HOME }, dir: ISOLATED_CONFIG_HOME };
+}
+
+/**
  * Same invocation opencode-git-worktree's `runDebugTool` uses. Tolerates the
  * Bun crash banner the CLI sometimes appends after a complete envelope.
+ * `env` entries are layered over `process.env` (see `createIsolatedConfigHome`).
  */
-export function runDebugTool(cwd: string, agent: string, tool: string, params: Record<string, unknown>): DebugToolResult {
+export function runDebugTool(
+  cwd: string,
+  agent: string,
+  tool: string,
+  params: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = {}
+): DebugToolResult {
   const result = spawnSync("opencode", ["debug", "agent", agent, "--tool", tool, "--params", JSON.stringify(params)], {
     cwd,
     encoding: "utf8",
     timeout: 120_000,
+    env: { ...process.env, ...env },
   });
   const raw = stripAnsi(`${result.stdout ?? ""}\n${result.stderr ?? ""}`);
   const stdout = stripAnsi(result.stdout ?? "");

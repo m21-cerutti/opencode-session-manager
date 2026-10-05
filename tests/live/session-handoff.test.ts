@@ -8,8 +8,8 @@
  * real model (default: a sentinel model, so no LLM is ever called).
  *
  * How the tool runs, and why: see tests/live/helpers/live-server.ts. In short,
- * the BUILT bundle executes in this process with a real SDK client, because
- * the 1.18.31 CLI cannot execute this plugin's DB-reading tools (probe L7).
+ * the BUILT bundle executes in this process with a real SDK client. (L7
+ * separately asserts the CLI can execute the bundle's DB-reading tools.)
  *
  * Every session this file creates lives in the dedicated fixture project and
  * is deleted in afterAll (and swept again at the next run's start).
@@ -21,6 +21,7 @@ import type { OpencodeClient } from "@opencode-ai/sdk";
 import {
   CONTEXT_PROBE_TOOL,
   createFixtureProject,
+  createIsolatedConfigHome,
   FIXTURE_DIR,
   LIVE,
   LIVE_TEST_MODEL,
@@ -273,16 +274,29 @@ describe.skipIf(!LIVE)("live: session_handoff on a real opencode server (A8)", (
     expect(recorded).toBe(0);
   });
 
-  test("L7 PROBE: can the opencode CLI itself execute a DB-reading tool of this plugin?", () => {
-    const probe = runDebugTool(FIXTURE_DIR, "build", "session_list", { limit: 1 });
-    console.info(
-      "[live][L7] PROBE FINDING `opencode debug agent build --tool session_list`: " +
-        (probe.output !== null
-          ? "OK, result envelope returned"
-          : probe.crashed
-            ? `CLI CRASHED (${probe.crashLine ?? "no panic line"}), exit ${probe.status}`
-            : `no result envelope, exit ${probe.status}: ${probe.raw.trim().split("\n").slice(0, 3).join(" | ")}`)
-    );
-    // Report only: this probe records why the suite runs the bundle in-process.
+  test("L7: the opencode CLI itself executes a DB-reading tool of THIS checkout's bundle without crashing", async () => {
+    // Isolated global config: only this worktree's dist bundle loads. Without
+    // it the user's npm-linked global copy (another checkout, possibly
+    // unfixed) loads too and would decide the outcome. See
+    // createIsolatedConfigHome in helpers/live-server.ts.
+    const isolated = createIsolatedConfigHome();
+    try {
+      const probe = runDebugTool(FIXTURE_DIR, "build", "session_list", { limit: 1 }, isolated.env);
+      console.info(
+        "[live][L7] `opencode debug agent build --tool session_list` (isolated config): " +
+          (probe.output !== null
+            ? "OK, result envelope returned"
+            : probe.crashed
+              ? `CLI CRASHED (${probe.crashLine ?? "no panic line"}), exit ${probe.status}`
+              : `no result envelope, exit ${probe.status}: ${probe.raw.trim().split("\n").slice(0, 3).join(" | ")}`)
+      );
+      expect(probe.crashed, `the CLI crashed (${probe.crashLine ?? "no panic line"}):\n${probe.raw}`).toBe(false);
+      expect(probe.status, `non-zero exit:\n${probe.raw}`).toBe(0);
+      expect(probe.output, `no result envelope:\n${probe.raw}`).not.toBeNull();
+      const parsed = JSON.parse(probe.output!) as { sessions?: unknown };
+      expect(Array.isArray(parsed.sessions), `session_list output has no sessions array: ${probe.output}`).toBe(true);
+    } finally {
+      await rmWithRetry(isolated.dir);
+    }
   });
 });
