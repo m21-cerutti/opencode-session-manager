@@ -238,8 +238,10 @@ export async function createFixtureProject(): Promise<string> {
       {
         $schema: "https://opencode.ai/config.json",
         // Explicit, so the server loads this checkout's bundle even without
-        // the `pnpm setup:dev` global link (with it, both copies load; they
-        // are the same file).
+        // the `pnpm setup:dev` global link. This works because the bundle
+        // exports only `default` (tests/cli.test.ts guards that): OpenCode
+        // 1.18.x calls every named export as a plugin factory. If a global
+        // link to another checkout exists, that copy loads too.
         plugin: [pathToFileURL(DIST_BUNDLE).href],
       },
       null,
@@ -473,34 +475,27 @@ export interface DebugToolResult {
 export const ISOLATED_CONFIG_HOME = join(LIVE_DIR, "isolated-config");
 
 /**
- * An EMPTY global OpenCode config whose only plugin is THIS checkout's built
- * bundle. Returns env overrides to hand to `runDebugTool`.
+ * An EMPTY global OpenCode config, so the fixture project's own
+ * `opencode.json` (see `createFixtureProject`) is the only source of plugins:
+ * THIS checkout's built bundle, referenced directly. Returns env overrides to
+ * hand to `runDebugTool`.
  *
  * Why: the user's real global config (`~/.config/opencode/plugins/`) usually
  * holds an npm-linked copy of this plugin pointing at ANOTHER checkout (the
  * main one, possibly unfixed). It loads in every CLI run, so a plain CLI run
  * cannot tell whether THIS checkout's code works. OpenCode resolves its
  * global config dir from `XDG_CONFIG_HOME` on every OS (verified with
- * `opencode debug paths`), so pointing that at an empty dir leaves the
- * fixture project's own config as the only source of plugins.
+ * `opencode debug paths`), so pointing that at an empty dir excludes it.
  *
- * The plugin is loaded through a one-line `export { default }` wrapper, the
- * same shape `pnpm setup:dev` writes. Referencing the bundle directly (the
- * fixture's `opencode.json` does) fails on OpenCode 1.18.x: the loader also
- * calls the bundle's extra named exports (`checkSessionInScope`,
- * `resolveProjectScope`) as plugin factories, and they throw.
+ * Loading the bundle directly works because it exports only `default` (a
+ * named export would be called as a plugin factory by OpenCode 1.18.x and
+ * throw). No `export { default }` wrapper is needed here any more.
  *
  * Data dir (DB, auth) is untouched: only `XDG_CONFIG_HOME` is overridden.
  */
 export function createIsolatedConfigHome(): { env: NodeJS.ProcessEnv; dir: string } {
   rmSync(ISOLATED_CONFIG_HOME, { recursive: true, force: true });
-  const pluginsDir = join(ISOLATED_CONFIG_HOME, "opencode", "plugins");
-  mkdirSync(pluginsDir, { recursive: true });
-  writeFileSync(
-    join(pluginsDir, "session-manager.js"),
-    `// Written by tests/live/helpers/live-server.ts. Disposable.\nexport { default } from ${JSON.stringify(pathToFileURL(DIST_BUNDLE).href)};\n`,
-    "utf8"
-  );
+  mkdirSync(join(ISOLATED_CONFIG_HOME, "opencode"), { recursive: true });
   return { env: { XDG_CONFIG_HOME: ISOLATED_CONFIG_HOME }, dir: ISOLATED_CONFIG_HOME };
 }
 

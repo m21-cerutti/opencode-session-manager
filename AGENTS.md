@@ -132,6 +132,7 @@ opencode-session-manager/
 │       ├── git.ts              # Read-only git helpers (session_handoff baseBranch)
 │       ├── logger.ts
 │       ├── metrics.ts          # session_analyze aggregation
+│       ├── scope.ts            # project scoping (resolveProjectScope, checkSessionInScope)
 │       ├── search-filter.ts
 │       ├── settings.ts         # session-manager.jsonc loader (global + project)
 │       ├── sqlite.ts           # bun:sqlite (Bun) or better-sqlite3 (Node), falls back to node:sqlite

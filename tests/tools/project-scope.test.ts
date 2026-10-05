@@ -23,7 +23,7 @@ import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { checkSessionInScope, resolveProjectScope } from "../../src/plugin/index";
+import { checkSessionInScope, resolveProjectScope } from "../../src/runtime/scope";
 import { crossProjectDeniedMessage } from "../../src/runtime/settings";
 import type { Session } from "../../src/runtime/types";
 import {

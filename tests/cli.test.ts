@@ -5,6 +5,8 @@
 
 import { describe, it, expect } from 'vitest';
 import { execSync } from 'child_process';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { detectRuntime, assertValidJSON } from './test-utils';
 
 describe('CLI (Bun runtime)', () => {
@@ -98,6 +100,19 @@ describe('CLI (Bun runtime)', () => {
   });
 
   describe('plugin structure', () => {
+    it('should export only `default` from the built bundle', async () => {
+      // OpenCode 1.18.x's plugin loader calls EVERY named export of a plugin
+      // module as a plugin factory. An extra export (a helper, a type-only
+      // re-export that survives bundling) breaks loading the bundle directly
+      // via `plugin: ["file:///.../dist/session-manager.js"]`. Helpers belong
+      // in src/runtime/, never in the entry.
+      const bundleUrl = pathToFileURL(resolve('dist/session-manager.js')).href;
+      const mod = await import(/* @vite-ignore */ bundleUrl);
+
+      expect(Object.keys(mod)).toEqual(['default']);
+      expect(typeof mod.default).toBe('function');
+    });
+
     it('should export default function', () => {
       // Verify the entry point exports correctly
       // In CLI/Bun, this would be dynamic import, but we check structure
