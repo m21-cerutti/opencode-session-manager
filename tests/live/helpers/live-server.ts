@@ -423,7 +423,8 @@ export async function listFixtureSessions(client: OpencodeClient): Promise<Array
 export async function sweepFixtureSessions(client: OpencodeClient): Promise<string[]> {
   const deleted: string[] = [];
   for (const session of await listFixtureSessions(client)) {
-    if (!sameDirectory(session.directory, FIXTURE_DIR)) continue;
+    // OpenCode reports CANONICAL directories; `tmp/` is a symlink in a worktree checkout.
+    if (!sameDirectory(canonicalDirectory(session.directory), canonicalDirectory(FIXTURE_DIR))) continue;
     await client.session.abort({ path: { id: session.id }, query: { directory: FIXTURE_DIR } }).catch(() => undefined);
     const result = await client.session.delete({ path: { id: session.id }, query: { directory: FIXTURE_DIR } });
     if (result.error === undefined) deleted.push(session.id);
