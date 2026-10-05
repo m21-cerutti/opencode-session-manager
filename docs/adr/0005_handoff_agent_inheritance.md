@@ -204,12 +204,17 @@ For example, an inherited agent in the same project reads
 against `opencode 1.18.31`; the results are in Research. The suite is opt-in
 (`OPENCODE_LIVE=1 pnpm test:live`) and is not part of `pnpm test`.
 
-**Related finding (not fixed here).** With the opencode 1.18.31 CLI (embedded Bun
-1.3.14), DB-reading tools crash the whole process (`NAPI FATAL ERROR`, exit 3),
-for example `session_list` and `session_handoff`; `session_get_current_id` works
-and Desktop is fine. The suspected cause is `better-sqlite3` loading under that
-Bun; unverified beyond the live suite's probe L7. It is why the live suite runs
-the built bundle in-process instead of through the CLI. Tracked in `TODO.md`.
+**Related finding (resolved 2026-10-05).** With the opencode 1.18.31 CLI
+(embedded Bun 1.3.14), DB-reading tools crashed the whole process
+(`NAPI FATAL ERROR`, exit 3), for example `session_list` and `session_handoff`;
+`session_get_current_id` worked and Desktop was fine. Root cause: a Bun bug with
+the Node-API 10 addon `better-sqlite3@13`. Fixed in commit `e7a80f1`: under Bun
+the plugin opens the database with `bun:sqlite` and never loads
+`better-sqlite3` (see the
+[ADR-0002 addendum](0002_sqlite_vs_cli_vs_api.md#addendum-2026-10-05-per-runtime-driver-order)).
+Probe L7 now asserts that the CLI runs `session_list` without crashing, and
+`tests/live/bun-driver.test.ts` asserts the `bun:sqlite` driver under the
+embedded Bun.
 
 **Split from the original combined record.** Auto-approval of handed-off
 sessions lives in [ADR-0006](0006_handoff_auto_approval.md).

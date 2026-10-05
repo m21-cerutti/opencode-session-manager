@@ -310,8 +310,8 @@ no SQLite FTS table in OpenCode's schema, so `LIKE` over the indexed `part`
 table is the implementation for the non-regex path.
 
 When `regex` is `true`, `query` is compiled with `new RegExp(query)`. SQLite has
-no portable `REGEXP` operator and this plugin must run on both `better-sqlite3`
-and the `node:sqlite` fallback, so instead of a custom SQL function the plugin
+no portable `REGEXP` operator and this plugin must run on `better-sqlite3`,
+`bun:sqlite` and the `node:sqlite` fallback, so instead of a custom SQL function the plugin
 fetches candidate sessions (using only the `archived`/`projectId` filters),
 then tests the regex in JS against `title` and/or part text per `scope`. An
 invalid pattern throws and is returned as `{ error, sessions: [], query }`.
@@ -1190,8 +1190,8 @@ rg "service=session-manager" ~/.local/share/opencode/log/opencode.log
    path is an indexed `LIKE` over `session.title` and `part` text, scoped by
    the `scope` arg (`title`/`content`/`both`, default `both`). `regex: true`
    switches to JS `RegExp` matching over fetched candidates instead of SQL
-   `LIKE` (no portable SQLite `REGEXP` operator across `better-sqlite3` and
-   `node:sqlite`) — see Tool 2 (IMPL4). `fuzzy` remains a reserved argument,
+   `LIKE` (no portable SQLite `REGEXP` operator across `better-sqlite3`,
+   `bun:sqlite` and `node:sqlite`) — see Tool 2 (IMPL4). `fuzzy` remains a reserved argument,
    not yet implemented.
 2. **Metrics:** read from the `session` row. The plugin never estimates tokens
    from message length and never applies a price table.

@@ -12,10 +12,13 @@
  * - `session_handoff` runs IN-PROCESS, from the built `dist/session-manager.js`,
  *   with a real SDK client pointed at a real `opencode serve`. Every SDK call
  *   the tool makes (`app.agents`, `session.messages`, `session.create`,
- *   `session.promptAsync`) therefore hits the real server. It cannot run
- *   INSIDE the CLI today: on opencode 1.18.31 (embedded Bun 1.3.14, Windows)
- *   any DB-reading tool of this plugin panics the process with
- *   `NAPI FATAL ERROR` while loading better-sqlite3 (see the probe test).
+ *   `session.promptAsync`) therefore hits the real server, while the test
+ *   picks the caller session and agent itself (`liveToolContext`) and reads
+ *   the tool's result directly. (Historical: this was also forced because the
+ *   opencode 1.18.31 CLI, embedded Bun 1.3.14, panicked with
+ *   `NAPI FATAL ERROR` in better-sqlite3 on any DB-reading tool. Fixed by the
+ *   `bun:sqlite` driver, see the ADR-0002 addendum; probe L7 and
+ *   bun-driver.test.ts now assert the CLI path.)
  * - The default model is a sentinel that names no provider. OpenCode persists
  *   the user message (with its agent and model) BEFORE it resolves the model,
  *   then fails the turn with `Model not found`. So the handoff's first user

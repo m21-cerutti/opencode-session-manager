@@ -134,7 +134,7 @@ Verified against the live database (`~/.local/share/opencode/opencode.db`, 7.6 G
 - Archive/unarchive have **no write path at all** in v1.18.31 (see below), so they use a plugin-owned JSON index at `.opencode/session-archive.json`.
 - `session.time_archived` is read and surfaced, never written. A session flagged archived by OpenCode itself cannot be unarchived by the plugin.
 
-**D3 — `better-sqlite3`, opened read-only, with a `node:sqlite` fallback.** `src/runtime/sqlite.ts` loads `better-sqlite3` with `{ readonly: true, fileMustExist: true }`. If the *driver itself* fails to load (typically an Electron ABI mismatch) it falls back to the built-in `node:sqlite` `DatabaseSync` with `{ readOnly: true }` and logs a warning. A genuine database error is rethrown, never silently retried on the other driver.
+**D3 — `better-sqlite3`, opened read-only, with a `node:sqlite` fallback.** `src/runtime/sqlite.ts` loads `better-sqlite3` with `{ readonly: true, fileMustExist: true }`. If the *driver itself* fails to load (typically an Electron ABI mismatch) it falls back to the built-in `node:sqlite` `DatabaseSync` with `{ readOnly: true }` and logs a warning. A genuine database error is rethrown, never silently retried on the other driver. Under Bun the order differs; see the [2026-10-05 addendum](#addendum-2026-10-05-per-runtime-driver-order).
 
 **D4 — Path probing, not platform branching.** First existing path wins:
 1. `$OPENCODE_DB`
@@ -208,12 +208,36 @@ ORDER BY m.time_created ASC;
 
 ---
 
+## Addendum (2026-10-05): per-runtime driver order
+
+**Context.** With the opencode 1.18.31 CLI (embedded Bun 1.3.14), every DB-reading tool aborted the whole process inside `new Database()`: `panic(main thread): NAPI FATAL ERROR: Error::New napi_get_last_error_info`, exit 3. `better-sqlite3@13` is a Node-API 10 addon, and Bun rejected the `napi_create_reference` calls it makes at load. This is a Bun bug, fixed by [oven-sh/bun#36089](https://github.com/oven-sh/bun/pull/36089) and shipped in Bun 1.4.1; Bun 1.3.14 and 1.4.0 are affected. The abort is native, so D3's `try`/`catch` fallback never ran. Desktop (Electron/Node) was not affected.
+
+**Decision.** D3 still holds on Node; the driver order now depends on the runtime (`src/runtime/sqlite.ts`, commit `e7a80f1`):
+
+| Runtime (detected by `process.versions.bun`) | First choice | Fallback |
+|---|---|---|
+| Bun (CLI) | `bun:sqlite`, `{ readonly: true }` | `node:sqlite` |
+| Node / Electron (Desktop) | `better-sqlite3` (unchanged) | `node:sqlite` |
+
+Under Bun, `better-sqlite3` is never loaded.
+
+**Why `bun:sqlite`.** Bun 1.3.14 has no `node:sqlite` module, so the existing fallback alone cannot serve the CLI. `bun:sqlite` is a Bun built-in, loaded through the same `createRequire` as the other drivers (invisible to the bundler), so it adds **no dependency** and needs no new ADR. Its `get()` returns `null` for "no row"; the adapter normalises that to `undefined`, as `better-sqlite3` returns. `pnpm check:bun` still confines `bun:` imports to `src/runtime/sqlite.ts`.
+
+**Verification** (commit `e01fdb9`, opt-in live suite, `OPENCODE_LIVE=1 pnpm test:live`):
+
+- `tests/live/bun-driver.test.ts` runs `tests/live/bun-probe.ts` under the Bun embedded in `opencode` (`BUN_BE_BUN=1`), or a standalone `bun`, against the real DB, and asserts `driver=bun:sqlite` with no panic.
+- Probe L7 in `tests/live/session-handoff.test.ts` asserts that `opencode debug agent build --tool session_list` returns a result instead of crashing. It uses an isolated `XDG_CONFIG_HOME` (`tmp/live/isolated-config`) so only this checkout's `dist/` bundle loads.
+
+---
+
 ## References
 
 - OpenCode docs: https://opencode.ai/docs/
 - SQLite performance: https://www.sqlite.org/queryplanner.html
 - better-sqlite3: https://github.com/WiseLibs/better-sqlite3
 - `node:sqlite`: https://nodejs.org/api/sqlite.html
+- `bun:sqlite`: https://bun.sh/docs/runtime/sqlite
+- Bun NAPI fix for `better-sqlite3@13`: https://github.com/oven-sh/bun/pull/36089
 - ADR-0001: `docs/adr/0001_session_management_plugin.md` (why plugin > modular ecosystem)
 - `TODO.md` Phase 2 — the raw ground-truth capture this ADR summarises
 
@@ -225,3 +249,4 @@ ORDER BY m.time_created ASC;
 |------|--------|--------|
 | 2026-09-15 | Team | Initial decision: SQLite direct query approved; CLI/API alternatives rejected |
 | 2026-09-16 | Team | Rewritten against the live schema: replaced the invented column list with ground truth, recorded D1–D5, documented that no CLI/SDK archive write path exists in v1.18.31 |
+| 2026-10-05 | Team | Addendum: per-runtime driver order, `bun:sqlite` under Bun after the Bun 1.3.14 NAPI abort in `better-sqlite3@13` |

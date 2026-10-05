@@ -8,7 +8,7 @@ You are an assistant for OpenCode session management plugin development.
 - **Scope:** 11 tools (handoff, search, list, archive, unarchive, delete, export, analyze, read_transcript, get_current_id, list_projects) in a single, self-contained plugin.
 - **Constraints:** Minimal external dependencies (`better-sqlite3` only, with a `node:sqlite` fallback), no server, works on both CLI (Bun) and Desktop (Electron/Node), DB path probed at runtime.
 - **Status:** All 11 tools implemented. Publish Epic B (B1-B6) open.
-- **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite read-only via `better-sqlite3` / `node:sqlite`; session writes (create, delete) via the SDK client from `@opencode-ai/plugin`.
+- **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite read-only via `better-sqlite3` / `node:sqlite` (`bun:sqlite` first under Bun); session writes (create, delete) via the SDK client from `@opencode-ai/plugin`.
 - **Key files:**
   - `README.md` - feature overview, installation, tools reference
   - `docs/TOOL_SPEC.md` - the detailed tool contract (args, returns, exact error strings)
@@ -20,7 +20,7 @@ You are an assistant for OpenCode session management plugin development.
 
 - **Never hardcode paths.** Probe the DB path at runtime, first existing wins: `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` (the real path on every OS) → `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db` (kept last for future-proofing; it does not exist today).
 - **Test both runtimes:** CLI (Bun) and Desktop (Electron/Node) before commit. Use `pnpm test` (runs `test:desktop`, which loads the built bundle under Electron/Node and queries the running Desktop server, then `test:vitest`).
-- **Minimal external dependencies.** No Python, no servers, no other plugins. Runtime deps: `@opencode-ai/plugin`, `zod`, `jsonc-parser`, plus `better-sqlite3` (falls back to the built-in `node:sqlite` when the native module cannot load). Adding anything else needs a new ADR.
+- **Minimal external dependencies.** No Python, no servers, no other plugins. Runtime deps: `@opencode-ai/plugin`, `zod`, `jsonc-parser`, plus `better-sqlite3` (falls back to the built-in `node:sqlite` when the native module cannot load; under Bun the built-in `bun:sqlite` is used instead and `better-sqlite3` is never loaded, see ADR-0002 addendum). Adding anything else needs a new ADR.
 - **No schema mutations.** Read from OpenCode's `session`/`message`/`part`/`project` tables; never modify them. Archive metadata is separate.
 - **Cross-project access is default-deny (ADR-0004).** Tools are scoped to the current project; reaching another one needs `crossProject.enabled` **and** that tool's flag in `session-manager.jsonc`. A new tool must be added to `TOOL_NAMES`/`DEFAULT_TOOL_FLAGS` in `src/runtime/settings.ts`, or it can never be granted cross-project access.
 - **In-process, synchronous.** All operations complete in the same session, no background servers.
@@ -134,7 +134,7 @@ opencode-session-manager/
 │       ├── metrics.ts          # session_analyze aggregation
 │       ├── search-filter.ts
 │       ├── settings.ts         # session-manager.jsonc loader (global + project)
-│       ├── sqlite.ts           # better-sqlite3, falls back to node:sqlite
+│       ├── sqlite.ts           # bun:sqlite (Bun) or better-sqlite3 (Node), falls back to node:sqlite
 │       ├── transcript.ts
 │       └── types.ts
 ├── docs/
