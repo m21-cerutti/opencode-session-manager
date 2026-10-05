@@ -190,14 +190,25 @@ Two optional suffixes follow the list, always in this order:
    a **genuinely different project**. That is decided by project id
    (`resolveProjectScope` reports `crossProject: true` only when the target id
    differs from the caller's), never by comparing paths. An explicit `projectId`
-   equal to the caller's own project keeps the call's directory as the lookup
-   directory and shows no note.
+   equal to the caller's own project shows no note; its lookup directory is the
+   project's main `project.worktree` (see **Target directory** below).
 2. `. Pass agent: "<name>" explicitly.` (a period before it), only when the agent
    was inherited rather than passed **and** at least one valid agent exists.
    With `(none)` the hint is omitted: there is nothing to pass.
 
 For example, an inherited agent in the same project reads
 `Unknown agent "x". Available agents: a, b. Pass agent: "<name>" explicitly.`
+
+**Target directory (2026-10-05).** Whenever the scope resolves to a project,
+same-project (including a call from a linked git worktree) or cross-project, the
+target directory is that project's main `project.worktree`; the caller's
+spelling is kept when it already is the main worktree. This supersedes the
+earlier behaviour, where a same-project handoff used the caller's own directory.
+The agent validation above runs against that directory, as do the `baseBranch`
+checks and `session.create`. Only an unscoped call (the directory belongs to no
+project) keeps the caller's directory. Decision, error strings and rationale:
+[ADR-0004, linked-worktrees
+correction](0004_cross_project_permission_model.md#correction--linked-worktrees-2026-10-05).
 
 **Live verification.** Probes L1 (field shapes), L5 (inheritance) and L6
 (`promptAsync` with an unknown agent) in `tests/live/session-handoff.test.ts` ran

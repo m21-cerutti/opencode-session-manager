@@ -30,9 +30,24 @@ freshly on every call — never the directory the plugin was loaded in. This
 matters on Desktop, where one server serves every project: two sessions in two
 projects calling the same tool get two different answers, and everything derived
 from the current directory (the project filter, the `session-manager.jsonc` that
-gates cross-project access, `session_export`'s target directory,
-`session_handoff`'s new-session directory, the directory named in a refusal)
-follows the caller.
+gates cross-project access, `session_export`'s target directory, the directory
+named in a refusal) follows the caller. `session_handoff`'s new-session
+directory follows the caller's **project**: it is that project's main
+`project.worktree` (see [Behaviour change 2](#behaviour-change-2--the-sessionid-scoped-tools-refuse-foreign-sessions)).
+
+**Linked git worktrees.** The current project is the one whose
+`project.worktree` matches the calling directory, or, failing that, the one whose
+`project.sandboxes` JSON array lists it (OpenCode records linked git worktrees
+there). Both comparisons are path-normalized. A caller in a linked worktree
+therefore gets **same-project** access to its project's sessions, with no
+cross-project switch. Its settings and archive index are still read from its own
+`.opencode/` directory. Conflicts: a `worktree` match beats a `sandboxes` match;
+duplicate `worktree` rows take the most recently updated project, with a
+warning; several projects listing the same directory in `sandboxes` are decided
+by git (`git rev-parse --path-format=absolute --git-common-dir`, git >= 2.31), else the most recently updated one
+wins, with a warning. An OpenCode without the `sandboxes` column falls back to
+`worktree`-only matching. Rationale:
+[ADR-0004, linked-worktrees correction](adr/0004_cross_project_permission_model.md#correction--linked-worktrees-2026-10-05).
 
 Whether a tool may reach
 sessions belonging to *other* projects is decided by `session-manager.jsonc`
@@ -491,7 +506,7 @@ is none (an empty fetched list rejects every agent). Entries without a string
 1. ` (checked against the agents of <targetDirectory>)`, only when the target is a
    **genuinely different project** (its id differs from the caller's). An explicit
    `projectId` equal to the caller's own project adds no note and looks the agent
-   up in the call's own directory.
+   up in the project's main `project.worktree`, like every scoped handoff.
 2. `. Pass agent: "<name>" explicitly.` (note the period before it), only when
    the agent was **inherited** rather than passed **and** at least one valid agent
    exists. With `(none)` the hint is omitted: there is nothing to pass.
@@ -1045,9 +1060,10 @@ turning on `crossProject.enabled` is enough — but either switch alone denies.
    puts NULLs last under `DESC`).
 5. `path` is `project.worktree` verbatim, exactly as OpenCode stored it.
 6. `currentProjectId` is resolved by matching the **calling invocation's**
-   directory against `project.worktree`, path-normalized (absolute, trailing
-   separator stripped, case-insensitive) so Windows separator/case differences
-   do not cause a miss.
+   directory against `project.worktree`, then against `project.sandboxes`
+   (linked git worktrees), path-normalized (absolute, trailing separator
+   stripped, case-insensitive) so Windows separator/case differences do not
+   cause a miss. See [Linked git worktrees](#project-scope-and-settings).
 
 **Error shape:** `{ success: false, error }`, with no `projects` key. When the
 gate refuses, `error` is the canonical denial message:

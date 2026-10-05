@@ -99,6 +99,12 @@ tool argument.
   fail-open](#correction--the-fallback-was-fail-open-2026-09-28) for what it
   originally said and why it changed.
 
+  **Amended again (2026-10-05):** "matches no `project.worktree`" now reads
+  "matches neither a `project.worktree` nor an entry of `project.sandboxes`", so a
+  linked git worktree resolves to its project and no longer lands in this
+  fallback; see the [linked-worktrees
+  correction](#correction--linked-worktrees-2026-10-05).
+
 ## Correction — the fallback was fail-open (2026-09-28)
 
 This ADR originally recorded the unresolvable-current-project case as a plain
@@ -143,6 +149,100 @@ fallback. It is more uniform, but it breaks legitimate, non-disclosing work
 tool that refuses everything in a state the user cannot diagnose from the
 response invites disabling the plugin.
 
+## Correction — linked worktrees (2026-10-05)
+
+This ADR resolved the current project by matching the calling directory against
+`project.worktree` only. OpenCode keeps one `project` row per repository: the
+main checkout is its `worktree`, and each linked git worktree
+(`git worktree add`) is listed in the row's `project.sandboxes` JSON array
+instead. OpenCode adds a directory there when an instance boots in it, and prunes
+paths that no longer exist on the next boot of that project. A caller in a linked
+worktree therefore matched no project and fell into the unscoped fallback:
+`session_list` and `session_search` returned every project's sessions, and every
+`sessionId`-scoped tool refused even the project's own sessions.
+
+**Decision.** `getProjectIdForDirectory` (`src/runtime/db.ts`) matches the
+normalized calling directory against `project.worktree` first, then against each
+entry of `project.sandboxes`:
+
+- Rows are read `ORDER BY time_updated DESC, id`, so the same database always
+  yields the same answer.
+- A `worktree` match beats a `sandboxes` match.
+- Several projects sharing the same `worktree` (duplicate rows): the first by
+  that order wins, and a warning is logged. This closes former `TODO.md` item C4.
+- Several distinct projects listing the directory only in `sandboxes`: git
+  breaks the tie. `getGitCommonDir` (`src/runtime/git.ts`) runs
+  `git rev-parse --path-format=absolute --git-common-dir` (needs git >= 2.31),
+  and the candidate whose `worktree` equals the parent of that common dir wins.
+  When git cannot decide (not a repository, git missing or too old, no candidate
+  matches), the first candidate wins and a warning is logged.
+- `sandboxes` is parsed tolerantly: NULL, malformed JSON and non-array values
+  count as empty, and non-string entries are ignored.
+- `sandboxes` is optional. Older OpenCode versions lack the column; the lookup
+  then matches `worktree` only, and the schema drift guard (`REQUIRED_COLUMNS`
+  in `src/runtime/config.ts`) does not require it.
+
+**Consequence: a linked worktree gets same-project access.** A caller in a linked
+worktree now resolves to its project and is scoped exactly like the main
+checkout. `session_list` and `session_search` filter to that project (previously
+unscoped: every project), and the `sessionId`-scoped tools serve the project's
+own sessions (previously refused), without any `crossProject` switch. This is
+intended: a linked worktree is the same repository. Nothing is granted across
+projects; the default-deny gate is unchanged.
+
+**Handoff directory.** With the scope resolved, `session_handoff` creates the new
+session in the project's main `project.worktree`, also when called from a linked
+worktree. The caller's spelling is kept when its directory already is the main
+worktree (equal up to case and separators). This supersedes the earlier
+behaviour, where a same-project handoff was created in the caller's own
+directory: `TODO.md` Epic F found handoffs from worktree sessions creating
+sessions in stale or deleted worktree directories. The rule is checked before
+the hop cap, the history read, git and any SDK call; the call fails, and nothing
+is created, with the first of these that applies:
+
+1. `Unknown project id: <id>`
+2. `Refusing session_handoff: project <id> has no worktree recorded in OpenCode's project table.`
+3. `Refusing session_handoff: project <id> has no repository worktree (resolved to filesystem root <path>).`
+4. `Project worktree not found on disk: <path> (project <id>); refusing to create a session in a missing directory.`
+
+An unscoped call (the directory belongs to no project) keeps the call's own
+directory. The agent lookup follows the target directory; see the
+[ADR-0005](0005_handoff_agent_inheritance.md) Notes.
+
+**Settings and archive stay keyed by the calling directory.** The project-level
+`session-manager.jsonc` and the archive index (`.opencode/session-archive.json`)
+are read from the calling directory's `.opencode/`, not the main worktree's. A
+linked worktree therefore uses its own project file (merged with the global file
+as usual) and its own archive index; when they are absent, the defaults apply
+and the index is empty. Intended, and documented rather than changed.
+
+**Known limitation (out of scope).** `normalizePathForCompare` lowercases paths
+on every OS, so on a case-sensitive filesystem (typically Linux) two directories
+that differ only in case compare equal. This correction does not change that.
+
+**Alternatives rejected:**
+
+- **Spawn git on every call** to find the main worktree: one process per tool
+  call, and it fails for a deleted directory. Git is used only as the tie-break
+  for the rare sandbox-only conflict.
+- **Compute the project id** the way OpenCode does (remote hash, the cached
+  `<git-common-dir>/opencode` file, or the root commit): fragile and
+  version-dependent.
+- **Look up `session.directory` to `project_id`**: ambiguous (one directory can
+  carry sessions of several projects over time) and unindexed, so a full scan on
+  a large database.
+
+**Revisit trigger.** Newer OpenCode versions have a `project_directory` table
+(strategy `git_worktree`) that may replace `sandboxes`. If the `sandboxes` column
+disappears, the lookup degrades to `worktree`-only matching and linked worktrees
+fall back to unscoped again; track that and add the new table as a source.
+
+Implemented in commits `34c7fc5`, `fc31c84` and `a474c69`; tests in `eae1469`:
+`tests/runtime/db-projects.test.ts`, `tests/tools/project-scope.test.ts`,
+`tests/tools/session-handoff.test.ts`, and live probe L8 in
+`tests/live/session-handoff.test.ts` (a real `git worktree add`, asserting that
+the new session's directory is the main worktree).
+
 ## Options Considered
 
 | Option | Pros | Cons | Verdict |
@@ -172,6 +272,9 @@ response invites disabling the plugin.
   trailing separator stripped, case-insensitive) because Windows reports
   separators and drive-letter case inconsistently; without it the current
   project silently resolves to `null` and every tool falls back to unscoped.
+  **Amended (2026-10-05):** the same normalized comparison now also runs
+  against each entry of `project.sandboxes` (linked git worktrees); see
+  the [linked-worktrees correction](#correction--linked-worktrees-2026-10-05).
 
 ## Consequences
 

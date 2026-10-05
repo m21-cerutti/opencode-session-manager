@@ -45,7 +45,7 @@ explicit opt-in, per tool**:
 
 | Aspect | Behaviour |
 |---|---|
-| Default scope | The current project — the directory of the **calling tool invocation** (`ToolContext.directory`, read per call, never the directory the plugin was loaded in), resolved by matching it against `project.worktree` |
+| Default scope | The current project — the directory of the **calling tool invocation** (`ToolContext.directory`, read per call, never the directory the plugin was loaded in), resolved by matching it against `project.worktree`, then against `project.sandboxes`, so a linked git worktree resolves to its repository's project and gets same-project access ([ADR-0004](adr/0004_cross_project_permission_model.md#correction--linked-worktrees-2026-10-05)) |
 | Selecting another project | The optional `projectId` argument on 9 tools |
 | Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>` in `session-manager.jsonc`; both default to `false` |
 | Refusal | Fail-closed, with a message naming the project and both switches to flip |
@@ -304,7 +304,10 @@ lists the valid ones (`Available agents: a, b`, or `(none)`); for an inherited
 agent it ends with a hint to pass `agent` explicitly (omitted when nothing valid
 exists), and it names the target directory (`checked against the agents of …`)
 only when the target is a genuinely different project, decided by project id, so
-an explicit `projectId` equal to the caller's own adds no such note. The response
+an explicit `projectId` equal to the caller's own adds no such note. The new
+session is created in the project's main worktree (`project.worktree`), also when
+the handoff is made from a linked git worktree; a main worktree missing on disk
+is refused before anything is created. The response
 reports `sentPrompt`, `model`, and `agent`; if the send fails after the session
 exists, the error says so and names the session instead of silently claiming
 success. Design record: [ADR-0005](adr/0005_handoff_agent_inheritance.md).
