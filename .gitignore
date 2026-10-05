@@ -4,7 +4,8 @@ logs
 npm-debug.log*
 
 # Dependency directory
-node_modules  # symlink ignored
+# slash-less form also matches the symlink the worktree plugin creates
+node_modules
 **/node_modules/**
 _node_modules
 .pnp.cjs
@@ -52,8 +53,9 @@ RELEASE.md
 *.sqlite-journal
 
 # Tmp
+# slash-less form also matches the symlink the worktree plugin creates
 tmp/
-tmp  # symlink ignored
+tmp
 
 # Env files
 .env
