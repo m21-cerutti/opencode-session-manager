@@ -91,10 +91,11 @@ export const PROJECTS = {
  * writes real files under a target project's worktree, these paths must be
  * writable AND disposable — never a fixed location on the real filesystem.
  *
- * The directory is deliberately NOT created here. Importing this module (some
- * suites only want `FIXTURE_SCHEMA` / `asSqlDatabase`) must have no filesystem
- * side effect; the tool's own recursive `mkdir` creates it when an export
- * actually targets a foreign project, and `cleanup()` removes it.
+ * The directory is deliberately NOT created at import time. Importing this
+ * module (some suites only want `FIXTURE_SCHEMA` / `asSqlDatabase`) must have no
+ * filesystem side effect; `createFixture()` creates each project path (a
+ * `session_handoff` into a missing worktree is refused), and `cleanup()` removes
+ * the whole root.
  */
 const PROJECT_ROOT = join(
   tmpdir(),
@@ -634,6 +635,13 @@ export async function createFixture(options: FixtureOptions = {}): Promise<Fixtu
     );
   }
   resetSettingsCache();
+
+  // `session_handoff` refuses to create a session in a project's main
+  // `worktree` that is missing on disk, so every seeded worktree must exist.
+  // (`cleanup()` removes PROJECT_ROOT, which holds all of them.)
+  for (const projectPath of Object.values(PROJECT_PATHS)) {
+    mkdirSync(projectPath, { recursive: true });
+  }
 
   const handle = new Database(dbPath);
   seed(handle, registerProject ? directory : PROJECT_PATHS.unregisteredMain);

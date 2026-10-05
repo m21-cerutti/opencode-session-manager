@@ -22,16 +22,19 @@
  * calls every named export as a plugin factory. Helpers go in src/runtime/.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 import type { Plugin, ToolContext } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import {
   getProjectIdForDirectory,
+  getProjectWorktree,
   getSession,
   getSessionMessages,
+  initDb,
   listProjects,
+  normalizePathForCompare,
   listSessions,
   parseDateBoundary,
 } from "../runtime/db";
@@ -62,6 +65,21 @@ import {
   resolveExportDirectory,
 } from "../runtime/settings";
 import { checkSessionInScope, resolveProjectScope } from "../runtime/scope";
+
+/** True when `path` resolves to a filesystem root (`/`, `C:\`). Never throws. */
+function isFilesystemRoot(path: string): boolean {
+  const resolved = resolve(path);
+  return dirname(resolved) === resolved;
+}
+
+/** True when `path` exists and is a directory. Never throws. */
+function isExistingDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Wrap a tool so every invocation is logged with its duration, and every
@@ -455,20 +473,50 @@ const session_handoff = tool({
       }
 
       // The SDK has no `projectId` param on session.create (only
-      // `query.directory`), so an explicit target project is mapped to its
-      // `worktree` path first. No arg / same-as-current keeps using the
-      // CALL's directory as before. "Same as current" is decided by PROJECT ID
-      // (scope.crossProject, set by resolveProjectScope), never by comparing
-      // paths: the stored worktree may differ from the call's directory in
-      // case/separators, or the call may come from a linked worktree.
+      // `query.directory`), so the target project is mapped to a directory
+      // first. Whenever the scope resolved to a project id (same-project OR
+      // cross-project), the target is that project's MAIN `project.worktree`,
+      // never the CALL's directory: a same-project handoff made from a linked
+      // worktree must not leave the child session in that worktree/branch
+      // (linked-worktree dirs can be stale or deleted, Epic F). "Same as
+      // current" is decided by PROJECT ID (scope.crossProject, set by
+      // resolveProjectScope), never by comparing paths. When the call's own
+      // directory already IS the main worktree (same path up to case/
+      // separators), the caller's spelling is kept; only a different
+      // directory (linked worktree, other project) switches to the stored path.
+      // Only the unscoped fallback (`scope.projectId === null`: the caller's
+      // directory belongs to no project) keeps using the CALL's directory.
+      // Hard errors, nothing is created: no project row, a row with no
+      // worktree, a worktree that is a filesystem root (e.g. project `global`
+      // is `/`), or a worktree missing on disk.
       const crossProject = scope.crossProject === true;
       let targetDirectory = context.directory;
-      if (crossProject) {
-        const target = listProjects().projects.find((project) => project.id === scope.projectId);
-        if (!target) {
+      if (scope.projectId !== null) {
+        const worktree = getProjectWorktree(initDb(), scope.projectId);
+        if (worktree === undefined) {
           throw new Error(`Unknown project id: ${scope.projectId}`);
         }
-        targetDirectory = target.path;
+        if (worktree === null) {
+          throw new Error(
+            `Refusing session_handoff: project ${scope.projectId} has no worktree recorded in ` +
+              "OpenCode's project table."
+          );
+        }
+        if (isFilesystemRoot(worktree)) {
+          throw new Error(
+            `Refusing session_handoff: project ${scope.projectId} has no repository worktree ` +
+              `(resolved to filesystem root ${worktree}).`
+          );
+        }
+        if (!isExistingDirectory(worktree)) {
+          throw new Error(
+            `Project worktree not found on disk: ${worktree} (project ${scope.projectId}); ` +
+              "refusing to create a session in a missing directory."
+          );
+        }
+        if (normalizePathForCompare(context.directory) !== normalizePathForCompare(worktree)) {
+          targetDirectory = worktree;
+        }
       }
 
       // (b) hop cap — read from the CALLER's project settings. The cap that

@@ -70,7 +70,7 @@ Nine tools (`session_list`, `session_search`, `session_handoff`,
 | `projectId` | Result |
 | --- | --- |
 | omitted | Scoped to the current project (the calling invocation's own directory). |
-| equal to the current project's id | Always allowed. Not a cross-project call: `session_handoff` keeps using the **call's own directory** (for the agent lookup and the new session) and adds no cross-project note to its errors. |
+| equal to the current project's id | Always allowed. Not a cross-project call: `session_handoff` targets the project's **main `project.worktree`** (for the agent lookup, git checks and the new session), even when called from a linked worktree, and adds no cross-project note to its errors. |
 | a different project's id | Allowed **only** when both switches are on for that tool; otherwise the canonical denial message above. |
 | a different project's id that does not exist (and access is granted) | `Unknown project id: <id>` |
 
@@ -142,13 +142,23 @@ those tools. One case never blocks: a session whose own `project_id` is NULL in
 the database. The unscoped fallback does **not** pass — it refuses with its own
 message, see [Unresolvable current project](#unresolvable-current-project--the-fallback-is-not-a-permission).
 
-`session_handoff` is scoped the same way, but has no session to check: with an
-allowed `projectId` **of a different project** it creates the new session **in
-that project's `worktree` directory** (the SDK's `session.create` has no
-`projectId` parameter, only `query.directory`). "Different" is decided by project
-**id**, never by comparing paths: an explicit `projectId` equal to the caller's
-own project keeps the call's directory, however the stored `worktree` is spelled
-(case, separators) or whether the call comes from a linked worktree.
+`session_handoff` is scoped the same way, but has no session to check: whenever the
+scope resolves to a project, it creates the new session **in that project's main
+`project.worktree` directory** (the SDK's `session.create` has no `projectId`
+parameter, only `query.directory`). That holds for an allowed `projectId` of a
+different project **and** for the caller's own project: a same-project handoff
+made from a linked worktree still creates the child in the main worktree, never in
+the caller's worktree or branch (linked-worktree directories can be stale or
+deleted). "Different" is decided by project **id**, never by comparing paths, so
+the stored `worktree` spelling (case, separators) does not matter. When the call's
+own directory already **is** the main worktree (equal up to case and separators),
+the caller's spelling is kept as the target; only a different directory switches to
+the stored path. The call fails, and nothing is created, when the project has an
+empty `worktree`, when the `worktree` is a filesystem root (OpenCode's `global`
+project is `/`), or when the main `worktree` path does not exist on disk — see the
+error table (`Project worktree not found on disk: ...`). A session is never created
+in a missing directory. Only the unscoped fallback (the caller's directory belongs
+to no project) keeps the call's own directory.
 
 **Status:** implemented in Phase 3a. Covered by
 `tests/tools/project-scope.test.ts`, `tests/runtime/db-projects.test.ts`,
@@ -543,10 +553,11 @@ failing on, while the default is a convenience worth degrading quietly. The
 `debug` line is `session_handoff: base branch unresolved (not a git repo, git
 unavailable, or detached HEAD); sent prompt will not include one`.
 
-Resolution always runs against the **target** directory — the current project's
-directory, or the foreign project's `worktree` when an allowed `projectId` is
-given — and, when `baseBranch` is omitted, against that repo's **main**
-worktree, not a linked one.
+Resolution always runs against the **target** directory — the resolved project's
+main `worktree` (the current project's, or the foreign project's when an allowed
+`projectId` is given; the call's own directory only in the unscoped fallback) —
+and, when `baseBranch` is omitted, against that repo's **main** worktree, not a
+linked one.
 
 **Returns:**
 ```jsonc
@@ -577,12 +588,16 @@ steps after it unexecuted:
 
 1. **(a) Project scope.** A denied or unknown `projectId` fails the call before
    any settings, history, model, git or SDK work happens — a denied scope must
-   never read a history or spend anything. With an **allowed** `projectId` of a
-   **different** project (decided by id, see above), that project's
+   never read a history or spend anything. Whenever the scope resolves to a
+   project (no `projectId`, the caller's own, or an **allowed** one of a
+   **different** project, decided by id, see above), that project's main
    `project.worktree` becomes the target directory (the SDK has no `projectId`
    parameter on `session.create`; `query.directory` is the only scoping
-   mechanism). No `projectId`, or one equal to the caller's own, keeps the call's
-   directory.
+   mechanism), also when called from a linked worktree (the caller's own spelling
+   is kept when it already is the main worktree). An empty `worktree`, a
+   filesystem-root `worktree` or a main worktree missing on disk is a hard error
+   (see the error table) and nothing is created. In the unscoped fallback the
+   call's directory is kept.
 2. **(b) Hop cap.** `loadSettings(<caller's directory>)` → `handoff.maxHops`.
    The **caller's** cap, even for a cross-project handoff.
    `handoff.maxHops === 0` refuses **here**, before any history is read, so a
@@ -1075,6 +1090,9 @@ messages:
 | `Failed to verify project id <id>: <message>`                                                                   | Access granted, but the `project` lookup itself failed |
 | `Refusing to delete <id>: pass force:true to confirm permanent deletion`                                        | `session_delete` called without `force: true` |
 | `Delete rejected by OpenCode: <message>` / `OpenCode did not delete session <id>`                               | The SDK refused the delete, or did not confirm it with `true` |
+| `Refusing session_handoff: project <id> has no worktree recorded in OpenCode's project table.` | `session_handoff` when the resolved project's `project` row exists but its `worktree` is empty. Same step and guarantees as the missing-directory error below — nothing is created. (A project id with no row at all stays `Unknown project id: <id>`.) |
+| `Refusing session_handoff: project <id> has no repository worktree (resolved to filesystem root <path>).` | `session_handoff` when the resolved project's `worktree` is a filesystem root (`/`, `C:\`), e.g. OpenCode's `global` project. Same step and guarantees — nothing is created |
+| `Project worktree not found on disk: <path> (project <id>); refusing to create a session in a missing directory.` | `session_handoff` when the resolved project's main `project.worktree` does not exist (or is not a directory) on disk. Raised in step (a), before the hop cap, history, git or any SDK call — nothing is created |
 | `Session creation rejected by OpenCode: <message>` / `OpenCode did not return a new session id`                 | `session_handoff`'s `session.create` failed |
 | `SDK client unavailable: the plugin was not initialised`                                                        | `session_delete` / `session_handoff` with no SDK client captured at init |
 | `Session <id> belongs to project <a>, not the resolved scope <b>. …`                                            | A `sessionId`-scoped tool got a session from another project |

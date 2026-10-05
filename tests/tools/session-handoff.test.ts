@@ -1472,7 +1472,7 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
     ): Promise<Record<string, any>> =>
       JSON.parse(await fixture.tools.session_handoff.execute(args, toolContext(directory)));
 
-    it("linked-worktree-like directory: lists agents there, creates there, no note", async () => {
+    it("linked-worktree-like directory: lists agents in and creates in the MAIN worktree, no note", async () => {
       const linked = join(fixture.directory, "linked-worktree");
       mkdirSync(linked, { recursive: true });
       projectIdMock.overrides.set(linked, PROJECTS.main);
@@ -1480,8 +1480,8 @@ describe("session_handoff scoping (defaults: cross-project denied)", () => {
         const accepted = await runIn(linked, { title: "t", prompt: "p", projectId: PROJECTS.main });
         expect(accepted.error).toBeUndefined();
         expect(accepted.projectId).toBe(PROJECTS.main);
-        expect(fixture.agentsCalls).toEqual([{ query: { directory: linked } }]);
-        expect(fixture.created[0].query?.directory).toBe(linked);
+        expect(fixture.agentsCalls).toEqual([{ query: { directory: fixture.directory } }]);
+        expect(fixture.created[0].query?.directory).toBe(fixture.directory);
 
         const rejected = await runIn(linked, {
           title: "t",

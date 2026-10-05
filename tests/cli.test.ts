@@ -95,7 +95,10 @@ describe('CLI (Bun runtime)', () => {
       // cost of the vendored dependencies.
       // Raised 230KB -> 235KB (Phase A2): session_handoff's `agent` arg
       // (resolution + validation) took the bundle to ~230.8KB.
-      expect(stats.size).toBeLessThan(235000);
+      // Raised 235KB -> 240KB (Phase B1/B2): linked-worktree project resolution
+      // (sandboxes + git tie-break) and the handoff main-worktree guards took
+      // the bundle to ~236.8KB.
+      expect(stats.size).toBeLessThan(240000);
     });
   });
 
