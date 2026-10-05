@@ -76,12 +76,12 @@ describe.skipIf(dbPath === null)("real OpenCode database schema", () => {
   });
 
   describe("adapter", () => {
-    it("opens the database with one of the two supported drivers", () => {
-      expect(["better-sqlite3", "node:sqlite"]).toContain(db.driver);
+    it("opens the database with one of the supported drivers", () => {
+      expect(["better-sqlite3", "node:sqlite", "bun:sqlite"]).toContain(db.driver);
       expect(db.path).toBe(dbPath);
     });
 
-    it("still opens read-only in both drivers", () => {
+    it("still opens read-only in every driver", () => {
       const source = readFileSync(resolve("src/runtime/sqlite.ts"), "utf8");
 
       expect(
@@ -94,6 +94,13 @@ describe.skipIf(dbPath === null)("real OpenCode database schema", () => {
         "src/runtime/sqlite.ts must keep node:sqlite's `readOnly: true` — " +
           "this plugin must never be able to write to OpenCode's database."
       ).toContain("readOnly: true");
+
+      // The bun:sqlite opener (used under the Bun CLI) must be read-only too.
+      const bunOpener = source.slice(
+        source.indexOf("function openBunSqlite"),
+        source.indexOf("function isBunRuntime")
+      );
+      expect(bunOpener).toContain("new Database(path, { readonly: true })");
     });
   });
 
