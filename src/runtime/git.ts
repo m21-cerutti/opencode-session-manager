@@ -41,6 +41,25 @@ export function isGitRepo(directory: string): boolean {
   return runGit(directory, ["rev-parse", "--is-inside-work-tree"]) !== null;
 }
 
+/**
+ * The absolute path of `directory`'s repository's common git dir (for a
+ * linked worktree this is the MAIN repository's `.git`, shared by every
+ * worktree; for the main worktree it is its own `.git`). Used to tell which
+ * project a linked-worktree directory really belongs to.
+ *
+ * Runs `git rev-parse --path-format=absolute --git-common-dir` (needs git
+ * >= 2.31). Returns `null` (never throws) when `directory` is not a git repo,
+ * git is not installed or too old, it times out, or the output is empty.
+ */
+export function getGitCommonDir(directory: string): string | null {
+  const output = runGit(directory, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (output === null) {
+    return null;
+  }
+  const trimmed = output.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 /** `true` when `refs/heads/<branch>` exists in `directory`'s repo. */
 export function branchExists(directory: string, branch: string): boolean {
   return runGit(directory, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]) !== null;

@@ -20,9 +20,10 @@
  * recompute them from messages.
  */
 
-import { resolve as resolvePath, sep } from "node:path";
+import { dirname, resolve as resolvePath, sep } from "node:path";
 
 import { assertSchema, getConfig } from "./config";
+import { getGitCommonDir } from "./git";
 import { logError, logInfo, logWarn } from "./logger";
 import { openReadOnly, type SqlDatabase } from "./sqlite";
 import type { ProjectSummary, Session, SessionMessage } from "./types";
@@ -578,7 +579,7 @@ export function searchSessions(
  * (the platform this plugin is primarily verified on); harmless on
  * case-sensitive filesystems since it is only used for equality checks here.
  */
-function normalizePathForCompare(path: string): string {
+export function normalizePathForCompare(path: string): string {
   const resolved = resolvePath(path);
   const trimmed = resolved.length > 1 && resolved.endsWith(sep) ? resolved.slice(0, -sep.length) : resolved;
   return trimmed.toLowerCase();
@@ -730,10 +731,18 @@ function parseSandboxes(raw: unknown): string[] {
  * `sandboxes` is optional (older OpenCode lacks the column); when absent only
  * `worktree` is compared.
  *
- * ALL matches are collected. If they span more than one distinct project id
- * the ambiguity is logged (warn) and the winner is chosen by precedence:
- * `worktree` matches beat `sandboxes` matches; within the same kind, row
- * order wins.
+ * Determinism and ambiguity. Rows are read `ORDER BY time_updated DESC, id`
+ * (most recently updated project first, id as the stable tie-break), so the
+ * same database always yields the same answer.
+ * - `worktree` matches beat `sandboxes` matches. Several projects sharing the
+ *   same `worktree` (duplicates): the first by that order wins, with a warning.
+ * - With no `worktree` match, several DISTINCT projects may still list the
+ *   directory in their `sandboxes`. That is resolved with git: the directory's
+ *   common git dir (`getGitCommonDir`, `<main>/.git` for a linked worktree) is
+ *   mapped to its parent, and the candidate whose normalized `worktree` equals
+ *   that parent wins. If git cannot decide (not a repo, git missing or too old,
+ *   no candidate matches), the first candidate by the order above is used and a
+ *   warning is logged.
  */
 export function getProjectIdForDirectory(directory: string): string | null {
   const db = initDb();
@@ -741,53 +750,89 @@ export function getProjectIdForDirectory(directory: string): string | null {
   try {
     const withSandboxes = hasSandboxesColumn(db);
     const rows = db
-      .prepare(withSandboxes ? `SELECT id, worktree, sandboxes FROM project` : `SELECT id, worktree FROM project`)
+      .prepare(
+        withSandboxes
+          ? `SELECT id, worktree, sandboxes FROM project ORDER BY time_updated DESC, id`
+          : `SELECT id, worktree FROM project ORDER BY time_updated DESC, id`
+      )
       .all() as Array<{ id: string; worktree: string; sandboxes?: unknown }>;
 
     const target = normalizePathForCompare(directory);
 
     const worktreeMatches: string[] = [];
-    const sandboxMatches: string[] = [];
+    const sandboxMatches: Array<{ id: string; worktree: string }> = [];
     for (const row of rows) {
       if (normalizePathForCompare(row.worktree) === target) {
         worktreeMatches.push(row.id);
         continue;
       }
       if (withSandboxes && parseSandboxes(row.sandboxes).some((entry) => normalizePathForCompare(entry) === target)) {
-        sandboxMatches.push(row.id);
+        sandboxMatches.push({ id: row.id, worktree: row.worktree });
       }
     }
 
-    const matches = [...worktreeMatches, ...sandboxMatches];
-    if (matches.length === 0) {
-      return null;
+    if (worktreeMatches.length > 0) {
+      const distinct = [...new Set([...worktreeMatches, ...sandboxMatches.map((match) => match.id)])];
+      if (distinct.length > 1) {
+        logWarn("directory matches more than one project; using first worktree match", {
+          directory,
+          projectIds: distinct.join(", "),
+          chosen: worktreeMatches[0],
+        });
+      }
+      return worktreeMatches[0];
     }
 
-    const distinctIds = [...new Set(matches)];
-    if (distinctIds.length > 1) {
-      logWarn("directory matches more than one project; using first by precedence", {
-        directory,
-        projectIds: distinctIds.join(", "),
-        chosen: distinctIds[0],
-      });
+    // Sandbox-only matches (deterministic order, duplicates collapsed).
+    const candidates: Array<{ id: string; worktree: string }> = [];
+    for (const match of sandboxMatches) {
+      if (!candidates.some((candidate) => candidate.id === match.id)) {
+        candidates.push(match);
+      }
     }
-    return distinctIds[0];
+    if (candidates.length === 0) {
+      return null;
+    }
+    if (candidates.length === 1) {
+      return candidates[0].id;
+    }
+
+    const commonDir = getGitCommonDir(directory);
+    if (commonDir !== null) {
+      const mainWorktree = normalizePathForCompare(dirname(commonDir));
+      const byGit = candidates.find((candidate) => normalizePathForCompare(candidate.worktree) === mainWorktree);
+      if (byGit) {
+        return byGit.id;
+      }
+    }
+
+    logWarn("directory is a sandbox of more than one project and git could not decide; using first", {
+      directory,
+      projectIds: candidates.map((candidate) => candidate.id).join(", "),
+      chosen: candidates[0].id,
+    });
+    return candidates[0].id;
   } catch (error) {
     return fail("resolve project id for directory", error);
   }
 }
 
 /**
- * The project's main `worktree` path for `projectId`, or `null` when no such
- * project exists. Read-only single-row lookup (no session aggregation, unlike
- * `listProjects`).
+ * The project's main `worktree` path for `projectId`. Read-only single-row
+ * lookup (no session aggregation, unlike `listProjects`). Three outcomes:
+ * - `undefined`: no `project` row has that id;
+ * - `null`: the row exists but its `worktree` is empty (or not a string);
+ * - a non-empty string: the stored `worktree` path.
  */
-export function getProjectWorktree(db: SqlDatabase, projectId: string): string | null {
+export function getProjectWorktree(db: SqlDatabase, projectId: string): string | null | undefined {
   try {
     const row = db.prepare(`SELECT worktree FROM project WHERE id = ?`).get(projectId) as
       | { worktree: string | null }
       | undefined;
-    return row && typeof row.worktree === "string" && row.worktree !== "" ? row.worktree : null;
+    if (!row) {
+      return undefined;
+    }
+    return typeof row.worktree === "string" && row.worktree !== "" ? row.worktree : null;
   } catch (error) {
     return fail("resolve worktree for project id", error);
   }
