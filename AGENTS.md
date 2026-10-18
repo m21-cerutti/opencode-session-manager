@@ -159,7 +159,7 @@ opencode-session-manager/
 │                               # session-handoff, session-list,
 │                               # session-read-transcript, session-tools
 ├── scripts/
-│   ├── setup-dev.ts            # npm link wiring, preserves sibling plugin links
+│   ├── setup-dev.ts            # V2 dev wiring: junction + plugins/ re-export (--dry-run, --uninstall)
 │   └── lint_markdown.ps1
 ├── templates/adr.md
 ├── .opencode/                  # session-archive.json (session_archive), exports/
