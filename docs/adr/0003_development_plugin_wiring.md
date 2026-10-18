@@ -1,129 +1,122 @@
 ---
 id: 0003_development_plugin_wiring
-title: Wire the development build through a plugins re-export, not the plugin array
+title: Wire the development build through a config-dir junction and a plugins shim
 status: Accepted
 date: 2026-09-16
-tags: [plugin, development, packaging, opencode-desktop, npm-link]
+tags: [plugin, development, packaging, opencode-v2, junction]
 ---
 
 # ADR - Development plugin wiring
 
-`pnpm setup:dev` links this checkout globally and writes a one-line
-re-export file into `~/.config/opencode/plugins/`, instead of listing the
-package in the `plugin` array of `~/.config/opencode/opencode.jsonc`. The
-array entry cannot work for an unpublished package, and its failure mode is
-silent.
+`pnpm setup:dev` creates a junction from `<config>/node_modules/<name>` to this
+checkout and writes a one-line shim in `<config>/plugins/`. It never edits
+`opencode.json(c)`. `<config>` is `$OPENCODE_CONFIG_DIR`, default
+`~/.config/opencode`.
 
-This decision and script were originated in the sibling project
+This decision and script originated in the sibling project
 [`opencode-git-worktree`](https://github.com/m21-cerutti/opencode-git-worktree)
-— see its
-[ADR 0004](https://github.com/m21-cerutti/opencode-git-worktree/blob/main/docs/adr/0004_development_plugin_wiring.md)
-for the incident that surfaced the failure mode. This project adopts the
-same wiring preventively, before hitting the same version-bump breakage,
-rather than after.
+(see its
+[ADR 0004](https://github.com/m21-cerutti/opencode-git-worktree/blob/main/docs/adr/0004_development_plugin_wiring.md)).
+`scripts/setup-dev.ts` is identical in both repos and in `sensitive-guard`.
 
 ## Context
 
-OpenCode loads global plugins from two places, and they resolve differently:
-
-- **`~/.config/opencode/plugins/*.js`** — imported directly from that
-  directory. Bare specifiers inside resolve through
-  `~/.config/opencode/node_modules`, which is exactly where `npm link <name>`
-  puts its symlink to a local checkout.
-- **the `"plugin"` array in `opencode.jsonc`** — each entry is an npm spec.
-  At startup OpenCode installs it into
-  `~/.cache/opencode/packages/<name>@<version>/` and imports it from there.
-  `~/.config/opencode/node_modules` is never consulted.
-
-The development setup previously used here combined `npm link` with a
-`plugin` array entry carrying a `-dev` version suffix
-(`opencode-session-manager@0.1.0-dev`). That entry never actually installed
-anything usable: `0.1.0-dev` is not on the npm registry, so the install
-fails, the cache directory (`~/.cache/opencode/packages/opencode-session-manager@0.1.0-dev/`)
-is left empty, and the plugin is skipped — in the CLI *and* in Desktop —
-with nothing written to `~/.local/share/opencode/log/opencode.log`. This
-project had not yet bumped its version past `0.1.0`, so the symptom (tools
-silently missing from the tool list on the next version bump) had not yet
-been observed here; `opencode-git-worktree` hit it first when its version
-moved from `0.1.0` to `1.0.0`.
+- OpenCode V2 scans the `plugin/` and `plugins/` directories of every config
+  directory and imports the `.js` or `.ts` files found there directly. The
+  loader requires a default export shaped `{ id, effect | setup }`.
+- A bare specifier inside such a file resolves through
+  `<config>/node_modules`. A junction there to this checkout is the same layout
+  `npm link` produces on Windows.
+- Config entries and discovered files are concatenated, not merged. A
+  `plugins` entry for this package would load it twice. A V1 `plugin` entry is
+  an npm spec, which cannot work for an unpublished package.
+- The original wiring (see History in Notes) used a two-step `npm link`, a
+  global npm prefix change, config edits and cache cleanup. Those moving parts
+  are what V2 makes unnecessary.
+- This package still targets V1 (peer `@opencode-ai/plugin`, not
+  `@opencode/plugin`). V2 rejects the V1 export with "Plugin must export a
+  default definition". Wiring works today, loading waits for the V2 port.
 
 ## Decision
 
-`scripts/setup-dev.ts` performs four idempotent steps:
+`scripts/setup-dev.ts` (npm scripts `setup:dev`, `setup:dev:dry`,
+`setup:dev:uninstall`; flags `--dry-run`, `--uninstall`) runs three idempotent
+steps. It reads the package name from `package.json`. The shim file name
+replaces `/` in the name with `-`.
 
-1. `npm link` in this repository — registers the global symlink.
-2. `npm link opencode-session-manager` from `~/.config/opencode` — puts the
-   symlink where a bare specifier can find it.
-3. Write `~/.config/opencode/plugins/opencode-session-manager.js` containing
-   `export { default } from "opencode-session-manager"` — the file OpenCode
-   actually imports. Steps 1 and 2 alone create a symlink that nothing
-   imports; this file is what makes the link reachable.
-4. Clean up the old wiring: delete every `plugin`-array entry matching the
-   package name from `~/.config/opencode/opencode.jsonc`, and remove every
-   `~/.cache/opencode/packages/opencode-session-manager@*` directory.
+1. Junction `<config>/node_modules/<name>` to this repository. No global hop
+   and no change to the global npm prefix.
+2. Shim `<config>/plugins/<name>.js` containing
+   `export { default } from "<name>"`. V2 imports it, and the bare import
+   resolves through the junction to the package `main`
+   (`dist/session-manager.js`).
+3. Read-only check of `opencode.jsonc` and `opencode.json`. The script never
+   writes them. If either mentions the package, it prints an `ACTION` line and
+   the owner removes the entry by hand. There is no cache cleanup and no
+   `jsonc-parser` edit any more.
 
-Config edits go through `jsonc-parser`'s `modify`/`applyEdits` so comments
-and formatting survive, entries are removed in descending index order, and
-the script aborts rather than guessing if the file fails to parse or
-`plugin` is not an array.
+Safety rules:
 
-The result is version-independent: re-running `setup:dev` after a version
-bump reports no stale entry and no stale cache, and the plugin keeps
-loading. Rebuilding (`pnpm build`) is still required, because the re-export
-resolves to `dist/session-manager.js` via the package `main`, and Desktop
-must be restarted to pick up a new bundle.
+- Before any write, it refuses if the link path is a real directory, or if the
+  shim exists and is not a re-export of this package.
+- A foreign or dangling junction is replaced.
+- It prints `WARN` if the `dist` entry (package `main`) is missing (run
+  `pnpm build`) or if the package has no `@opencode/plugin` peer.
+- `--uninstall` removes only a junction that points at this repository and a
+  shim that contains the re-export.
 
-End users are unaffected: once published, an npm spec in the `plugin` array
-will work normally — the array is only unusable for versions that do not
-exist on the registry. Until then, end users should copy `dist/session-manager.js`
-into `~/.config/opencode/plugins/` directly (README "Option B" dev symlink
-path is CLI-only; a plain copy works in both runtimes).
+The runner is `node --import tsx scripts/setup-dev.ts`.
+
+End users are unaffected: they copy `dist/session-manager.js` into
+`~/.config/opencode/plugins/`.
 
 ## Options Considered
 
-| Option | Pros | Cons | Verdict |
-| --- | --- | --- | --- |
-| `npm link` + `plugins/<name>.js` re-export | Works in CLI and Desktop; version-independent; edits stay in the checkout, so a rebuild is picked up with no re-install | Requires a generated file outside the repository; needs `pnpm build` before restart | Chosen |
-| `plugin` array entry with a `-dev` version | Declarative, lives in the config file | The version is not on the registry, so the install fails, the cache directory is left empty and the plugin is skipped **silently**; breaks on every version bump | Rejected |
-| `npm link` alone | One command | Nothing imports the symlink; the config directory's `node_modules` is only consulted for bare specifiers *from a file OpenCode loads*, and no such file exists | Rejected |
-| Copy `dist/session-manager.js` into `plugins/` after each build | Matches the end-user install exactly; no linking | Every rebuild needs a manual copy; easy to test a stale bundle | Rejected for development, kept as the user-facing install |
-| Hand-populate `~/.cache/opencode/packages/<name>@<version>/` | Keeps the `plugin` array entry working | Undocumented internal layout; must be redone on every version bump — this is precisely what broke the sibling project | Rejected |
+| Option                                 | Pros                                                                                  | Cons                                                                                                   | Verdict                                |
+| -------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| Junction plus `plugins/<name>.js` shim | No global npm state; one hop; no config edits; rebuild is picked up from the checkout | Generated files outside the repo; needs `pnpm build` and a reload                                      | Chosen                                 |
+| Keep two-step `npm link`               | Known layout                                                                          | Global npm state; two hops; `npm install` or prune can remove it; needs config edits and cache cleanup | Rejected                               |
+| Path entry in config `plugins`         | Declarative                                                                           | V2 skips local file path entries with a warning, and it would double-load with the discovered shim     | Rejected                               |
+| Copy `dist` into `plugins/`            | Same as the end-user install                                                          | Stale copies, no live rebuild                                                                          | Rejected for dev, kept as user install |
 
 ## Consequences
 
-- A version bump no longer unloads the plugin; `setup:dev` is safe to re-run
-  at any time and reports no-ops when there is nothing to clean.
-- `~/.config/opencode/opencode.jsonc` must never list this package while it
-  is unpublished. `setup:dev` enforces that by deleting such entries.
-- The dev loop is `pnpm build` then restart Desktop; the CLI picks up a new
-  bundle on the next invocation.
-- Desktop scans `~/.config/opencode/plugins/` only at startup, so the first
-  `setup:dev` against an already-running Desktop leaves it unaware of the
-  re-export file. Restarting Desktop is required after the first run.
-- Undoing the setup means deleting
-  `~/.config/opencode/plugins/opencode-session-manager.js` and running
+- After `pnpm build`, run `opencode reload` (or restart the service or
+  Desktop). Not yet confirmed that reload picks up the change.
+- `setup:dev` is safe to re-run. A version bump does not unload the plugin,
+  because no version-keyed cache is involved.
+- `opencode.json(c)` must not list this package. The script reports it but
+  does not fix it.
+- An old global link from the previous wiring stays until the owner runs
   `npm unlink --global opencode-session-manager`.
-- Two artefacts outside the repository are now part of the dev environment
-  (the global link and the re-export file), so "it works on my machine"
-  needs both to be checked.
-- **Gap vs. the sibling project:** `opencode-git-worktree`'s
-  `tests/verify-desktop.ps1` has a static check (1a) that asserts the
-  `~/.config/opencode/node_modules/<name>` symlink resolves to that
-  repository's own checkout. This project's `tests/desktop.test.ts` (Vitest)
-  only checks that `dist/session-manager.js`/`dist/session-manager.d.ts`
-  exist and type-check — it does not assert the dev symlink or the
-  `plugins/` re-export file. Adding that check is tracked as follow-up work,
-  not done as part of this ADR.
+- Two artefacts outside the repository are part of the dev environment (the
+  junction and the shim), so both must be checked when "it works on my
+  machine" is in doubt.
+- Undo with `pnpm setup:dev:uninstall`.
 
 ## Notes
 
 - Plugin loading documentation: <https://opencode.ai/docs/plugins>.
-- A failed `plugin`-array install produces no log line at all; absence of
-  errors in `~/.local/share/opencode/log/` is not evidence that a plugin
-  loaded. Check the tool list instead (e.g.
+- Absence of errors in `~/.local/share/opencode/log/` is not evidence that a
+  plugin loaded. Check the tool list instead (for example
   `opencode debug agent build --tool session_list`).
-- This ADR intentionally does not claim a live incident occurred in this
-  project — see the sibling project's ADR 0004 for the actual root-cause
-  investigation and verification steps. Here the same fix was applied
-  proactively; verify locally with `pnpm setup:dev` followed by
-  `opencode debug agent build --tool session_list` after a Desktop restart.
+- `tests/desktop.test.ts` (Vitest) still does not assert the dev link or the
+  `plugins/` shim. It only checks that the `dist` bundle and declarations exist
+  and type-check.
+- `tests/verify-desktop.ps1` (`pnpm test:desktop`) static check 1a does assert
+  that `<config>/node_modules/<name>` resolves to this repository. The old
+  "gap vs. the sibling project" is therefore closed for the link. It does not
+  check the `plugins/` shim. Found by reading the script, not by running it
+  against a junction.
+- Unverified:
+  - Live load of the shim in V2. `setup-dev.ts` was run only against a temp
+    config dir, never against a real V2 host.
+  - Bun versus Node as plugin host (LV-11).
+  - Hot reload through `opencode reload`.
+  - Whether the linked repo's own `effect` copy conflicts with the
+    host-provided one (spike SG-P5, tracked in `sensitive-guard`).
+- History: the original decision (2026-09-16) was `npm link` plus a plugins
+  re-export plus plugin-array and cache cleanup, verified on 2026-09-16 in the
+  sibling project. It was replaced in place on 2026-10-18 by the V2 wiring
+  above. This project adopted the original wiring preventively and did not hit
+  the version-bump incident itself.
