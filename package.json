@@ -32,6 +32,8 @@
     "test:desktop": "pwsh -NoProfile -File tests/verify-desktop.ps1",
     "test:live": "vitest run -c tests/live/vitest.config.ts",
     "setup:dev": "node --import tsx scripts/setup-dev.ts",
+    "setup:dev:dry": "node --import tsx scripts/setup-dev.ts --dry-run",
+    "setup:dev:uninstall": "node --import tsx scripts/setup-dev.ts --uninstall",
     "prepublishOnly": "pnpm build"
   },
   "dependencies": {
