@@ -39,7 +39,7 @@ version or date is set yet.
   `pre-v2-migration`.
 - **10 tools.** Removed: `session_list_projects` (the V2 plugin context has no
   project domain), `session_archive` and `session_unarchive` (deferred, see
-  Known gaps). New: `notify_session`, `session_rename`.
+  Known gaps). New: `session_notify`, `session_rename`.
 - **`session_handoff` takes `directory` instead of `projectId`.** Its other
   arguments are unchanged (`title`, `prompt`, `agent`, `model`, `baseBranch`).
   The new session is a top-level session with no `parentID`. Hop depth is kept
@@ -55,19 +55,19 @@ version or date is set yet.
   (`session_read_transcript`, `session_export`, `session_analyze`,
   `session_delete`): the session's own project is read from the session and
   checked against the caller's project and the `crossProject` flags.
-  `session_list`, `session_search` and `notify_session` keep `projectId`.
+  `session_list`, `session_search` and `session_notify` keep `projectId`.
 - **`crossProject.tools` keys:** `session_list_projects`, `session_archive` and
   `session_unarchive` are warned about and ignored. New keys `session_rename`
-  and `notify_session`, default `false`.
+  and `session_notify`, default `false`.
 - **Environment:** `OPENCODE_DB` and `SESSION_MANAGER_ARCHIVE_INDEX` have no
   effect any more.
 
 ### Added (V2 port)
 
-- **`notify_session(sessionId, text, projectId?)`**: sends a prompt to an
+- **`session_notify(sessionId, text, projectId?)`**: sends a prompt to an
   existing session other than the caller. Asks the user through
-  `ctx.permission.assert` (action `notify_session`); another project needs
-  `crossProject.tools.notify_session`.
+  `ctx.permission.assert` (action `session_notify`); another project needs
+  `crossProject.tools.session_notify`.
 - **`session_rename(sessionId?, title?, appendDone?)`**: sets a session title,
   or appends ` (done)`. Defaults to the calling session, which needs no prompt
   so agents can mark finished work unattended; another session asks the user
@@ -119,7 +119,7 @@ version or date is set yet.
 - **UNVERIFIED on a live V2 host** (ADR 0007 Notes 1-10, TODO.md I8): plugin
   load in CLI and Desktop and the plain tool names; no input validation or
   defaults by V2; `permission.assert` prompts for `session_delete`,
-  `notify_session`, `session_rename`; a rethrown assert rejection ending the
+  `session_notify`, `session_rename`; a rethrown assert rejection ending the
   step; the compaction message being part of `ctx.session.context`;
   `session.create` with `location` creating a top-level session and resolving
   the project; `session.prompt` on another project's session; `session.update`

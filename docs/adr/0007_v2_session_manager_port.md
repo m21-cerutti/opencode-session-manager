@@ -21,7 +21,7 @@ as a gap at runtime and fails closed.
 - Owner decisions: V2-only, no dual export (owner Q5); ctx-only, no
   `Service.discover()` fallback (OQ-L); N2 scope = 10 tools, archive and
   export `full` deferred (plan SM.1 "N2 SM scope"); `move_directory` dropped
-  for native `session.move` (OQ-W); `notify_session` with a
+  for native `session.move` (OQ-W); `session_notify` with a
   `session-manager.jsonc` setting (OQ-M); `session_delete` gated by
   `ctx.permission.assert`, `force` still required (OQ-Q).
 - Installed API: `@opencode/plugin` 2.0.32, exact pin, dev + peer, same as
@@ -50,7 +50,7 @@ as a gap at runtime and fails closed.
 | `session_analyze` | `Session.Info` cost, tokens, outcome, time + `session.context` counts | implemented |
 | `session_list` | `session.list` (runtime feature check) | gap on 2.0.32 (reports it) |
 | `session_search` | `session.list({search})`, title only | gap on 2.0.32 (reports it) |
-| `notify_session` | `permission.assert` + `session.prompt` on an existing session | implemented |
+| `session_notify` | `permission.assert` + `session.prompt` on an existing session | implemented |
 | `session_rename` | `session.update({title})`; own session without prompt, other session with `permission.assert` | implemented |
 
 - Handoff: agent = explicit, else the tool context agent, validated with
@@ -69,14 +69,14 @@ as a gap at runtime and fails closed.
   error. Same-agent handoff asks nothing (unattended); a handoff to another
   agent calls `permission.assert` (action `session_handoff`, resource = the
   target agent id).
-- Mutations: `session_delete`, `notify_session` and renaming ANOTHER session
+- Mutations: `session_delete`, `session_notify` and renaming ANOTHER session
   call `ctx.permission.assert` (action = tool name, resource = session id,
   tool call as `source`). A rejection is rethrown untouched, so V2 ends the
   step. Renaming the calling session needs no prompt (the "(done)" rule of
-  the global AGENTS.md runs unattended). The `notify_session` request carries
+  the global AGENTS.md runs unattended). The `session_notify` request carries
   `from` (caller id), `length` and a 500-character `preview` of the text, and
   the prompt is sent with `delivery: "queue"` and
-  `metadata["session-manager"] = {from, via: "notify_session"}`.
+  `metadata["session-manager"] = {from, via: "session_notify"}`.
 - Logging: no `client.app.log` in V2. The primary sink writes JSON lines to
   `~/.local/share/opencode/log/session-manager.log`, or to the project
   `logFile` path when it is a string under that log directory or under
@@ -92,7 +92,7 @@ as a gap at runtime and fails closed.
 - Settings: `crossProject.tools` keys are now `session_list`,
   `session_search`, `session_handoff`, `session_export`, `session_analyze`,
   `session_read_transcript`, `session_delete`, `session_rename`,
-  `notify_session`, all default `false`. The retired
+  `session_notify`, all default `false`. The retired
   `session_list_projects`, `session_archive`, `session_unarchive` keys are
   warned about and ignored.
 
@@ -165,7 +165,7 @@ UNVERIFIED (needs a live V2 2.0.32 host; nightly N2 is offline):
 2. V2 does not validate tool input against the JSON Schema or apply defaults
    (the code validates by hand either way).
 3. `ctx.permission.assert` prompts for the actions `session_delete`,
-   `notify_session`, `session_rename`, and how agent `permissions` rules on
+   `session_notify`, `session_rename`, and how agent `permissions` rules on
    those action names apply.
 4. A thrown error from `execute` (rethrown assert rejection) ends the step
    as documented.
@@ -182,7 +182,7 @@ UNVERIFIED (needs a live V2 2.0.32 host; nightly N2 is offline):
 10. `os.homedir()` log path inside the V2 service matches the user's home.
 11. `ctx.session.prompt` without `resume` (and with the default delivery for
     handoff) starts the agent loop in the created session and returns
-    without waiting for the turn; `delivery: "queue"` on `notify_session`
+    without waiting for the turn; `delivery: "queue"` on `session_notify`
     waits for a running turn instead of steering it.
 12. `ctx.session.remove` deletes the child sessions recursively (the delete
     prompt and the "no parentID" handoff rule rely on it).

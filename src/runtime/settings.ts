@@ -52,7 +52,7 @@ const TOOL_NAMES = [
   "session_read_transcript",
   "session_delete",
   "session_rename",
-  "notify_session",
+  "session_notify",
 ] as const;
 
 export type CrossProjectToolName = (typeof TOOL_NAMES)[number];
@@ -67,7 +67,7 @@ const DEFAULT_TOOL_FLAGS: Record<CrossProjectToolName, boolean> = {
   session_read_transcript: false,
   session_delete: false,
   session_rename: false,
-  notify_session: false,
+  session_notify: false,
 };
 
 const toolsShape = Object.fromEntries(

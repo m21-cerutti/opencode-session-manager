@@ -10,7 +10,7 @@
  *  1. session_get_current_id   6. session_analyze
  *  2. session_read_transcript  7. session_list    (needs ctx.session.list)
  *  3. session_export           8. session_search  (needs ctx.session.list)
- *  4. session_handoff          9. notify_session  (permission.assert)
+ *  4. session_handoff          9. session_notify  (permission.assert)
  *  5. session_delete           10. session_rename (permission.assert for other sessions)
  *     (force + permission.assert; needs ctx.session.list for the child count)
  *
@@ -48,6 +48,7 @@ import {
   truncate,
 } from "../runtime/logger";
 import { analyzeSession, formatMetrics } from "../runtime/metrics";
+import { runPermissionMetadataProbe } from "../runtime/permission-store-metadata";
 import { checkProjectAccess, sessionNotAccessibleMessage, type CallerScope } from "../runtime/scope";
 import { isCrossProjectAllowed, loadSettings, resolveExportDirectory } from "../runtime/settings";
 import {
@@ -1058,10 +1059,10 @@ async function setup(ctx: PluginContext): Promise<void> {
     },
 
     {
-      name: "notify_session",
+      name: "session_notify",
       description:
         "Send a prompt to an EXISTING session (not the calling one). Needs the user's permission; another " +
-        "project additionally needs crossProject.tools.notify_session in the global ~/.config/opencode/session-manager.jsonc.",
+        "project additionally needs crossProject.tools.session_notify in the global ~/.config/opencode/session-manager.jsonc.",
       input: {
         type: "object",
         properties: {
@@ -1080,19 +1081,19 @@ async function setup(ctx: PluginContext): Promise<void> {
           const sessionId = requireString(args, "sessionId");
           const text = requireString(args, "text");
           const expectedProject = optionalString(args, "projectId");
-          const caller = await loadCaller(toolCtx, "notify_session");
+          const caller = await loadCaller(toolCtx, "session_notify");
           if (sessionId === caller.id) {
-            throw new Error("Refusing notify_session: the target is the calling session itself");
+            throw new Error("Refusing session_notify: the target is the calling session itself");
           }
           // Scope first: the project guard below may name the target's
           // project only once the caller is allowed to reach it.
-          const target = await loadScopedSession("notify_session", caller, sessionId);
+          const target = await loadScopedSession("session_notify", caller, sessionId);
           if (expectedProject !== undefined && target.projectID !== expectedProject) {
             throw new Error(`Session ${sessionId} belongs to project ${target.projectID}, not ${expectedProject}`);
           }
 
           // The user sees who sends what before the prompt reaches the session.
-          await assertPermission(toolCtx, "notify_session", [sessionId], {
+          await assertPermission(toolCtx, "session_notify", [sessionId], {
             title: target.title ?? null,
             projectID: target.projectID,
             from: caller.id,
@@ -1107,7 +1108,7 @@ async function setup(ctx: PluginContext): Promise<void> {
             sessionID: sessionId,
             text,
             delivery: "queue",
-            metadata: { [METADATA_KEY]: { from: caller.id, via: "notify_session" } },
+            metadata: { [METADATA_KEY]: { from: caller.id, via: "session_notify" } },
           });
           return success({
             message: `Prompt sent to session ${sessionId}`,
@@ -1172,6 +1173,44 @@ async function setup(ctx: PluginContext): Promise<void> {
       },
     },
   ];
+
+  // Temporary PoC tool (opt-in via SESSION_MANAGER_PROBE=1, not one of the 10 public tools):
+  // remove or keep per ADR 0008. Not in TOOL_NAMES, so cross-project use stays default-deny.
+  if (process.env.SESSION_MANAGER_PROBE === "1") {
+    tools.push({
+      name: "session_permissions_probe",
+      description:
+        "TEMPORARY PoC: probe whether session metadata can persist permission records (merge vs replace, " +
+        "size limits). Rewrites then restores the target session's metadata. Run on a THROWAWAY session only " +
+        "(default target is the calling session, no prompt). On a replace-style host it temporarily drops other " +
+        "metadata keys such as the handoff hop key until cleanup. Defaults to the calling session; another session " +
+        "needs the user's permission.",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string", description: "Session ID (default: the calling session)" },
+        },
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const caller = await loadCaller(toolCtx, "session_permissions_probe");
+          const sessionId = optionalString(args, "sessionId") ?? caller.id;
+          if (sessionId !== caller.id) {
+            const target = await loadScopedSession("session_permissions_probe", caller, sessionId);
+            await assertPermission(toolCtx, "session_permissions_probe", [sessionId], {
+              projectID: target.projectID,
+              title: target.title ?? null,
+            });
+          }
+          const report = await runPermissionMetadataProbe(ctx, sessionId);
+          return success({ sessionId, report });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    });
+  }
 
   await ctx.tool.transform((editor) => {
     for (const definition of tools) {

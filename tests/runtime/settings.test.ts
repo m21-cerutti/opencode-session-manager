@@ -42,7 +42,7 @@ const DEFAULT_SETTINGS: SessionManagerSettings = {
       session_read_transcript: false,
       session_delete: false,
       session_rename: false,
-      notify_session: false,
+      session_notify: false,
     },
   },
   export: { directory: ".opencode/exports" },
@@ -138,7 +138,7 @@ describe("settings", () => {
       const settings = loadSettings(makeProjectDir());
 
       expect(isCrossProjectAllowed("session_list", settings)).toBe(false);
-      expect(isCrossProjectAllowed("notify_session", settings)).toBe(false);
+      expect(isCrossProjectAllowed("session_notify", settings)).toBe(false);
       expect(isCrossProjectAllowed("session_rename", settings)).toBe(false);
     });
 
@@ -175,7 +175,7 @@ describe("settings", () => {
       expect(settings.crossProject.tools.session_list).toBe(true);
       // Untouched tools keep their defaults.
       expect(settings.crossProject.tools.session_search).toBe(false);
-      expect(settings.crossProject.tools.notify_session).toBe(false);
+      expect(settings.crossProject.tools.session_notify).toBe(false);
       expect(settings.export.directory).toBe("global-exports");
     });
   });
@@ -306,7 +306,7 @@ describe("settings", () => {
       expect(settings.crossProject.tools.session_analyze).toBe(true);
       // Anything neither file mentions stays at its default.
       expect(settings.crossProject.tools.session_delete).toBe(false);
-      expect(settings.crossProject.tools.notify_session).toBe(false);
+      expect(settings.crossProject.tools.session_notify).toBe(false);
     });
   });
 

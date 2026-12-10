@@ -288,7 +288,7 @@ Background: `docs/research_project_list_and_cross_project_guards.md` sections
   `Session <id> not found or not accessible.` The owning project id is never
   echoed. When the tool has no cross-project grant, the canonical denial text
   (pointing at the global file only) is appended; it depends only on the
-  caller's settings, so it is identical in every case. `notify_session` checks
+  caller's settings, so it is identical in every case. `session_notify` checks
   scope before its optional `projectId` guard.
 - **Residual risk change.** The existence oracle accepted above (RISK1) is
   closed for `sessionId` lookups. Still open: anything with write access to the

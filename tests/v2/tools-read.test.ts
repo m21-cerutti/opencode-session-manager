@@ -47,7 +47,7 @@ const EXPECTED_TOOLS = [
   "session_analyze",
   "session_list",
   "session_search",
-  "notify_session",
+  "session_notify",
   "session_rename",
 ];
 
@@ -148,12 +148,12 @@ describe("V2 read tools", () => {
     writeLoggerSettings({ logFile, logLevel: "debug" });
     const fake = await setup();
 
-    await call(fake, "notify_session", { sessionId: "ses_target", text: "PRIVATE-NOTE-TEXT" });
+    await call(fake, "session_notify", { sessionId: "ses_target", text: "PRIVATE-NOTE-TEXT" });
     await call(fake, "session_handoff", { title: "t", prompt: "PRIVATE-PROMPT-TEXT" });
     await call(fake, "session_read_transcript", { sessionId: "ses_target" });
 
     const log = readFileSync(logFile, "utf8");
-    expect(log).toContain("tool notify_session invoked");
+    expect(log).toContain("tool session_notify invoked");
     expect(log).toContain("textLength");
     expect(log).not.toContain("PRIVATE-NOTE-TEXT");
     expect(log).not.toContain("PRIVATE-PROMPT-TEXT");

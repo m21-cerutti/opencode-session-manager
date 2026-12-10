@@ -1,5 +1,5 @@
 /**
- * V2 mutating tools (session_delete, session_rename, notify_session) and the
+ * V2 mutating tools (session_delete, session_rename, session_notify) and the
  * ctx.session.list tools (session_list, session_search) against a fake
  * plugin context. Mutations must fail closed and go through
  * `ctx.permission.assert` where the design requires it.
@@ -255,15 +255,15 @@ describe("V2 mutating and list tools", () => {
     });
   });
 
-  describe("notify_session", () => {
+  describe("session_notify", () => {
     it("asks permission, then prompts the existing session", async () => {
       const fake = await setup();
-      const { ok, body } = await call(fake, "notify_session", { sessionId: "ses_target", text: "status?" });
+      const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_target", text: "status?" });
 
       expect(ok).toBe(true);
       expect(body).toMatchObject({ sessionId: "ses_target", projectId: "prj_current", messageId: "msg_1" });
       expect(fake.asserts[0]).toMatchObject({
-        action: "notify_session",
+        action: "session_notify",
         resources: ["ses_target"],
         metadata: { from: "ses_caller", preview: "status?", length: 7 },
       });
@@ -272,14 +272,14 @@ describe("V2 mutating and list tools", () => {
           sessionID: "ses_target",
           text: "status?",
           delivery: "queue",
-          metadata: { "session-manager": { from: "ses_caller", via: "notify_session" } },
+          metadata: { "session-manager": { from: "ses_caller", via: "session_notify" } },
         },
       ]);
     });
 
     it("caps the permission preview at 500 characters", async () => {
       const fake = await setup();
-      await call(fake, "notify_session", { sessionId: "ses_target", text: "z".repeat(800) });
+      await call(fake, "session_notify", { sessionId: "ses_target", text: "z".repeat(800) });
 
       expect(fake.asserts[0].metadata.length).toBe(800);
       expect(fake.asserts[0].metadata.preview.length).toBe(501); // 500 + ellipsis
@@ -288,17 +288,17 @@ describe("V2 mutating and list tools", () => {
     it("refuses the calling session, a project mismatch and other projects by default", async () => {
       const fake = await setup();
 
-      expect((await call(fake, "notify_session", { sessionId: "ses_caller", text: "x" })).body.error).toContain(
+      expect((await call(fake, "session_notify", { sessionId: "ses_caller", text: "x" })).body.error).toContain(
         "calling session itself"
       );
       expect(
-        (await call(fake, "notify_session", { sessionId: "ses_target", text: "x", projectId: "prj_other" })).body.error
+        (await call(fake, "session_notify", { sessionId: "ses_target", text: "x", projectId: "prj_other" })).body.error
       ).toContain("not prj_other");
-      const foreign = (await call(fake, "notify_session", { sessionId: "ses_other", text: "x" })).body.error;
+      const foreign = (await call(fake, "session_notify", { sessionId: "ses_other", text: "x" })).body.error;
       expect(foreign).toContain("Session ses_other not found or not accessible.");
-      expect(foreign).toContain("crossProject.tools.notify_session");
+      expect(foreign).toContain("crossProject.tools.session_notify");
       // A projectId guard must not turn into an oracle for an unreachable session.
-      const guarded = (await call(fake, "notify_session", { sessionId: "ses_other", text: "x", projectId: "prj_x" })).body
+      const guarded = (await call(fake, "session_notify", { sessionId: "ses_other", text: "x", projectId: "prj_x" })).body
         .error;
       expect(guarded).toContain("not found or not accessible");
       expect(guarded).not.toContain("prj_other");
@@ -307,9 +307,9 @@ describe("V2 mutating and list tools", () => {
     });
 
     it("reaches another project when enabled", async () => {
-      enableCrossProject("notify_session");
+      enableCrossProject("session_notify");
       const fake = await setup();
-      const { ok } = await call(fake, "notify_session", { sessionId: "ses_other", text: "x", projectId: "prj_other" });
+      const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x", projectId: "prj_other" });
 
       expect(ok).toBe(true);
     });
@@ -321,14 +321,14 @@ describe("V2 mutating and list tools", () => {
         },
       });
 
-      await expect(call(fake, "notify_session", { sessionId: "ses_target", text: "x" })).rejects.toThrow("denied");
+      await expect(call(fake, "session_notify", { sessionId: "ses_target", text: "x" })).rejects.toThrow("denied");
       expect(fake.prompts).toHaveLength(0);
     });
   });
 
   describe("unreadable calling session (fail closed)", () => {
     const cases: Array<[string, Record<string, unknown>]> = [
-      ["notify_session", { sessionId: "ses_target", text: "x" }],
+      ["session_notify", { sessionId: "ses_target", text: "x" }],
       ["session_rename", { sessionId: "ses_target", title: "x" }],
       ["session_rename", { title: "x" }],
       ["session_list", {}],

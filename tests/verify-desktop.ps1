@@ -207,7 +207,7 @@ catch {
 $ids = @($tools | ForEach-Object { $_.id })
 # TODO(SM.gap): V2 desktop hosts plugins in the Bun CLI service, not in
 # Electron, and this V1 /experimental/tool route is UNVERIFIED on V2.
-$missing = @("session_get_current_id", "session_read_transcript", "session_export", "session_handoff", "session_delete", "session_analyze", "session_list", "session_search", "notify_session", "session_rename") | Where-Object { $ids -notcontains $_ }
+$missing = @("session_get_current_id", "session_read_transcript", "session_export", "session_handoff", "session_delete", "session_analyze", "session_list", "session_search", "session_notify", "session_rename") | Where-Object { $ids -notcontains $_ }
 
 if ($missing.Count -gt 0) {
      Write-Host "tools exposed: $($ids -join ', ')"
