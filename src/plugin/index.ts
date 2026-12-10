@@ -5,7 +5,7 @@
  * the V2 plugin context (`ctx.session.*`, `ctx.agent.list`,
  * `ctx.permission.assert`); there is no SDK client and no SQLite reader.
  *
- * Eleven tools, all registered with `codemode: false` so they stay native
+ * Thirteen tools, all registered with `codemode: false` so they stay native
  * tools (subagents with Code Mode `execute` denied still see them):
  *  1. session_get_current_id   6. session_analyze
  *  2. session_read_transcript  7. session_list    (needs ctx.session.list)
@@ -13,10 +13,12 @@
  *  4. session_handoff          9. session_notify  (permission.assert)
  *  5. session_delete           10. session_rename (permission.assert for other sessions)
  *     (force + permission.assert; needs ctx.session.list for the child count)
- *                              11. session_permissions (read-only; ADR 0008)
+ *                              11. session_archive   (native route; permission.assert for other sessions)
+ *                              12. session_unarchive (native route; permission.assert for other sessions)
+ *                              13. session_permissions (read-only; ADR 0008)
  *
  * The opt-in `session_permissions_probe` (env SESSION_MANAGER_PROBE=1, temporary
- * PoC) is not one of the eleven.
+ * PoC) is not one of the thirteen.
  *
  * Permission recorder (ADR 0008): `setup` also starts a long-lived, observe-only
  * recorder (permission events + `evaluate` hook) that feeds `session_permissions`
@@ -24,8 +26,6 @@
  * aborts it, disposes the hook and flushes queued writes; whether the host calls that cleanup on shutdown is UNVERIFIED live.
  *
  * Deferred:
- * - TODO(SM.archive): `session_archive` / `session_unarchive` come back in the
- *   SM follow-up once upstream PR #53759 ships a native archive route.
  * - TODO(SM.gap): export/transcript `full` mode (whole history across
  *   compactions) needs upstream Epic U.1; `ctx.session.context` only returns
  *   the messages since the latest compaction.
@@ -495,6 +495,83 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     } catch (error) {
       logWarn(`${action} refused by permission`, { resources: resources.join(","), error: errorMessage(error) });
       throw new PermissionRejected(error);
+    }
+  }
+
+  /**
+   * Shared body of `session_archive` / `session_unarchive`: the native
+   * `ctx.session.update({ sessionID, archived })` route, nothing else (no
+   * index file, no database, no HTTP). Neither tool touches the title.
+   * Idempotent: a session already in the requested state returns success
+   * without an update call. After the update the session is read back and a
+   * state mismatch is an error, not a success.
+   */
+  async function setArchived(
+    toolName: "session_archive" | "session_unarchive",
+    archived: boolean,
+    args: Args,
+    toolCtx: ToolCallContext
+  ): Promise<ToolResult> {
+    try {
+      const caller = await loadCaller(toolCtx, toolName);
+      const sessionId = optionalString(args, "sessionId") ?? caller.id;
+      const own = sessionId === caller.id;
+      const target = own ? caller : await loadScopedSession(toolName, caller, sessionId);
+
+      const isArchived = (session: SessionInfo): boolean =>
+        session.time?.archived !== undefined && session.time.archived !== null;
+      const archivedAt = (session: SessionInfo): string | null =>
+        isArchived(session) ? iso(session.time?.archived) : null;
+
+      if (isArchived(target) === archived) {
+        return success({
+          message: archived ? "Session is already archived" : "Session is not archived",
+          sessionId,
+          title: target.title ?? null,
+          archived,
+          archivedAt: archivedAt(target),
+        });
+      }
+
+      // Busy refusal applies to archive of ANOTHER session only. The calling
+      // session is exempt (it is busy while this tool runs); unarchive has no
+      // busy refusal. UNVERIFIED on a live host: the meaning of `time.busy` /
+      // `time.idle` (busy = start of the latest execution, idle = end of the
+      // latest completed one) is taken from the 2.5.1 type docs (ADR 0010).
+      if (archived && !own) {
+        const busy = target.time?.busy;
+        const idle = target.time?.idle;
+        if (typeof busy === "number" && (typeof idle !== "number" || busy > idle)) {
+          throw new Error(`Refusing ${toolName}: session ${sessionId} is busy; wait until it is idle`);
+        }
+      }
+
+      // Own session: no prompt (agents archive finished work unattended).
+      if (!own) {
+        await assertPermission(toolCtx, toolName, [sessionId], {
+          title: target.title ?? null,
+          archived,
+          projectID: target.projectID,
+        });
+      }
+
+      await ctx.session.update({ sessionID: sessionId, archived });
+
+      const after = await ctx.session.get({ sessionID: sessionId });
+      if (isArchived(after) !== archived) {
+        throw new Error(
+          `${toolName} did not take effect: session ${sessionId} is ${isArchived(after) ? "archived" : "not archived"} ` +
+            `after the update, expected ${archived ? "archived" : "not archived"}`
+        );
+      }
+      return success({
+        sessionId,
+        title: after.title ?? null,
+        archived,
+        archivedAt: archivedAt(after),
+      });
+    } catch (error) {
+      return failure(error);
     }
   }
 
@@ -1751,6 +1828,36 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     },
 
     {
+      name: "session_archive",
+      description:
+        "Archive a session (native route, the title is not changed). Defaults to the calling session. Archiving " +
+        "another session needs the user's permission and is refused while that session is busy. Idempotent.",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string", description: "Session ID (default: the calling session)" },
+        },
+        additionalProperties: false,
+      },
+      execute: (args, toolCtx) => setArchived("session_archive", true, args, toolCtx),
+    },
+
+    {
+      name: "session_unarchive",
+      description:
+        "Unarchive a session (native route, the title is not changed). Defaults to the calling session. " +
+        "Unarchiving another session needs the user's permission. Idempotent.",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string", description: "Session ID (default: the calling session)" },
+        },
+        additionalProperties: false,
+      },
+      execute: (args, toolCtx) => setArchived("session_unarchive", false, args, toolCtx),
+    },
+
+    {
       name: "session_permissions",
       description:
         "Read-only: per-call permission decisions of a session (allowed, asked, denied, interrupted, failed, with the " +
@@ -1793,7 +1900,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     },
   ];
 
-  // Temporary PoC tool (opt-in via SESSION_MANAGER_PROBE=1, not one of the 11 public tools):
+  // Temporary PoC tool (opt-in via SESSION_MANAGER_PROBE=1, not one of the 13 public tools):
   // remove or keep per ADR 0008. Not in TOOL_NAMES, so cross-project use stays default-deny.
   if (process.env.SESSION_MANAGER_PROBE === "1") {
     tools.push({

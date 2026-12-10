@@ -49,7 +49,7 @@ export interface FakeSession {
   model?: { id: string; providerID: string; variant?: string };
   metadata?: Record<string, unknown>;
   location: { directory: string };
-  time: { created: number; updated: number; archived?: number };
+  time: { created: number; updated: number; archived?: number; busy?: number; idle?: number };
   cost: number;
   tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
 }
@@ -86,6 +86,8 @@ export interface FakeOptions {
   contextFails?: boolean;
   /** Make `session.remove` reject. */
   removeFails?: boolean;
+  /** `session.update` records the call but never applies `archived` (a host that silently ignores it). */
+  updateIgnoresArchived?: boolean;
   /** Session ids whose `session.get` rejects (the session stays in the map). */
   unreadable?: string[];
   /** Expose `ctx.event.subscribe`, driven by `FakeContext.events`. */
@@ -288,6 +290,10 @@ export function createFakeContext(options: FakeOptions): FakeContext {
       updates.push(input);
       const target = get(input.sessionID);
       if (typeof input.title === "string") target.title = input.title;
+      if (typeof input.archived === "boolean" && !options.updateIgnoresArchived) {
+        if (input.archived) target.time.archived = 2_000_000;
+        else delete target.time.archived;
+      }
     },
     prompt: async (input: any) => {
       prompts.push(input);

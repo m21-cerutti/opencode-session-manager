@@ -5,11 +5,11 @@ You are an assistant for OpenCode session management plugin development.
 ## Project facts (high signal)
 
 - **Type:** OpenCode **V2-only** plugin for session lifecycle management (branch `v2-migration`, not merged). The V1 line (SQLite, 11 tools) is the git tag `pre-v2-migration`.
-- **Scope:** 11 tools: `session_get_current_id`, `session_read_transcript`, `session_export` (no `full`), `session_handoff`, `session_delete`, `session_analyze`, `session_list`, `session_search`, `session_notify`, `session_rename`, `session_permissions`. Deferred: `session_archive` / `session_unarchive` (TODO(SM.archive), after upstream PR #53759) and export/transcript `full` (Epic U.1). Dropped: `session_list_projects`, `move_directory`.
-- **Constraints:** ctx-only plugin (`Plugin.define`, ADR 0007): every operation goes through the V2 plugin context. No SDK client, no SQLite, no server, no `Service.discover()` fallback. Exact pin `@opencode/plugin` 2.0.32 (dev + peer); `@opencode/*` and `effect` stay external in the bundle.
-- **Known gaps on 2.0.32:** no `ctx.session.list` (so `session_list` / `session_search` report the gap and `session_delete` refuses; upstream PR #56264 unreleased); `ctx.session.context` returns only the messages since the latest compaction; no project list; no archive route.
+- **Scope:** 13 tools: `session_get_current_id`, `session_read_transcript`, `session_export` (no `full`), `session_handoff`, `session_delete`, `session_analyze`, `session_list`, `session_search`, `session_notify`, `session_rename`, `session_archive`, `session_unarchive`, `session_permissions`. Deferred: export/transcript `full` (Epic U.1). Dropped: `session_list_projects`, `move_directory`.
+- **Constraints:** ctx-only plugin (`Plugin.define`, ADR 0007): every operation goes through the V2 plugin context. No SDK client, no SQLite, no server, no `Service.discover()` fallback. Exact pin `@opencode/plugin` 2.5.1 (dev + peer, ADR 0010); `@opencode/*` and `effect` stay external in the bundle.
+- **Known gaps on 2.5.1:** `ctx.session.list` is present, live behaviour UNVERIFIED (on a host without it `session_list` / `session_search` report the gap and `session_delete` refuses); `ctx.session.context` returns only the messages since the latest compaction; no project list.
 - **ADR 0008 (Accepted)** adds a plugin-owned JSONL store and a long-lived event subscription; exception approved by the owner on 2026-10-29.
-- **Status:** V2 port written offline: 402 tests pass (`pnpm test:vitest`), `pnpm typecheck` clean. **Everything that needs a live V2 host is UNVERIFIED** (ADR 0007 Notes 1-10, ADR 0008 Notes 1-10, TODO.md I8). Docs: README, AGENTS.md, CHANGELOG, FEATURES.md, TOOL_SPEC.md updated; `docs/TOOL_SPEC.md` and `docs/FEATURES.md` carry V1 sections (TODO.md I10). Publish Epic B open.
+- **Status:** V2 port written offline: 1267 tests pass, 2 skipped (`pnpm test:vitest`), `pnpm typecheck` clean. **Everything that needs a live V2 host is UNVERIFIED** (ADR 0007 Notes 1-10, ADR 0008 Notes 1-10, TODO.md I8). Docs: README, AGENTS.md, CHANGELOG, FEATURES.md, TOOL_SPEC.md updated; `docs/TOOL_SPEC.md` and `docs/FEATURES.md` carry V1 sections (TODO.md I10). Publish Epic B open.
 - **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm, vitest. Runtime deps bundled: `zod`, `jsonc-parser`.
 - **Key files:**
   - `README.md` - feature overview, installation, tools reference, known gaps, UNVERIFIED list
@@ -24,12 +24,11 @@ You are an assistant for OpenCode session management plugin development.
 - **Never hardcode paths.** Derive the project from the calling session (`ctx.session.get` on the tool context `sessionID`, then `projectID` and `location.directory`); the log file defaults to `~/.local/share/opencode/log/session-manager.log` via `os.homedir()`.
 - **Test before commit:** `pnpm typecheck` and `pnpm test:vitest` (offline suite with a fake V2 context, `tests/v2/**`). `pnpm test` also runs `test:desktop` (PowerShell 7+); its static half loads the built bundle, its live half is V1 and not meaningful on V2 (TODO.md I7). No live V2 suite exists yet: never report a live behaviour as verified.
 - **Mark live-dependent claims UNVERIFIED.** Anything that needs a real OpenCode V2 host (plugin load, `permission.assert` prompts, `session.create` with `location`, `session.update` keeping metadata, the log path) stays UNVERIFIED until a live check passes; the list is ADR 0007 Notes 1-10.
-- **Minimal external dependencies.** No Python, no servers, no other plugins. Bundled runtime deps: `zod`, `jsonc-parser`. Peer: `@opencode/plugin` 2.0.32 exact. Do not add `@opencode-ai/*` (V1), an SDK client, or SQLite again. Adding anything else needs a new ADR.
+- **Minimal external dependencies.** No Python, no servers, no other plugins. Bundled runtime deps: `zod`, `jsonc-parser`. Peer: `@opencode/plugin` 2.5.1 exact. Do not add `@opencode-ai/*` (V1), an SDK client, or SQLite again. Adding anything else needs a new ADR.
 - **No database access.** The plugin never reads or writes OpenCode's database; it only uses the V2 plugin context. A missing context method is a reported gap that fails closed (see `getSessionList` in `src/runtime/v2.ts`), never a reason to open the database.
 - **Mutations are gated.** `session_delete`, `session_notify` and renaming ANOTHER session call `ctx.permission.assert` and rethrow a rejection untouched. `session_handoff` and renaming the calling session do not prompt (they must run unattended).
 - **Cross-project access is default-deny (ADR-0004).** Tools are scoped to the calling session's project; reaching another one needs `crossProject.enabled` **and** that tool's flag in `session-manager.jsonc`. A new tool must be added to `TOOL_NAMES`/`DEFAULT_TOOL_FLAGS` in `src/runtime/settings.ts`, or it can never be granted cross-project access.
 - **In-process, synchronous.** All operations complete in the same session, no background servers.
-- **Archive tools are deferred, not forgotten.** Do not re-add `session_archive` / `session_unarchive` or an index-file fallback before upstream PR #53759 ships (TODO(SM.archive), TODO.md I6).
 - **All changes to this file require user approval before commit.**
 
 ## Agent Behavior
@@ -88,7 +87,7 @@ pnpm typecheck
 ```bash
 pnpm test          # test:desktop && test:vitest
 pnpm test:desktop  # PowerShell 7+: load dist/ under Electron/Node (static half); the live half is V1 and not meaningful on V2
-pnpm test:vitest   # offline suite: tests/v2/** (fake V2 context), tests/runtime/{git,logger,settings,permissions,permission-store-metadata}, cli, desktop (402 tests, 11 files)
+pnpm test:vitest   # offline suite: tests/v2/** (fake V2 context), tests/runtime/{git,logger,settings,permissions,permission-store-metadata}, cli, desktop (1267 tests passed, 2 skipped, 15 files)
 pnpm test:cli      # vitest, tests/cli.test.ts only
 pnpm test:watch    # vitest in watch mode
 ```
@@ -124,9 +123,9 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 
 - **Build fails:** check `dist/` is clean; remove `tsconfig.tsbuildinfo` if stale.
 - **Test:cli fails:** verify `pnpm build` succeeded; check `~/.config/opencode/plugins/` for stale copies.
-- **Test:desktop fails, static 1a/1b `LOAD_FAIL`:** the bundle has an import Node's ESM loader cannot resolve, or the default export is not a V2 plugin object. Check `@opencode/plugin` is the exact 2.0.32 pin, that `@opencode/*` and `effect` stay external in `tsup.config.ts`, and re-run `pnpm build`.
+- **Test:desktop fails, static 1a/1b `LOAD_FAIL`:** the bundle has an import Node's ESM loader cannot resolve, or the default export is not a V2 plugin object. Check `@opencode/plugin` is the exact 2.5.1 pin, that `@opencode/*` and `effect` stay external in `tsup.config.ts`, and re-run `pnpm build`.
 - **Test:desktop reports the npm link is missing:** run `pnpm setup:dev`.
-- **Tool reports "ctx.session.list is not available":** expected on OpenCode 2.0.32 for `session_list`, `session_search` and `session_delete` (TODO.md I4). Not a bug in the plugin; do not work around it with the database.
+- **Tool reports "ctx.session.list is not available":** only if the host lacks the method (it is present on 2.5.1, live behaviour UNVERIFIED) for `session_list`, `session_search` and `session_delete` (TODO.md I4). Not a bug in the plugin; do not work around it with the database.
 - **Plugin does not load on V2, or the tools are missing:** UNVERIFIED territory (ADR 0007 Note 1). Check the log `~/.local/share/opencode/log/session-manager.log` and the OpenCode service log, and that the package is not also listed in the config `plugin` / `plugins`.
 
 ## Project structure
@@ -135,9 +134,9 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 opencode-session-manager/
 ├── src/
 │   ├── plugin/
-│   │   └── index.ts            # Entry: Plugin.define, all 11 tools defined inline
+│   │   └── index.ts            # Entry: Plugin.define, all 13 tools defined inline
 │   └── runtime/
-│       ├── v2.ts               # types from @opencode/plugin 2.0.32; getSessionList feature check
+│       ├── v2.ts               # types from @opencode/plugin 2.5.1; getSessionList feature check
 │       ├── git.ts              # Read-only git helpers (session_handoff baseBranch, main worktree)
 │       ├── logger.ts           # JSON-lines file sink
 │       ├── metrics.ts          # session_analyze aggregation
@@ -157,7 +156,9 @@ opencode-session-manager/
 │                               # 0005 handoff agent inheritance,
 │                               # 0006 handoff auto approval,
 │                               # 0007 V2 session-manager port,
-│                               # 0008 session_permissions tool and recorder
+│                               # 0008 session_permissions tool and recorder,
+│                               # 0009 project receive grants,
+│                               # 0010 2.5.1 pin and native archive tools
 ├── tests/
 │   ├── cli.test.ts
 │   ├── desktop.test.ts

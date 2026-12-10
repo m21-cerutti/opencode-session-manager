@@ -150,9 +150,7 @@ const GLOBAL_CONFIG_LABEL = `~/.config/opencode/opencode.jsonc plugins[].options
  * Tool names eligible for cross-project access, gated individually.
  *
  * V2 port: `session_list_projects` is dropped (no project list on the V2
- * plugin context). TODO(SM.archive): `session_archive` / `session_unarchive`
- * come back with the SM follow-up (upstream PR #53759); until then their
- * keys are reported as unknown and ignored, like any other unknown key.
+ * plugin context).
  */
 const TOOL_NAMES = [
   "session_list",
@@ -163,6 +161,8 @@ const TOOL_NAMES = [
   "session_read_transcript",
   "session_delete",
   "session_rename",
+  "session_archive",
+  "session_unarchive",
   "session_notify",
   "session_permissions",
 ] as const;
@@ -179,6 +179,8 @@ const DEFAULT_TOOL_FLAGS: Record<CrossProjectToolName, boolean> = {
   session_read_transcript: false,
   session_delete: false,
   session_rename: false,
+  session_archive: false,
+  session_unarchive: false,
   session_notify: false,
   session_permissions: false,
 };

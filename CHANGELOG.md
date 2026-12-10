@@ -17,13 +17,13 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
 [BREAKING CHANGES](#breaking-changes) before upgrading. Design record:
 [ADR-0005](docs/adr/0005_handoff_agent_inheritance.md).
 
-### V2 port (OpenCode 2.0.32) - read this first
+### V2 port (OpenCode 2.5.1) - read this first
 
 The plugin is ported to OpenCode V2 as a thin, ctx-only plugin (branch
 `v2-migration`, not merged; design record
 [ADR 0007](docs/adr/0007_v2_session_manager_port.md)). The port supersedes the
 entries below it wherever they mention SQLite, the database, `projectId` on
-`session_handoff`, `session_archive` / `session_unarchive`,
+`session_handoff`, the V1 archive tools (index file, database),
 `session_list_projects`, date or regex search, `client.app.log`, the V1 live
 suite or the 11-tool count: those describe the V1 line, which stays available
 at the git tag `pre-v2-migration`. Everything that needs a live V2 host is
@@ -34,12 +34,13 @@ version or date is set yet.
 
 - **V2-only: V1 (`@opencode-ai/plugin`) is no longer supported.** The bundle
   default-exports a V2 `Plugin.define({id: "opencode-session-manager"})`
-  object and requires OpenCode 2.0.32 with `@opencode/plugin` 2.0.32 (exact
-  pin, dev + peer). No dual export. To keep V1, stay on the tag
-  `pre-v2-migration`.
-- **11 tools.** Removed: `session_list_projects` (the V2 plugin context has no
-  project domain), `session_archive` and `session_unarchive` (deferred, see
-  Known gaps). New: `session_notify`, `session_rename`, `session_permissions`.
+  object and requires OpenCode 2.5.1 with `@opencode/plugin` 2.5.1 (exact
+  pin, dev + peer; the port started on 2.0.32, see "Changed (V2 port)"). No
+  dual export. To keep V1, stay on the tag `pre-v2-migration`.
+- **13 tools** (the V1 line had 11). Removed: `session_list_projects` (the V2
+  plugin context has no project domain). `session_archive` and
+  `session_unarchive` are back on the native route (see "Added (V2 port)").
+  New: `session_notify`, `session_rename`, `session_permissions`.
 - **`session_handoff` takes `directory` instead of `projectId`.** Its other
   arguments are unchanged (`title`, `prompt`, `agent`, `model`, `baseBranch`).
   The new session is a top-level session with no `parentID`. Hop depth is kept
@@ -56,9 +57,9 @@ version or date is set yet.
   `session_delete`): the session's own project is read from the session and
   checked against the caller's project and the `crossProject` flags.
   `session_list`, `session_search` and `session_notify` keep `projectId`.
-- **`crossProject.tools` keys:** `session_list_projects`, `session_archive` and
-  `session_unarchive` are warned about and ignored. New keys `session_rename`,
-  `session_notify`, and `session_permissions`, default `false`.
+- **`crossProject.tools` keys:** `session_list_projects` is warned about and
+  ignored. New keys `session_rename`, `session_notify`, `session_permissions`,
+  `session_archive` and `session_unarchive`, default `false`.
 - **Environment:** `OPENCODE_DB` and `SESSION_MANAGER_ARCHIVE_INDEX` have no
   effect any more.
 - **Settings moved: `session-manager.jsonc` is no longer read** (global and
@@ -126,6 +127,21 @@ version or date is set yet.
 
 ### Added (V2 port)
 
+- **`session_archive(sessionId?)` and `session_unarchive(sessionId?)`** (tools
+  12 and 13, OSM-207). They archive and unarchive through the native
+  `ctx.session.update({ sessionID, archived })` route, with no index file, no
+  database write and no HTTP call; neither tool changes the title. `sessionId`
+  defaults to the calling session. Archiving or unarchiving another session
+  asks the user (`ctx.permission.assert`, actions `session_archive` /
+  `session_unarchive`); the calling session needs no prompt. Archiving another
+  session is refused while it is busy (`time.busy` set and `time.idle` absent
+  or earlier than `time.busy`); the calling session is exempt and
+  `session_unarchive` has no busy refusal. Both tools are idempotent, read the
+  session back after the update and return an error on a state mismatch.
+  Output: `{ success, sessionId, title, archived, archivedAt }`. Cross-project
+  keys `crossProject.tools.session_archive` and `session_unarchive` default to
+  `false`. The meaning of `time.busy` / `time.idle` is UNVERIFIED on a live
+  host. Design: [ADR 0010](docs/adr/0010_plugin_pin_2_5_1_and_native_archive.md).
 - **`policies.handoff.receive.blockList`:** sender project ids that are always
   denied, unioned over all tiers; a hit is `deny` before any other rule, with
   no prompt (also under client `--auto`), and no tier can remove an entry.
@@ -197,6 +213,19 @@ version or date is set yet.
 
 ### Changed (V2 port)
 
+- **Pin raised to `@opencode/plugin` 2.5.1** (exact, dev + peer in
+  `package.json`, and `.opencode/package.json`), the same version as the CLI
+  bundled with the installed Desktop. The earlier pin, 2.0.32, had no archive
+  route. 2.5.1 depends on `effect` 4.1.0; `@opencode/*` and `effect` stay
+  external in `tsup`. `Plugin.define`, `permission.assert`,
+  `permission.hook("evaluate")` and the `session.context` signature are
+  unchanged, `ToolContext` drops `cancel`, and the `ctx.event.subscribe` type
+  changed; the bump needed no source edits (`pnpm typecheck` clean, 1267 tests
+  pass, 2 skipped, in 15 files). Design: [ADR 0010](docs/adr/0010_plugin_pin_2_5_1_and_native_archive.md).
+- **`pnpm-workspace.yaml` gains `minimumReleaseAgeExclude`** with the six exact
+  packages `@opencode/ai`, `client`, `plugin`, `protocol`, `schema` and `util`
+  at 2.5.1, because 2.5.1 is newer than the configured minimum release age.
+  Owner review needed; remove the entry once the release age has passed.
 - **No database access.** `better-sqlite3`, `bun:sqlite`, `node:sqlite`, the DB
   path probe and the schema guard are gone; `@opencode-ai/plugin`,
   `@opencode-ai/sdk`, `better-sqlite3` and `@types/better-sqlite3` are removed
@@ -216,21 +245,24 @@ version or date is set yet.
 
 ### Known gaps (V2 port)
 
-- **No `ctx.session.list` in 2.0.32** (upstream PR #56264 merged to `dev`,
-  unreleased). `session_list` and `session_search` return an error naming the
-  gap; `session_delete` refuses because the recursive child count is unknown.
-  A runtime feature check turns them on once a host provides the method
-  (TODO.md I4).
+- **`ctx.session.list` is present on 2.5.1; live behaviour UNVERIFIED.** The
+  runtime feature check turns `session_list`, `session_search` and the child
+  count of `session_delete` on. On a host without the method, `session_list`
+  and `session_search` return an error naming the gap and `session_delete`
+  refuses (TODO.md I4; owner live check OSM-221).
 - **No `full` history:** `ctx.session.context` returns only the messages since
   the latest compaction. Waits for Epic U.1 of the V2 migration plan
   (TODO.md I5).
-- **Archive tools deferred (TODO(SM.archive)):** no archive route in 2.0.32
-  (upstream PR #53759 open), no index-file fallback (TODO.md I6).
 - **No project list tool:** the plugin context has no project domain.
 - The retired V1 source and test files were removed (TODO.md I3, commit
   `595652f`). `docs/TOOL_SPEC.md` and `docs/FEATURES.md` still describe V1 (TODO.md I10).
   `opencode.jsonc` still has the V1 `permission` / `plugin` keys (I9) and
   `.opencode/package.json` a V1 dependency (I11).
+- **UNVERIFIED, archive tools and the 2.5.1 pin** (ADR 0010 Notes 1-6): the
+  busy signal (`time.busy` / `time.idle`); `ctx.session.list` live; plugin load
+  on a 2.5.1 host; `session.update({ archived })` keeping metadata and title and
+  the read-back showing `time.archived`; `permission.assert` prompts for the
+  archive actions; the Desktop app version (the bundled CLI is 2.5.1).
 - **UNVERIFIED on a live V2 host** (ADR 0007 Notes 1-10, ADR 0008 Notes 1-10,
   TODO.md I8): plugin load in CLI and Desktop and the plain tool names; no input
   validation or defaults by V2; `permission.assert` prompts for `session_delete`,

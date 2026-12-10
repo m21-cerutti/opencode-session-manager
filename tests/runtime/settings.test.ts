@@ -85,6 +85,8 @@ const DEFAULT_SETTINGS: SessionManagerSettings = {
       session_read_transcript: false,
       session_delete: false,
       session_rename: false,
+      session_archive: false,
+      session_unarchive: false,
       session_notify: false,
       session_permissions: false,
     },

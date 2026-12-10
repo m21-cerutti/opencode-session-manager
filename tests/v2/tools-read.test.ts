@@ -62,6 +62,8 @@ const EXPECTED_TOOLS = [
   "session_search",
   "session_notify",
   "session_rename",
+  "session_archive",
+  "session_unarchive",
   "session_permissions",
 ];
 
@@ -108,7 +110,7 @@ describe("V2 read tools", () => {
     });
   }
 
-  it("registers exactly the 11 tools, all native (codemode false)", async () => {
+  it("registers exactly the 13 tools, all native (codemode false)", async () => {
     const fake = await setup();
 
     expect([...fake.tools.keys()].sort()).toEqual([...EXPECTED_TOOLS].sort());
@@ -117,8 +119,8 @@ describe("V2 read tools", () => {
       expect(tool.input.type).toBe("object");
       expect(tool.description.length).toBeGreaterThan(10);
     }
-    // Deferred / dropped tools are not registered.
-    for (const name of ["session_archive", "session_unarchive", "session_list_projects", "move_directory"]) {
+    // Dropped tools are not registered.
+    for (const name of ["session_list_projects", "move_directory"]) {
       expect(fake.tools.has(name)).toBe(false);
     }
   });
