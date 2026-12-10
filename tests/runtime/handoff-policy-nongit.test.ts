@@ -50,6 +50,7 @@ import {
   getHandoffProvenance,
   loadSettings,
   resetSettingsCache,
+  setAdminConfigDirForTests,
   stricterEffect,
   type SessionManagerSettings,
 } from "../../src/runtime/settings";
@@ -106,6 +107,8 @@ describe("handoff-policy: non-git roots and provisional Stage 1 (Epic L)", () =>
     mkdirSync(home, { recursive: true });
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    // No admin tier unless a test injects one: the real %ProgramData%\opencode must never be read.
+    setAdminConfigDirForTests(null);
     resetSettingsCache();
     resetBindingCache();
   });
@@ -113,6 +116,8 @@ describe("handoff-policy: non-git roots and provisional Stage 1 (Epic L)", () =>
   afterEach(() => {
     process.env.HOME = homeBackup.HOME;
     process.env.USERPROFILE = homeBackup.USERPROFILE;
+    // Restore the platform admin directory (the seam is module state).
+    setAdminConfigDirForTests(undefined);
     resetSettingsCache();
     resetBindingCache();
     resetLogger();
@@ -123,10 +128,33 @@ describe("handoff-policy: non-git roots and provisional Stage 1 (Epic L)", () =>
     return JSON.stringify({ plugins: [{ package: "opencode-session-manager", options }] });
   }
 
-  function writeGlobal(options: unknown): void {
+  /**
+   * Global file from `{ handoff: {...} }` (A4: the tests used flat keys, which
+   * are deprecated and add a warning per file). Everything except
+   * `handoff.nonGitTargets` goes into the `permissions` section; nonGitTargets
+   * is a flat-only key (not part of either section) and stays flat.
+   */
+  function writeGlobal(options: { handoff: Record<string, unknown> }): void {
+    const { nonGitTargets, ...permissions } = options.handoff;
+    writeGlobalFull({
+      permissions: { handoff: permissions },
+      ...(nonGitTargets === undefined ? {} : { handoff: { nonGitTargets } }),
+    });
+  }
+
+  /** Global file with the full plugin options. */
+  function writeGlobalFull(options: unknown): void {
     const dir = join(home, ".config", "opencode");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "opencode.jsonc"), pluginConfig(options), "utf8");
+  }
+
+  /** Admin (managed) file with the full plugin options, through the injected admin directory. */
+  function writeAdmin(options: unknown): void {
+    const dir = join(root, "admin");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "opencode.jsonc"), pluginConfig(options), "utf8");
+    setAdminConfigDirForTests(dir);
   }
 
   function writeProject(directory: string, options: unknown): void {
@@ -372,7 +400,8 @@ describe("handoff-policy: non-git roots and provisional Stage 1 (Epic L)", () =>
           sameProject: false,
           targetProjectID: UNBOUND_PROJECT_ID,
           receiverRoot: target,
-          senderEffect: "ask",
+          // A4: the default send.otherProjects is deny now (BREAKING, was ask).
+          senderEffect: "deny",
           receiverEffect: "deny",
           decision: "deny",
           nonGitTarget: true,
@@ -740,13 +769,15 @@ describe("handoff-policy: non-git roots and provisional Stage 1 (Epic L)", () =>
         expect(result).toMatchObject({ provisional: true, allowListHit: true, decision: "deny", receiverEffect: "deny" });
       });
 
-      it("a project ask pin on the target still beats the allowList when nonGitTargets is allow", () => {
+      // A4: was "a project ask pin ... beats the allowList". The pin is gone;
+      // the receiving project's `policies` floor (always wins) does the same job.
+      it("a project policies ask floor on the target still beats the allowList when nonGitTargets is allow", () => {
         writeGlobal({
           handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow", allowList: ["S"] }, nonGitTargets: "allow" },
         });
         const own = makeDir("own");
         const target = makeDir("target");
-        writeProject(target, { handoff: { receive: { otherProjects: "ask" } } });
+        writeProject(target, { policies: { handoff: { receive: { otherProjects: "ask" } } } });
 
         const result = resolveStage2ByProjectId({
           sender: sender("S", own, own),
@@ -762,6 +793,132 @@ describe("handoff-policy: non-git roots and provisional Stage 1 (Epic L)", () =>
           receiverEffect: "ask",
           decision: "ask",
         });
+      });
+    });
+
+    // A4: the order of the receiver steps is blockList -> cell / allowList ->
+    // policies floor -> nonGitTargets (assumption 11); nonGitTargets stays last
+    // and only ever tightens what the earlier steps produced.
+    describe("nonGitTargets is applied last (after blockList, allowList and the policies floor)", () => {
+      const POLICY_FLOORS: Array<Effect | null> = [null, "allow", "ask", "deny"];
+      const MATRIX = POLICY_FLOORS.flatMap((floor) => EFFECTS.map((nonGit) => [floor, nonGit] as const));
+
+      it.each(MATRIX)("allowList hit x policies floor %s x nonGitTargets %s = stricter of the allowList-then-floor result and nonGitTargets", (floor, nonGit) => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["S"] } } },
+          handoff: { nonGitTargets: nonGit },
+          ...(floor === null ? {} : { policies: { handoff: { receive: { otherProjects: floor } } } }),
+        });
+        const own = makeDir("own");
+        const target = makeDir("target");
+        const expected = stricterEffect(stricterEffect("allow", floor ?? "allow"), nonGit);
+
+        for (const result of [
+          resolveStage2ByProjectId({ sender: sender("S", own, own), targetProjectID: "T", targetDirectory: target, resolveRoot: asDirectory }),
+          decided(resolveStage1ByDirectory({ sender: sender("S", own, own), targetDirectory: target, resolveRoot: asDirectory })),
+        ]) {
+          expect(result).toMatchObject({
+            allowListHit: true,
+            policyEffect: floor,
+            nonGitTarget: true,
+            nonGitTargetsEffect: nonGit,
+            receiverEffect: expected,
+            decision: expected,
+          });
+        }
+      });
+
+      it("a blockList hit is deny whatever nonGitTargets says (still reported as a non-git target)", () => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow", allowList: ["S"] } } },
+          handoff: { nonGitTargets: "allow" },
+          policies: { handoff: { receive: { blockList: ["S"] } } },
+        });
+        const own = makeDir("own");
+        const target = makeDir("target");
+
+        const result = resolveStage2ByProjectId({
+          sender: sender("S", own, own),
+          targetProjectID: "T",
+          targetDirectory: target,
+          resolveRoot: asDirectory,
+        });
+
+        expect(result).toMatchObject({
+          blockListHit: true,
+          allowListHit: false,
+          nonGitTarget: true,
+          nonGitTargetsEffect: "allow",
+          receiverEffect: "deny",
+          decision: "deny",
+        });
+      });
+
+      it("a blockList hit inside the sender's own non-git directory is deny too (same project, nonGitTargets not applied)", () => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { sameProject: "allow" }, receive: { sameProject: "allow" } } },
+          policies: { handoff: { receive: { blockList: ["S"] } } },
+        });
+        const dir = makeDir("own");
+
+        const result = resolveStage2ByProjectId({
+          sender: sender("S", dir, dir),
+          targetProjectID: "S",
+          targetDirectory: dir,
+          resolveRoot: asDirectory,
+        });
+
+        expect(result).toMatchObject({ sameProject: true, blockListHit: true, nonGitTarget: false, decision: "deny" });
+      });
+
+      it("an ADMIN policies floor beats a global nonGitTargets allow and a project self-grant", () => {
+        writeAdmin({ policies: { handoff: { receive: { otherProjects: "deny" } } } });
+        writeGlobal({ handoff: { send: { otherProjects: "allow" }, nonGitTargets: "allow" } });
+        const own = makeDir("own");
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["S"] } } } });
+
+        const result = resolveStage2ByProjectId({
+          sender: sender("S", own, own),
+          targetProjectID: "T",
+          targetDirectory: target,
+          resolveRoot: asDirectory,
+        });
+
+        expect(result).toMatchObject({ allowListHit: true, policyEffect: "deny", nonGitTargetsEffect: "allow", decision: "deny" });
+      });
+
+      it("a project self-grant (permissions allowList) cannot lift the default nonGitTargets deny", () => {
+        writeGlobal({ handoff: { send: { otherProjects: "allow" } } });
+        const own = makeDir("own");
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["S"] } } } });
+
+        const result = resolveStage2ByProjectId({
+          sender: sender("S", own, own),
+          targetProjectID: "T",
+          targetDirectory: target,
+          resolveRoot: asDirectory,
+        });
+
+        expect(result).toMatchObject({ allowListHit: true, receiverEffect: "deny", nonGitTargetsEffect: "deny", decision: "deny" });
+      });
+
+      it("the fail-closed path (unresolvable root) with a global policies floor and an allowList hit is deny, not a non-git target", () => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow", allowList: ["S"] } } },
+          policies: { handoff: { receive: { otherProjects: "ask" } } },
+        });
+        const own = makeDir("own");
+
+        const result = resolveStage2ByProjectId({
+          sender: sender("S", own, own),
+          targetProjectID: "T",
+          targetDirectory: makeDir("target"),
+          resolveRoot: () => null,
+        });
+
+        expect(result).toMatchObject({ receiverRoot: null, allowListIgnoredNoRoot: true, nonGitTarget: false, receiverEffect: "deny", decision: "deny" });
       });
     });
 

@@ -6,9 +6,10 @@
  * project is the CALLING session's `projectID`, read with `ctx.session.get`
  * on the tool context's `sessionID`. A target session is in scope when its
  * `projectID` equals the caller's; any other project needs
- * `crossProject.enabled` plus the tool's `crossProject.tools.<tool>` flag in
- * the GLOBAL `opencode.jsonc` plugin options (ADR-0004 model, amended
- * 2026-10-20; file location per ADR 0010).
+ * `crossProject.enabled` plus the tool's `crossProject.tools.<tool>` flag,
+ * set in `permissions.crossProject` of the admin, global or project
+ * `opencode.jsonc` plugin options and floored by `policies.crossProject`
+ * (ADR-0004 model; grant sources and floors per ADR 0009).
  *
  * Fail closed: when the caller session cannot be read, nothing is in scope.
  */

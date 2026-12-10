@@ -248,7 +248,8 @@ the new session's directory is the main worktree).
 Background: `docs/research_project_list_and_cross_project_guards.md` sections
 5-7 (risks R1-R4, R6, R7). Applies to the V2 port (ADR 0007).
 
-- **Global-only grants.** Only the global
+- **Global-only grants.** *(Superseded by ADR 0009, see the amendment
+  2026-11-04 at the end of this record.)* Only the global
   `~/.config/opencode/session-manager.jsonc` can set `crossProject.enabled: true`
   or `crossProject.tools.<tool>: true`. The project file
   `<dir>/.opencode/session-manager.jsonc` can only narrow (`false`). A `true`
@@ -375,3 +376,25 @@ Background: `docs/research_project_list_and_cross_project_guards.md` sections
 - Revisit trigger: if OpenCode ever adds a `projectId`/`directory` parameter to
   `session.create`, `session_handoff`'s worktree-directory workaround in
   `src/plugin/index.ts` can be replaced by it.
+
+## Amendment 2026-11-04 — grants move to `permissions`, bounded by `policies`
+
+[ADR 0009](0009_project_receive_grants.md) (Proposed) supersedes the
+"Global-only grants" bullet of the amendment 2026-10-20. Not rewritten: the
+history above stays as written.
+
+- **Grants.** `crossProject.enabled` and `crossProject.tools.<tool>` are set in
+  the `permissions` section of the plugin options in the admin, global or a
+  project `opencode.jsonc`; the later tier wins (code default < admin < global
+  < project root < project `.opencode`). A project file can therefore grant. The
+  default stays deny, both switches are still required, and the fail-closed
+  parsing, the scope fallback and the post-filter of this record are unchanged.
+- **Bound.** A `policies.crossProject` value in any tier is a floor that no
+  tier loosens (a project policy can only tighten). That floor in the global or
+  admin file is the real boundary against a hostile or cloned repository, which
+  can self-grant through its own project file (R1 is therefore accepted and
+  documented, not closed).
+- **Related, receive side.** `policies.handoff.receive.blockList` is an absolute
+  deny, unioned over all tiers. The settings now live in the plugin `options`
+  of `opencode.jsonc`; `session-manager.jsonc` is no longer read (README,
+  "Migrating from `session-manager.jsonc`").

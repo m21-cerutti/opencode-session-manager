@@ -43,7 +43,7 @@ implemented; **message-author (role) filtering is not provided** — see
 
 ## This plugin — project scoping (Phase 3a, V1 line)
 
-> V1 description. For V2 the settings moved from `session-manager.jsonc` to `opencode.jsonc` `plugins[].options`, `session_list_projects` is dropped, and `session_handoff` / `session_notify` gained a receiver-side policy: see [README, Configuration](../README.md#configuration-optional), [Security](../README.md#security) and [handoff_permission_matrix.md](handoff_permission_matrix.md).
+> V1 description. For V2 the settings moved from `session-manager.jsonc` to `opencode.jsonc` `plugins[].options` (`permissions` defaults and `policies` floors, plus an admin tier), `session_list_projects` is dropped, and `session_handoff` / `session_notify` gained a receiver-side policy: see [README, Configuration](../README.md#configuration-optional), [Security](../README.md#security) and [handoff_permission_matrix.md](handoff_permission_matrix.md).
 
 The matrix above rates "Global cross-project view" as a binary. In practice the
 ecosystem splits into two camps: tools that only ever see the current project,
@@ -59,7 +59,7 @@ explicit opt-in, per tool**:
 |---|---|
 | Default scope | The current project — the directory of the **calling tool invocation** (`ToolContext.directory`, read per call, never the directory the plugin was loaded in), resolved by matching it against `project.worktree`, then against `project.sandboxes`, so a linked git worktree resolves to its repository's project and gets same-project access ([ADR-0004](adr/0004_cross_project_permission_model.md#correction--linked-worktrees-2026-10-05)) |
 | Selecting another project | The optional `projectId` argument on 9 tools |
-| Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>`; both default to `false`. V1: in `session-manager.jsonc`. **V2: in the `options` of this package's `plugins[]` entry in the *global* `~/.config/opencode/opencode.jsonc` only; a project file can only narrow** ([README, Configuration](../README.md#configuration-optional)) |
+| Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>`; both default to `false`. V1: in `session-manager.jsonc`. **V2: in `permissions.crossProject` inside the `options` of this package's `plugins[]` entry in `opencode.jsonc` (admin, global or project file; the later tier wins, so a committed project file can grant itself); a `policies.crossProject` value in any tier is a floor that is never loosened** ([README, Configuration](../README.md#configuration-optional), [ADR 0009](adr/0009_project_receive_grants.md)) |
 | Refusal | Fail-closed, with a message naming the project and both switches to flip |
 | Unresolvable current project | Warns, then splits: `session_list` / `session_search` / `session_handoff` still run and mark the response `unscoped: true`; the `sessionId`-scoped tools fail closed, since no project can be proven to be the current one. The fallback is not a permission — see [ADR-0004](adr/0004_cross_project_permission_model.md#correction--the-fallback-was-fail-open-2026-09-28) |
 

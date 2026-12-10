@@ -101,7 +101,7 @@ export interface StoreLine {
   receiverProjectID?: string;
   /** `handoff` / `notify`: the sender cell of the policy (`allow`, `ask` or `deny`). */
   senderEffect?: string;
-  /** `handoff` / `notify`: the receiver cell of the policy after the pin / allowList step. */
+  /** `handoff` / `notify`: the receiver cell of the policy after the blockList / allowList / policies-floor steps. */
   receiverEffect?: string;
   /** `handoff`: policy stage (1 before `session.create`, 2 after). */
   stage?: number;

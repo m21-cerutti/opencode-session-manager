@@ -1,7 +1,7 @@
 /**
  * Receiver-side permission layer for inbound `session_handoff` /
- * `session_notify` (receiver-side handoff policy design: ADR 0009, pending,
- * not yet committed; TODO.md Epic K). Pure decision logic plus a small
+ * `session_notify` (receiver-side handoff policy design: ADR 0009,
+ * docs/adr/0009_project_receive_grants.md). Pure decision logic plus a small
  * process-lifetime directory -> projectID binding cache; the tool wiring
  * (prompts, timeouts, ctx calls) lives in src/plugin/index.ts.
  *
@@ -18,11 +18,19 @@
  *   directory) resolve to the SAME root and count as one project when the
  *   host also gives them the same id;
  * - sender cell: the SENDER's `handoff.send.sameProject|otherProjects`;
- * - receiver cell: the TARGET project's `handoff.receive.sameProject|
- *   otherProjects`, read from the HOST-RESOLVED project root (main worktree
- *   of the host-reported directory, `resolvePolicyRoot` /
- *   `explainProjectRoot`, the one root rule for both stages), never from
- *   the agent-supplied string;
+ * - receiver cell: from the TARGET project's merged settings, read from the
+ *   HOST-RESOLVED project root (main worktree of the host-reported
+ *   directory, `resolvePolicyRoot` / `explainProjectRoot`, the one root
+ *   rule for both stages), never from the agent-supplied string. Order
+ *   (PLAN assumptions 7, 11, 16): (1) a sender id in the merged
+ *   `receive.blockList` (policies, union of every tier) = `deny` before
+ *   anything else, no prompt (also under client `--auto`); (2) same project
+ *   = the `permissions` value of `receive.sameProject`; another project =
+ *   `allow` when the sender id is in the merged `receive.allowList`
+ *   (permissions, union; project tiers may grant), else the `permissions`
+ *   value of `receive.otherProjects`; (3) the stricter of that and the
+ *   combined `policies` floor of the cell when one is set (policy always
+ *   wins, an allowList hit never loosens it); (4) `nonGitTargets` below;
  * - NON-GIT FALLBACK: when git finds NO repository and every gate below
  *   passed AND no `.git` entry exists on the directory or an ancestor (a
  *   hostile or broken `.git` still refuses), the canonical directory itself
@@ -31,7 +39,7 @@
  *   (`os.homedir()`, canonical, case-insensitive on Windows), a missing
  *   path or a file. Applies to the target and to the sender's own root;
  * - `handoff.nonGitTargets` (allow|ask|deny, default deny, grants only from
- *   the GLOBAL file, project tiers tighten-only; settings.ts): applied ONLY
+ *   the admin or global file, project tiers tighten-only; settings.ts): applied ONLY
  *   when the target root is a non-git fallback root AND the target is
  *   another project; the receiver cell is then the stricter of the normal
  *   receiver cell (allowList included) and nonGitTargets, composed with the
@@ -43,17 +51,12 @@
  *   local targets only), and every ancestor's `.git` entry plus the
  *   `commondir` pointer it leads to (`gitDiscoveryPreflight`); the
  *   git-returned root is gated lexically and by the link scan again before
- *   realpath. Unresolvable root: fail
- *   closed to the stricter of the code default and the GLOBAL receive cell
- *   (`loadGlobalHandoffSettings`), never looser than global, and NO
- *   allowList substitution (pins unknown, `allowListIgnoredNoRoot`).
- *   Order: tighten-only settings merge (settings.ts), then project pin, then
- *   allowList substitution: a sender id in the target's global
- *   `receive.allowList` turns the receiver's otherProjects cell into
- *   `allow` ONLY when no project tier pinned that cell to ask/deny. With a
- *   pin (recorded even when the project value was looser than an effective
- *   `deny` and so not applied) the cell is the stricter of the merged cell
- *   and the pin, so a list hit can never loosen a project's ask/deny.
+ *   realpath.
+ * - Unresolvable root (assumption 12): fail closed to the stricter of the
+ *   code default and the effective non-project (admin + global) cell, i.e.
+ *   its `permissions` value and `policies` floor (`loadGlobalHandoffSettings`),
+ *   never looser than global / admin; the non-project blockList still
+ *   applies; NO allowList substitution (`allowListIgnoredNoRoot`).
  *
  * Two stages:
  * - Stage 1 (`resolveStage1ByDirectory`, before `session.create`): a
@@ -69,10 +72,10 @@
  *
  * Known limitations (NOT exhaustive: the residuals named here are the ones
  * known so far):
- * - Project ids can be forged or shared (a clone keeps the same id), so
- *   only a GLOBAL `receive.otherProjects: "deny"` with the sender absent
- *   from the GLOBAL allowList is a hard boundary. Project-tier receive rules
- *   are defence in depth.
+ * - Project ids can be forged or shared (a clone keeps the same id), and a
+ *   committed project file can self-grant (receive cells, allowList;
+ *   assumption 9). Hard boundaries are a global or admin `policies` floor
+ *   and the blockList; project-tier receive rules are not.
  * - Settings are cached per directory and rebuilt when a tier file's
  *   mtime/size/existence changes (settings.ts); a rewrite that preserves
  *   both mtimeMs and size keeps the cached policy until restart. The
@@ -134,7 +137,7 @@ import {
   pathLinksAreLocal,
   stricterEffect,
   type HandoffEffect,
-  type HandoffReceivePin,
+  type HandoffReceiveLayers,
   type HandoffSettings,
   type SessionManagerSettings,
 } from "./settings";
@@ -313,8 +316,8 @@ export function resolvePolicyRoot(directory: string): ProjectRoot | null {
  * Stage 2, `PolicySender.root`) uses `resolvePolicyRoot`, which adds the
  * non-git `directory` fallback (`explainProjectRoot`); an unresolvable
  * policy root means no binding is ever recorded and the resolver takes the
- * fail-closed path (stricter of code default and GLOBAL receive policy, no
- * allowList).
+ * fail-closed path (stricter of code default and admin / global receive
+ * policy, blockList kept, no allowList).
  */
 export function resolveProjectRoot(directory: string): string | null {
   const result = explainProjectRoot(directory);
@@ -558,7 +561,7 @@ export interface PolicyDeps {
   resolveRoot?: RootResolver;
   /** Receiver settings for a project root (default `loadSettings`). */
   loadReceiverSettings?: (root: string) => SessionManagerSettings;
-  /** GLOBAL-only handoff settings for the fail-closed path (default `loadGlobalHandoffSettings`). */
+  /** Non-project (admin + global) handoff settings for the fail-closed path (default `loadGlobalHandoffSettings`). */
   loadGlobalHandoffSettings?: () => HandoffSettings;
 }
 
@@ -568,17 +571,30 @@ export interface PolicyDecision {
   stage: 1 | 2;
   sameProject: boolean;
   senderEffect: Effect;
-  /** Receiver cell after the pin / allowList step. */
+  /** Receiver cell after the blockList, allowList, policies and nonGitTargets steps. */
   receiverEffect: Effect;
-  /** The sender id is in the receiver's global allowList (informational). */
+  /**
+   * The sender id is in the receiver's merged `receive.blockList`: the
+   * receiver cell is `deny` before any other rule, no prompt.
+   */
+  blockListHit: boolean;
+  /**
+   * The sender id is in the receiver's merged `receive.allowList` (another
+   * project only; checked only without a blockList hit).
+   */
   allowListHit: boolean;
-  /** `true` when a project pin blocked the allowList substitution. */
+  /**
+   * Kept name (the project pin is gone): `true` when an allowList hit was
+   * overridden by a set `policies` floor (`ask` / `deny`, policy always wins).
+   */
   allowListBlockedByPin: boolean;
   /**
    * `true` when the allowList hit was ignored because the receiver root is
-   * unresolvable (fail-closed policy: project pins unknown, no substitution).
+   * unresolvable (fail-closed policy, no allowList substitution).
    */
   allowListIgnoredNoRoot: boolean;
+  /** The combined `policies` floor of the applied receive cell; `null` = unset (or fail-closed: already folded in). */
+  policyEffect: Effect | null;
   /**
    * `true` when the target is another project AND its root is a non-git
    * `directory` fallback root: `receiverEffect` then includes
@@ -590,7 +606,7 @@ export interface PolicyDecision {
   targetProjectID: string;
   /**
    * Root the receiver policy was read from; `null` = fail-closed policy
-   * (stricter of code default and GLOBAL receive cell).
+   * (stricter of code default and admin / global receive cell).
    */
   receiverRoot: string | null;
   /**
@@ -650,18 +666,23 @@ interface ReceiverPolicy {
   kind: RootKind | null;
   /** The receiver's effective `handoff.nonGitTargets` (applied only to a non-git other-project target). */
   nonGitTargets: Effect;
-  receive: HandoffSettings["receive"];
-  /** The strictest ask/deny a project tier pinned `receive.otherProjects` to, or `null`. */
-  pinnedOtherProjects: HandoffReceivePin;
+  /** The two sides of the receive cells: `permissions` value and `policies` floor (`null` = unset). */
+  layers: HandoffReceiveLayers;
+  /** Merged `receive.allowList` (permissions, union); ignored by the fail-closed policy. */
+  allowList: readonly string[];
+  /** Merged `receive.blockList` (policies, union over every tier). */
+  blockList: readonly string[];
 }
 
 /**
  * Fail-closed receiver policy for an unresolvable root (or a failing
- * settings load): per cell, the STRICTER of the code default and the
- * GLOBAL-only effective cell, so the result is never looser than the
- * global receive policy. The global allowList is carried for reporting
- * only: without a root the project pins are unknown, so `decide` never
- * substitutes `allow` for a list hit (`allowListIgnoredNoRoot`).
+ * settings load), assumption 12: per cell, the STRICTER of the code default
+ * and the effective non-project (admin + global) cell, which is itself the
+ * stricter of their `permissions` value and `policies` floor; so the result
+ * is never looser than global / admin. The non-project blockList still
+ * applies. The allowList is carried for reporting only: `decide` never
+ * substitutes `allow` for a list hit without a root
+ * (`allowListIgnoredNoRoot`). A failing global load: code defaults, `deny`.
  */
 function failClosedReceiverPolicy(deps: PolicyDeps): ReceiverPolicy {
   let global: HandoffSettings["receive"] | null = null;
@@ -674,12 +695,15 @@ function failClosedReceiverPolicy(deps: PolicyDeps): ReceiverPolicy {
     root: null,
     kind: null,
     nonGitTargets: "deny",
-    pinnedOtherProjects: null,
-    receive: {
-      sameProject: stricterEffect(DEFAULT_HANDOFF_RECEIVE.sameProject, global?.sameProject ?? "deny"),
-      otherProjects: stricterEffect(DEFAULT_HANDOFF_RECEIVE.otherProjects, global?.otherProjects ?? "deny"),
-      allowList: global?.allowList ?? [],
+    layers: {
+      permissions: {
+        sameProject: stricterEffect(DEFAULT_HANDOFF_RECEIVE.sameProject, global?.sameProject ?? "deny"),
+        otherProjects: stricterEffect(DEFAULT_HANDOFF_RECEIVE.otherProjects, global?.otherProjects ?? "deny"),
+      },
+      policies: { sameProject: null, otherProjects: null },
     },
+    allowList: global?.allowList ?? [],
+    blockList: global?.blockList ?? [],
   };
 }
 
@@ -690,10 +714,11 @@ function receiverPolicyFor(root: ProjectRoot | null, deps: PolicyDeps): Receiver
       return {
         root: root.root,
         kind: root.kind,
-        // A hand-built settings object (tests) may lack the key: code default.
+        // A hand-built settings object (tests) may lack these keys: code defaults.
         nonGitTargets: settings.handoff.nonGitTargets ?? DEFAULT_HANDOFF_NON_GIT_TARGETS,
-        receive: settings.handoff.receive,
-        pinnedOtherProjects: getHandoffProvenance(settings).receivePinned.otherProjects,
+        layers: getHandoffProvenance(settings).receive,
+        allowList: settings.handoff.receive.allowList ?? [],
+        blockList: settings.handoff.receive.blockList ?? [],
       };
     } catch {
       // Fall through to the fail-closed policy.
@@ -731,30 +756,40 @@ function decide(
   const send = sender.settings.handoff.send;
   const senderEffect = sameProject ? send.sameProject : send.otherProjects;
 
+  // Assumption 7 / 11: a blockList hit is an absolute deny before any other
+  // rule (same project included, fail-closed policy included); a deny is
+  // thrown before any prompt, so client `--auto` cannot turn it into allow.
+  const blockListHit = receiver.blockList.includes(sender.projectID);
+  const cell = sameProject ? "sameProject" : "otherProjects";
+  const policyEffect = receiver.layers.policies[cell];
+
   let receiverEffect: Effect;
   let allowListHit = false;
   let allowListBlockedByPin = false;
   let allowListIgnoredNoRoot = false;
-  if (sameProject) {
-    receiverEffect = receiver.receive.sameProject;
+  if (blockListHit) {
+    receiverEffect = "deny";
   } else {
-    receiverEffect = receiver.receive.otherProjects;
-    allowListHit = receiver.receive.allowList.includes(sender.projectID);
-    if (allowListHit) {
-      if (receiver.root === null) {
-        // Fail-closed policy: the project pins are unknown, so the list
-        // can never substitute `allow`; the cell stays the stricter of the
-        // code default and the GLOBAL-only cell.
-        allowListIgnoredNoRoot = true;
-      } else if (receiver.pinnedOtherProjects === null) {
-        receiverEffect = "allow";
-      } else {
-        // The merged cell is already at least as strict as the pin (a
-        // project tier never loosens it); the explicit guard keeps the
-        // invariant "never looser than the pin" local to this decision.
-        allowListBlockedByPin = true;
-        receiverEffect = stricterEffect(receiverEffect, receiver.pinnedOtherProjects);
+    // Permissions side: the cell, or `allow` for an allowList hit of
+    // another project (only with a resolved root, assumption 12).
+    receiverEffect = receiver.layers.permissions[cell];
+    if (!sameProject) {
+      allowListHit = receiver.allowList.includes(sender.projectID);
+      if (allowListHit) {
+        if (receiver.root === null) {
+          allowListIgnoredNoRoot = true;
+        } else {
+          receiverEffect = "allow";
+        }
       }
+    }
+    // Policies side (assumption 16): a set policy is a floor that nothing
+    // loosens, an allowList hit included.
+    if (policyEffect !== null) {
+      const floored = stricterEffect(receiverEffect, policyEffect);
+      // Kept name: `true` when the policies floor overrode an allowList hit.
+      allowListBlockedByPin = allowListHit && !allowListIgnoredNoRoot && floored !== "allow";
+      receiverEffect = floored;
     }
   }
 
@@ -772,9 +807,11 @@ function decide(
     sameProject,
     senderEffect,
     receiverEffect,
+    blockListHit,
     allowListHit,
     allowListBlockedByPin,
     allowListIgnoredNoRoot,
+    policyEffect,
     nonGitTarget,
     nonGitTargetsEffect: nonGitTarget ? receiver.nonGitTargets : null,
     targetProjectID,
@@ -796,11 +833,11 @@ function decide(
  *   unknown sender or target root, = another project
  *   (`targetProjectID` = `UNBOUND_PROJECT_ID`);
  * - receiver cell from `receiverPolicyFor(<target root>)`: the merged
- *   settings of the target root (grants from the GLOBAL tier only, project
- *   tiers tighten-only, pins apply, allowList substitution only without a
- *   pin), or the fail-closed policy (stricter of code default and GLOBAL
- *   cell, no allowList substitution) when the root is unresolvable or its
- *   settings cannot be read; composed with the sender cell.
+ *   settings of the target root (blockList, permissions / allowList,
+ *   policies floor; header), or the fail-closed policy (stricter of code
+ *   default and admin / global cell, blockList kept, no allowList
+ *   substitution) when the root is unresolvable or its settings cannot be
+ *   read; composed with the sender cell.
  * Stage 2 still runs and is authoritative (tighten-only versus this one).
  */
 export function resolveStage1ByDirectory(input: Stage1Input): Stage1Result {
@@ -830,7 +867,7 @@ export function resolveStage1ByDirectory(input: Stage1Input): Stage1Result {
  * `handoff.nonGitTargets` applies to a non-git other-project target here
  * exactly as at Stage 1) on the host-reported directory; when it
  * cannot be resolved the fail-closed policy applies (stricter of code
- * default and GLOBAL receive cell). Tighten-only: the stricter of this
+ * default and admin / global receive cell). Tighten-only: the stricter of this
  * decision and the Stage 1 decision wins.
  */
 export function resolveStage2ByProjectId(input: Stage2Input): Stage2Result {

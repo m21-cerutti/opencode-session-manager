@@ -2,7 +2,7 @@
 
 > **V1 Specification (stale).** Below the V2 summary, this document describes the V1 line only. For the V2 port (active branch `v2-migration`), see [README.md](../README.md#tools) and [ADR 0007](adr/0007_v2_session_manager_port.md) (design record). The V2 line has 11 tools: `session_get_current_id`, `session_read_transcript`, `session_export`, `session_handoff`, `session_delete`, `session_analyze`, `session_list`, `session_search`, `session_notify`, `session_rename`, `session_permissions`. The V1 specification below stays for reference; V2 contract updates are tracked in TODO.md I10.
 
-**V2: settings location (applies to every V1 section below that names `session-manager.jsonc`).** The V1 settings file `session-manager.jsonc` is **no longer read** (no fallback, no warning). V2 settings are the `options` of this package's `plugins[]` entry in `opencode.jsonc`, read from three files, weakest first: global `~/.config/opencode/opencode.jsonc`, `<project>/opencode.jsonc`, `<project>/.opencode/opencode.jsonc`. Grants (`crossProject.*`, the handoff permission cells, `handoff.receive.allowList`, `handoff.nonGitTargets`) are honored from the **global** file only; a project file may only tighten. `export.directory` must be relative and inside the project, from every tier, and `session_export` always writes into the **caller's** project. Details: [README, Configuration](../README.md#configuration-optional) and [Security](../README.md#security); the handoff / notify receiver policy: [handoff_permission_matrix.md](handoff_permission_matrix.md). Where a V1 section below says otherwise, the V2 rule wins.
+**V2: settings location (applies to every V1 section below that names `session-manager.jsonc`).** The V1 settings file `session-manager.jsonc` is **no longer read** (no fallback, no warning). V2 settings are the `options` of this package's `plugins[]` entry in `opencode.jsonc`, read from four files, weakest first: the admin (managed) file (`%ProgramData%\opencode` on Windows, `/etc/opencode`, `/Library/Application Support/opencode`), global `~/.config/opencode/opencode.jsonc`, `<project>/opencode.jsonc`, `<project>/.opencode/opencode.jsonc`. Inside `options` two sections apply (ADR 0009, Proposed): `permissions` (defaults: later tier wins, a project file may grant, `receive.allowList` is unioned) and `policies` (floors: stricter wins across tiers, never loosened, `receive.blockList` is an absolute deny). Flat keys are deprecated for one release (admin or global file: read as `permissions`; project file: read as `policies`, tighten-only). `handoff.nonGitTargets` stays flat: grants from the admin or global file, a project value may only tighten. The default `handoff.send.otherProjects` is `deny`. `export.directory` must be relative and inside the project, from every tier, and `session_export` always writes into the **caller's** project. Details: [README, Configuration](../README.md#configuration-optional) and [Security](../README.md#security), [ADR 0009](adr/0009_project_receive_grants.md); the handoff / notify receiver policy: [handoff_permission_matrix.md](handoff_permission_matrix.md). Where a V1 section below says otherwise, the V2 rule wins.
 
 **V2: `session_permissions`** (11th tool)
 - **Input:** optional `sessionId` (validated against `^ses_[A-Za-z0-9]+$`; defaults to calling session)
@@ -79,8 +79,10 @@ Cross-project access is disabled for <tool>. Enable "crossProject.enabled" and
 ~/.config/opencode/session-manager.jsonc).
 ```
 
-(V1 message. The V2 message names the global `~/.config/opencode/opencode.jsonc`
-`plugins[].options` and says a project file can only narrow cross-project access.)
+(V1 message. The V2 message names `permissions.crossProject.enabled` and
+`permissions.crossProject.tools.<tool>` in the global `~/.config/opencode/opencode.jsonc`
+`plugins[].options` or the project `opencode.jsonc`, and notes that a `policies`
+value set in any tier is never loosened.)
 
 The same settings hold `export.directory` (default `.opencode/exports`), the target
 directory `session_export` writes to. V1: relative paths resolve against the
@@ -90,8 +92,8 @@ or `~` value is ignored with a warning.**
 
 See [README — Configuration](../README.md#configuration-optional) for the V2 file
 locations and the per-key rules (V1 merge rule: project wins per key,
-`crossProject.tools` merges entry by entry; V2: grants from the global file
-only) and a fully commented example. The reasoning behind the
+`crossProject.tools` merges entry by entry; V2: `permissions` later tier wins,
+`policies` stricter wins, see ADR 0009) and a fully commented example. The reasoning behind the
 default-deny model, and the options rejected on the way to it, are recorded in
 [ADR-0004](adr/0004_cross_project_permission_model.md).
 
@@ -142,7 +144,7 @@ from <directory>, so this session's owning project <sessionProjectId> cannot be
 confirmed as the current one. Run the tool from a directory OpenCode has indexed
 as a project, or target the session explicitly with projectId: "<sessionProjectId>"
 — that is a cross-project call and needs crossProject.enabled plus
-crossProject.tools.<tool> in .opencode/session-manager.jsonc.   (V1 text; V2: the global opencode.jsonc plugins[].options)
+crossProject.tools.<tool> in .opencode/session-manager.jsonc.   (V1 text; V2: permissions.crossProject in opencode.jsonc plugins[].options)
 ```
 
 **The `unscoped` response field.** Emitted as `"unscoped": true` by
@@ -170,7 +172,7 @@ Session <sessionId> belongs to project <sessionProjectId>, not the resolved scop
 <scopeProjectId>. Pass projectId: "<sessionProjectId>" to target it explicitly
 (requires crossProject.enabled and crossProject.tools.<tool> in
 .opencode/session-manager.jsonc when it differs from the current project).
-(V1 text; V2: the global opencode.jsonc plugins[].options)
+(V1 text; V2: permissions.crossProject in opencode.jsonc plugins[].options)
 ```
 
 It is returned as `{ success: false, error: … }`, like every other failure of
@@ -420,7 +422,7 @@ tool list, so nothing in the mechanism itself stops it from calling
 `session_handoff` again, and again. The cap bounds the chain depth.
 
 **The setting.** `handoff.maxHops` in the plugin settings (V1: `session-manager.jsonc`;
-V2: `opencode.jsonc` `plugins[].options`, where a project file may only lower it) — see
+V2: `opencode.jsonc` `plugins[].options`, `permissions.handoff.maxHops` with a `policies.handoff.maxHops` floor that no tier raises) — see
 [Configuration](#configuration). Default `3`. `0` disables `session_handoff`
 outright. The cap that applies is always the **CALLING** project's, even on a
 cross-project handoff: the caller is what pays, and the caller is what is being
@@ -1166,8 +1168,9 @@ Every failure is also emitted through the logger (below) before being returned.
 ### `.opencode/session-manager.jsonc` (V1 only)
 
 > **V2:** this file is no longer read. The same keys now live in `opencode.jsonc`
-> under `plugins[]` → `opencode-session-manager` → `options`, read from the global
-> file and two project files, with grants from the global file only. `logLevel`
+> under `plugins[]` → `opencode-session-manager` → `options`, in the `permissions`
+> and `policies` sections, read from the admin file, the global file and two
+> project files (ADR 0009). `logLevel`
 > and `logFile` are read from the same files in V2. See
 > [README — Configuration](../README.md#configuration-optional). The rest of this
 > section describes V1.
@@ -1219,7 +1222,7 @@ The same file also carried the `crossProject` and `export` settings — see
 [Project scope and settings](#project-scope-and-settings) above and
 [README — Configuration](../README.md#configuration-optional) for the V2 rules. In V1 a global
 `~/.config/opencode/session-manager.jsonc` was merged in as well, with the project
-file winning per key (V2: grants from the global file only).
+file winning per key (V2: `permissions` later tier wins, `policies` stricter wins).
 
 ### Environment variables
 

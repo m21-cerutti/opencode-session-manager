@@ -1,11 +1,17 @@
 /**
  * Plugin settings: the `options` object of this package's entry in
- * `opencode.jsonc`'s `plugins[]` array (ADR 0010). The legacy
+ * `opencode.jsonc`'s `plugins[]` array (ADR 0009). The legacy
  * `session-manager.jsonc` file is never read.
  *
  * Each config file is read and parsed ON ITS OWN (never through the host's
  * merged `ctx.options`), so every value keeps its provenance. Tiers, weakest
- * first:
+ * first (`readTiers`):
+ * - admin:   managed config directory (`platformAdminConfigDir`:
+ *            `%ProgramData%\opencode`, `/etc/opencode`,
+ *            `/Library/Application Support/opencode`; no macOS plist;
+ *            tests inject a directory with `setAdminConfigDirForTests`).
+ *            Read like the global file (flat keys = `permissions`).
+ *            UNVERIFIED live: the path read and the host's option merge.
  * - global:  `<os.homedir()>/.config/opencode/opencode.jsonc`
  * - project: `<directory>/opencode.jsonc`, then
  *            `<directory>/.opencode/opencode.jsonc` (overrides the former)
@@ -17,26 +23,71 @@
  * file. Only the plugin options are checked for unknown keys, never the
  * rest of the host config.
  *
- * Project tier: this implements ADR 0010's fixed three-file design — only the
- * session directory's own two files are read, never ancestor directories.
+ * Project tier: ADR 0009's fixed four-file model (admin, global and the two
+ * project files) — only the session directory's own two project files are
+ * read, never ancestor directories.
  *
- * `logLevel` is tighten-only (see `loadLoggerSettings`): the baseline is the
- * GLOBAL value, else the default "info"; a project file may only choose a
- * level less verbose than or equal to it (debug > info > warn > error), a
- * more verbose one is ignored with a warning (a hostile repo must not force
- * debug-level retention of full prompt text in audit lines).
+ * Two sections inside the options (PLAN_project_receive_grants.md,
+ * assumptions 4-10 and 16), routed by the key-class table `MIRRORED_KEYS`:
+ * - `permissions`: defaults. Later tier wins, per key: code default < admin
+ *   < global < project root file < project `.opencode` file. A project file
+ *   MAY loosen a `permissions` value (grants included: receive cells,
+ *   `crossProject`). Lists (`handoff.receive.allowList`) are unioned.
+ * - `policies`: floors. A policy that is not set is not applied. Set values
+ *   from every tier combine by "stricter wins" (deny > ask > allow; lower
+ *   number; less verbose log level; `false` over `true`), so a project
+ *   policy can only tighten. Effective value = stricter(effective
+ *   `permissions` value, combined policies): no tier, no `permissions`
+ *   value and no allowList hit (handoff-policy.ts) ever loosens a set
+ *   policy. `handoff.receive.blockList` lives here only and is unioned.
+ * Mirrored keys (both sections): `crossProject.enabled`,
+ * `crossProject.tools.<tool>`, `handoff.maxHops`, `handoff.askTimeoutMs`,
+ * `handoff.send.{sameProject,otherProjects}`,
+ * `handoff.receive.{sameProject,otherProjects}`, `logLevel`.
+ * `permissions` only: `handoff.receive.allowList`, `export.directory`,
+ * `logFile`. `policies` only: `handoff.receive.blockList`. Flat only (not
+ * in either section, unchanged): `handoff.nonGitTargets`.
+ * Known risk (assumption 9): a committed project file can self-grant;
+ * project ids can be forged or shared (a clone keeps the id). The real
+ * boundaries are a global or admin `policies` floor, the blockList and the
+ * host's own permissions.
+ *
+ * Legacy flat keys (`crossProject`, `handoff.*` except `nonGitTargets`,
+ * `logLevel` directly in the options) are accepted for one release with a
+ * deprecation warning: in the GLOBAL (and admin) file they map to
+ * `permissions`, in a PROJECT file to that file's `policies` (tighten-only,
+ * as before). In `permissions` the section value of the same file
+ * overrides its flat value; in `policies` both combine (stricter wins).
+ * A flat project `handoff.receive.allowList` is ignored with a warning (a
+ * flat project key can never grant); so is a flat project mirrored value
+ * looser than the effective value so far (recorded in `ignoredGrants`).
+ * Flat `export` / `logFile` are read as `permissions` from every tier,
+ * without a warning.
+ *
+ * Invalid values: validated per key with a warning, never forwarded to the
+ * schema (a schema failure would reset to looser defaults). Fail closed:
+ * - in a `policies` layer of ANY tier (flat project keys included), an
+ *   invalid value or a non-object on its path becomes the strictest value
+ *   of its class (deny; `maxHops` 0; `askTimeoutMs` 1; `false`; `error`),
+ *   so a broken floor never vanishes (in a project tier this only
+ *   tightens, like any project policy);
+ * - in a `permissions` layer of a NON-project tier, an invalid
+ *   allow|ask|deny value (or a non-object `handoff` / `send` / `receive`)
+ *   becomes `deny`; other invalid permissions values are ignored.
+ * Sender lists: no entry is ever invented. An invalid allowList is ignored
+ * whole (fewer grants); the blockList is filtered per element, so an
+ * invalid element or value never removes a valid block.
+ *
+ * `logLevel` and `logFile` (see `loadLoggerSettings`): `logLevel` is a
+ * mirrored key (a `policies.logLevel` floor keeps a hostile repo from
+ * forcing debug-level retention of full prompt text in audit lines).
  * `logFile`: the strongest tier that sets a valid value wins (project over
  * global). `loadLoggerSettings` keeps no provenance, so the effective
  * `logFile` is bounded by the plugin setup in src/plugin/index.ts
  * REGARDLESS of tier: it must lie under the default log directory or under
  * `<project>/.opencode` (itself verified to sit inside the project).
  *
- * Security-relevant keys follow a tighten-only ladder — the global file is
- * trusted, a project file (often committed to a cloned repo) may only narrow:
- * - `crossProject`: only the GLOBAL file can grant (`enabled: true`,
- *   `tools.<tool>: true`). A project file may only narrow (`false`); a `true`
- *   there is ignored with a warning (ADR 0004 amendment 2026-10-20). Future
- *   grant-bearing keys follow the same ladder.
+ * Further rules:
  * - `export.directory`: RELATIVE and INSIDE the project directory only, from
  *   EVERY tier (global included). An absolute, UNC/device, drive-letter or
  *   `~` value, or one that lexically resolves outside the project (`..`) or
@@ -45,69 +96,34 @@
  *   `.opencode/exports`. The `session_export` sink ALWAYS re-checks the
  *   effective directory at write time (`assertNoLinksBelow`: no
  *   symlink/junction below the project root), before and after mkdir.
- * - `handoff.maxHops`: a project value may only LOWER the cap (global value,
- *   else the default 3); a raise is ignored with a warning. An invalid value
- *   (not a non-negative integer, any tier) is ignored with a warning and the
- *   previous cap stays: it is never forwarded to the schema, so it can never
- *   reset a tighter global cap to the looser default.
- * - `handoff.send.{sameProject,otherProjects}` and
- *   `handoff.receive.{sameProject,otherProjects}` (allow|ask|deny, ladder
- *   allow > ask > deny, defaults allow/ask and allow/deny): GRANTS only from
- *   the GLOBAL file. A project value applies only when it is as strict or
- *   stricter; a looser one never changes the merged cell. A looser project
- *   `allow` (any cell) or `ask` on a send cell is an ignored grant: recorded
- *   in the handoff provenance (`getHandoffProvenance(...).ignoredGrants`)
- *   and warned with both file paths. A project `ask`/`deny` on a receive
- *   cell is ALWAYS a "project pin" (`receivePinned`), even when it is looser
- *   than an effective `deny` and so not applied (then logged at info level,
- *   not as an ignored grant): a pin beats a global `receive.allowList` hit,
- *   the receiver cell stays the stricter of the merged cell and the pin
- *   (see handoff-policy.ts). An INVALID global cell (typo), or a global
- *   `handoff` / `send` / `receive` that is not an object, fails closed: the
- *   affected cell(s) become `deny` with a warning. An invalid project value
- *   is ignored (it can never loosen).
- * - `handoff.receive.allowList` (trusted sender project ids; the camelCase
- *   name from the receiver-side handoff policy design, ADR 0009, pending and
- *   not yet committed; the plan's `allow_list`): only the GLOBAL file
- *   contributes; a project list is ignored and warned (a project can never
- *   add trusted senders).
- * - `handoff.askTimeoutMs` (positive integer ms, default 300000): global
- *   sets it, a project may only lower it.
- * - `handoff.nonGitTargets` (allow|ask|deny, default deny): the extra
- *   receiver cell for ANOTHER project whose root is a non-git directory
- *   fallback root (handoff-policy.ts). Same ladder as a send cell: grants
- *   only from the GLOBAL file, a project value applies only when as strict
- *   or stricter (a looser one is an ignored grant, warned with both paths),
- *   an invalid global value fails closed to deny, an invalid project value
- *   is ignored. Never a project pin.
- *   Known limitation: project ids can be forged or shared (a clone keeps the
- *   id), so only a GLOBAL `receive.otherProjects: "deny"` with the sender
- *   absent from the global allowList is a hard boundary; project-tier
- *   receive rules are defence in depth. Settings are cached per directory and
- *   rebuilt when a tier file's existence, mtimeMs or size changes (one stat
- *   per candidate file per call; `resetSettingsCache` for tests). NOT every
- *   change is detected: a rewrite that preserves both mtimeMs and size
- *   keeps the cached policy until the process restarts.
+ * - Defaults: `handoff.send` allow/deny (BREAKING: `otherProjects` was
+ *   `ask`), `handoff.receive` allow/deny with empty allowList and
+ *   blockList, `maxHops` 3, `askTimeoutMs` 300000, `crossProject` off.
+ * - `handoff.nonGitTargets` (allow|ask|deny, default deny, flat only): the
+ *   extra receiver cell for ANOTHER project whose root is a non-git
+ *   directory fallback root (handoff-policy.ts). Unchanged ladder: grants
+ *   only from a non-project file, a project value applies only when as
+ *   strict or stricter (a looser one is an ignored grant, recorded in
+ *   `getHandoffProvenance(...).ignoredGrants` and warned with both paths),
+ *   an invalid non-project value fails closed to deny, an invalid project
+ *   value is ignored.
+ * - Settings are cached per directory and rebuilt when a tier file's
+ *   existence, mtimeMs or size changes (one stat per candidate file per
+ *   call; `resetSettingsCache` for tests). NOT every change is detected: a
+ *   rewrite that preserves both mtimeMs and size keeps the cached policy
+ *   until the process restarts.
  *
  * The home directory is resolved at call time (not at module load) so tests
  * can redirect the global lookup by overriding HOME/USERPROFILE before calling
  * `loadSettings`.
  *
  * Missing files are fine (defaults apply). Unreadable or invalid JSONC is
- * logged as a warning and that WHOLE file is treated as `{}`. For GRANTS
- * this fails closed: a broken file can never grant anything
- * (`crossProject.enabled` defaults to false, `handoff.receive.otherProjects`
- * defaults to deny, the allowList to empty). Documented exception: a
- * broken GLOBAL file also loses its explicit RESTRICTIONS, which then fall
- * back to the (looser) code defaults: `handoff.send.*: "deny"` (default
- * allow/ask), `handoff.receive.sameProject: "deny"` (default allow), a
- * low `handoff.maxHops` (default 3), a lower `handoff.askTimeoutMs`
- * (default 300000). A project file can still tighten them. For the
- * allow/ask/deny permission cells (`handoff.send.*`, `handoff.receive.*`)
- * only an invalid VALUE in a parsable global file fails closed per key (to
- * `deny`, see the ladder above); a syntax error does not. An invalid
- * global `handoff.askTimeoutMs` or `handoff.maxHops` value is ignored with
- * a warning and falls back to the (looser) code default.
+ * logged as a warning and that WHOLE file is treated as `{}`: its
+ * permissions AND its policies are lost (a broken global file loses its
+ * floors; the code defaults and the other tiers still apply). Exception: a
+ * broken ADMIN file fails closed to the strictest `policies` value of every
+ * mirrored access key, `logLevel` excluded (`brokenAdminOptions`); a
+ * missing admin file changes nothing (debug line only).
  *
  * `logLevel` and `logFile` are not part of the settings schema: logger.ts
  * `readLoggerConfig` gets them through `loadLoggerSettings` (same files, same
@@ -122,7 +138,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parse as parseJsonc, printParseErrorCode, type ParseError } from "jsonc-parser";
 import { z } from "zod";
 
-import { logInfo, logWarn, type LogLevel } from "./logger";
+import { logDebug, logWarn, type LogLevel } from "./logger";
 
 /** `package` value of this plugin's `plugins[]` entry (package.json `name`). */
 const PACKAGE_NAME = "opencode-session-manager";
@@ -186,7 +202,7 @@ const DEFAULT_MAX_HOPS = 3;
 
 /**
  * One cell of the handoff/notify permission table (receiver-side handoff
- * policy design: ADR 0009, pending, not yet committed; TODO.md Epic K).
+ * policy design: ADR 0009 (docs/adr/0009_project_receive_grants.md)).
  */
 const HANDOFF_EFFECTS = ["allow", "ask", "deny"] as const;
 export type HandoffEffect = (typeof HANDOFF_EFFECTS)[number];
@@ -201,24 +217,26 @@ export function stricterEffect(a: HandoffEffect, b: HandoffEffect): HandoffEffec
 
 const handoffEffectSchema = z.enum(HANDOFF_EFFECTS);
 
-/** Sender-side defaults: same project goes through, other projects ask. */
+/** Sender-side defaults: same project goes through, other projects are denied. */
 export const DEFAULT_HANDOFF_SEND: Readonly<{ sameProject: HandoffEffect; otherProjects: HandoffEffect }> = {
   sameProject: "allow",
-  otherProjects: "ask",
+  otherProjects: "deny",
 };
 
 /**
  * Receiver-side defaults: same project goes through, other projects are
- * denied, no trusted senders.
+ * denied, no trusted and no blocked senders.
  */
 export const DEFAULT_HANDOFF_RECEIVE: Readonly<{
   sameProject: HandoffEffect;
   otherProjects: HandoffEffect;
   allowList: readonly string[];
+  blockList: readonly string[];
 }> = {
   sameProject: "allow",
   otherProjects: "deny",
   allowList: [],
+  blockList: [],
 };
 
 /** How long an `ask` prompt may wait before it counts as a denial. */
@@ -238,8 +256,10 @@ const handoffSendObjectSchema = z.object({
 const handoffReceiveObjectSchema = z.object({
   sameProject: handoffEffectSchema.default(DEFAULT_HANDOFF_RECEIVE.sameProject),
   otherProjects: handoffEffectSchema.default(DEFAULT_HANDOFF_RECEIVE.otherProjects),
-  /** Trusted sender project ids (`allowList`, camelCase; the plan's `allow_list`). */
+  /** Trusted sender project ids, unioned over the `permissions` tiers. */
   allowList: z.array(z.string().min(1)).default(() => []),
+  /** Blocked sender project ids, unioned over the `policies` tiers (absolute deny). */
+  blockList: z.array(z.string().min(1)).default(() => []),
 });
 
 function defaultHandoffSend(): z.input<typeof handoffSendObjectSchema> {
@@ -251,6 +271,7 @@ function defaultHandoffReceive(): z.input<typeof handoffReceiveObjectSchema> {
     sameProject: DEFAULT_HANDOFF_RECEIVE.sameProject,
     otherProjects: DEFAULT_HANDOFF_RECEIVE.otherProjects,
     allowList: [],
+    blockList: [],
   };
 }
 
@@ -294,21 +315,24 @@ export interface IgnoredHandoffGrant {
   effectiveFrom: string;
 }
 
-/** A project pin on a receive cell: the strictest `ask`/`deny` a project tier set. */
-export type HandoffReceivePin = Exclude<HandoffEffect, "allow"> | null;
+/** The two sides of the receive cells, before they are combined. */
+export interface HandoffReceiveLayers {
+  /** Effective `permissions` value per cell (later tier wins, else the code default). */
+  permissions: { sameProject: HandoffEffect; otherProjects: HandoffEffect };
+  /** Combined `policies` floor per cell (stricter wins over tiers); `null` = no policy set. */
+  policies: { sameProject: HandoffEffect | null; otherProjects: HandoffEffect | null };
+}
 
 /**
  * Provenance of the merged handoff policy, kept OUTSIDE the settings object
  * (so it is not a config key and cannot be set from a file).
- * `receivePinned.<cell>` is the strictest `ask`/`deny` a PROJECT tier set on
- * that receive cell (`null` = no pin). A pin is recorded WHETHER OR NOT the
- * value tightened the merged cell (a project `ask` over an effective `deny`
- * leaves the merged cell at `deny` but is still a pin): the resolver then
- * lets the pin beat a global `receive.allowList` hit, so the receiver cell
- * is the stricter of the merged cell and the pin, never `allow` by list.
+ * `settings.handoff.receive.{sameProject,otherProjects}` hold the EFFECTIVE
+ * cells (stricter of both sides); `receive` here keeps the sides apart for
+ * the resolver (an allowList hit replaces the permissions side only, the
+ * policies floor still applies, assumptions 11 and 16).
  */
 export interface HandoffProvenance {
-  receivePinned: { sameProject: HandoffReceivePin; otherProjects: HandoffReceivePin };
+  receive: HandoffReceiveLayers;
   ignoredGrants: IgnoredHandoffGrant[];
 }
 
@@ -316,15 +340,23 @@ const handoffProvenance = new WeakMap<SessionManagerSettings, HandoffProvenance>
 
 /**
  * The handoff provenance recorded by `loadSettings` for `settings`. A
- * settings object not produced by `loadSettings` (hand-built, tests) has no
- * project pins and no ignored grants.
+ * settings object not produced by `loadSettings` (hand-built, tests): the
+ * permissions side is its effective receive cells, no policies, no
+ * ignored grants.
  */
 export function getHandoffProvenance(settings: SessionManagerSettings): HandoffProvenance {
-  return handoffProvenance.get(settings) ?? emptyHandoffProvenance();
-}
-
-function emptyHandoffProvenance(): HandoffProvenance {
-  return { receivePinned: { sameProject: null, otherProjects: null }, ignoredGrants: [] };
+  return (
+    handoffProvenance.get(settings) ?? {
+      receive: {
+        permissions: {
+          sameProject: settings.handoff.receive.sameProject,
+          otherProjects: settings.handoff.receive.otherProjects,
+        },
+        policies: { sameProject: null, otherProjects: null },
+      },
+      ignoredGrants: [],
+    }
+  );
 }
 
 // Compile-time exhaustive in both directions against logger.ts `LogLevel`.
@@ -341,20 +373,146 @@ export interface LoggerSettings {
   logFile?: string | boolean;
 }
 
-// Known-key lists, derived from the schema shapes (never hand-maintained).
-// A new section or key added to a schema is known automatically.
-const TOP_LEVEL_KEYS = [
-  ...Object.keys(sessionManagerSettingsSchema.shape),
-  ...Object.keys(loggerOptionsSchema.shape),
-];
-const CROSS_PROJECT_KEYS = Object.keys(crossProjectObjectSchema.shape);
-const TOOLS_KEYS = Object.keys(toolsObjectSchema.shape);
-const EXPORT_KEYS = Object.keys(exportObjectSchema.shape);
-const HANDOFF_KEYS = Object.keys(handoffObjectSchema.shape);
-const HANDOFF_SEND_KEYS = Object.keys(handoffSendObjectSchema.shape);
-const HANDOFF_RECEIVE_KEYS = Object.keys(handoffReceiveObjectSchema.shape);
+/** Verbosity rank: a larger rank logs more (debug > info > warn > error). */
+const LOG_LEVEL_VERBOSITY: Record<LogLevel, number> = { error: 0, warn: 1, info: 2, debug: 3 };
 
-type ConfigSource = "global" | "project";
+/**
+ * Key classes of the mirrored keys: how a value is validated and which of
+ * two values is the stricter one (rule 6).
+ * - `effect`: allow|ask|deny, deny > ask > allow;
+ * - `count`: non-negative integer, lower is stricter;
+ * - `positive`: positive integer, lower is stricter;
+ * - `flag`: boolean, `false` over `true`;
+ * - `level`: log level, less verbose is stricter.
+ */
+type KeyClass = "effect" | "count" | "positive" | "flag" | "level";
+
+const KEY_CLASS_SCHEMA: Record<KeyClass, z.ZodType<unknown>> = {
+  effect: handoffEffectSchema,
+  count: z.number().int().min(0),
+  positive: z.number().int().positive(),
+  flag: z.boolean(),
+  level: loggerOptionsSchema.shape.logLevel,
+};
+
+const KEY_CLASS_EXPECTED: Record<KeyClass, string> = {
+  effect: "one of allow, ask, deny",
+  count: "a non-negative integer",
+  positive: "a positive integer",
+  flag: "a boolean",
+  level: "one of error, warn, info, debug",
+};
+
+/** The stricter of two valid values of `kind`. */
+function stricterValue(kind: KeyClass, a: unknown, b: unknown): unknown {
+  switch (kind) {
+    case "effect":
+      return stricterEffect(a as HandoffEffect, b as HandoffEffect);
+    case "count":
+    case "positive":
+      return Math.min(a as number, b as number);
+    case "flag":
+      return (a as boolean) && (b as boolean);
+    case "level":
+      return LOG_LEVEL_VERBOSITY[a as LogLevel] <= LOG_LEVEL_VERBOSITY[b as LogLevel] ? a : b;
+  }
+}
+
+/** One key mirrored in `permissions` and `policies` (assumption 4). */
+interface MirroredKey {
+  /** Path below the section, e.g. `["handoff", "send", "otherProjects"]`. */
+  path: readonly string[];
+  kind: KeyClass;
+  /** Code default; `undefined` = left to the consumer (logLevel: logger.ts). */
+  fallback: unknown;
+}
+
+/**
+ * The key-class table: every key mirrored in both sections. Keys NOT here:
+ * `handoff.receive.allowList` (permissions, union), `handoff.receive.blockList`
+ * (policies, union), `export.directory` and `logFile` (permissions only,
+ * path validation), `handoff.nonGitTargets` (flat only, unchanged ladder).
+ */
+const MIRRORED_KEYS: readonly MirroredKey[] = [
+  { path: ["crossProject", "enabled"], kind: "flag", fallback: false },
+  ...TOOL_NAMES.map((name): MirroredKey => ({
+    path: ["crossProject", "tools", name],
+    kind: "flag",
+    fallback: DEFAULT_TOOL_FLAGS[name],
+  })),
+  { path: ["handoff", "maxHops"], kind: "count", fallback: DEFAULT_MAX_HOPS },
+  { path: ["handoff", "askTimeoutMs"], kind: "positive", fallback: DEFAULT_HANDOFF_ASK_TIMEOUT_MS },
+  { path: ["handoff", "send", "sameProject"], kind: "effect", fallback: DEFAULT_HANDOFF_SEND.sameProject },
+  { path: ["handoff", "send", "otherProjects"], kind: "effect", fallback: DEFAULT_HANDOFF_SEND.otherProjects },
+  { path: ["handoff", "receive", "sameProject"], kind: "effect", fallback: DEFAULT_HANDOFF_RECEIVE.sameProject },
+  { path: ["handoff", "receive", "otherProjects"], kind: "effect", fallback: DEFAULT_HANDOFF_RECEIVE.otherProjects },
+  { path: ["logLevel"], kind: "level", fallback: undefined },
+];
+
+/**
+ * Known-key trees, per section, for the unknown-key warnings. A nested
+ * object is a sub-section, `true` a leaf.
+ */
+interface KeyTree {
+  [key: string]: true | KeyTree;
+}
+
+const CROSS_PROJECT_TREE: KeyTree = {
+  enabled: true,
+  tools: Object.fromEntries(TOOL_NAMES.map((name) => [name, true])) as KeyTree,
+};
+const SEND_TREE: KeyTree = { sameProject: true, otherProjects: true };
+
+const PERMISSIONS_TREE: KeyTree = {
+  crossProject: CROSS_PROJECT_TREE,
+  handoff: {
+    maxHops: true,
+    askTimeoutMs: true,
+    send: SEND_TREE,
+    receive: { sameProject: true, otherProjects: true, allowList: true },
+  },
+  logLevel: true,
+  export: { directory: true },
+  logFile: true,
+};
+
+const POLICIES_TREE: KeyTree = {
+  crossProject: CROSS_PROJECT_TREE,
+  handoff: {
+    maxHops: true,
+    askTimeoutMs: true,
+    send: SEND_TREE,
+    receive: { sameProject: true, otherProjects: true, blockList: true },
+  },
+  logLevel: true,
+};
+
+/** Top level of the options: both sections plus the flat (legacy) keys. */
+const TOP_LEVEL_TREE: KeyTree = {
+  permissions: true,
+  policies: true,
+  crossProject: CROSS_PROJECT_TREE,
+  handoff: {
+    maxHops: true,
+    askTimeoutMs: true,
+    nonGitTargets: true,
+    send: SEND_TREE,
+    receive: { sameProject: true, otherProjects: true, allowList: true },
+  },
+  logLevel: true,
+  export: { directory: true },
+  logFile: true,
+};
+
+/** Flat keys that are legacy aliases of a mirrored key (warned, assumption 10). */
+const LEGACY_FLAT_KEYS = ["crossProject", "handoff", "logLevel"] as const;
+
+/**
+ * Tier sources, weakest first. `admin` is the managed config file (A3):
+ * treated like `global` (trusted, flat keys = permissions), except that a
+ * broken admin file fails closed (`readTier`).
+ */
+type ConfigSource = "admin" | "global" | "project";
 
 /** The plugin options read from ONE config file, with their provenance. */
 interface ConfigTier {
@@ -386,8 +544,57 @@ function resolveGlobalConfigPath(): string {
 }
 
 /**
+ * Test seam for the admin directory (`setAdminConfigDirForTests`): a module
+ * variable, NOT a config key and NOT an env var, so no project file can
+ * redirect it. `undefined` = the platform directory, `null` = no admin tier.
+ */
+let adminConfigDirOverride: string | null | undefined;
+
+/**
+ * Test helper: point the admin tier at `dir` (a temp dir), `null` to read no
+ * admin tier, `undefined` to restore the platform directory. Clears the
+ * settings cache.
+ */
+export function setAdminConfigDirForTests(dir: string | null | undefined): void {
+  adminConfigDirOverride = dir;
+  settingsCache.clear();
+}
+
+/**
+ * The platform's managed config directory (assumption 3):
+ * `%ProgramData%\opencode` on Windows (`C:\ProgramData` when the variable is
+ * unset or not a local absolute path), `/Library/Application Support/opencode`
+ * on macOS, `/etc/opencode` elsewhere. The macOS MDM plist is NOT read.
+ * UNVERIFIED live: whether the host lets managed config carry plugin
+ * `options`, and how the host itself merges them across tiers (the plugin
+ * reads this file on its own, ADR 0007 style).
+ */
+function platformAdminConfigDir(): string {
+  if (process.platform === "win32") {
+    // The directory comes from the PROCESS environment (never from a config
+    // file): a user able to change the host's environment can redirect or
+    // drop the admin tier. Residual risk, documented in the ADR.
+    const programData = process.env.ProgramData;
+    const base = programData !== undefined && isSafeLocalAbsolutePath(programData) ? programData : "C:\\ProgramData";
+    return join(base, "opencode");
+  }
+  if (process.platform === "darwin") {
+    return "/Library/Application Support/opencode";
+  }
+  return "/etc/opencode";
+}
+
+/** Admin (managed) config directories, weakest first (PLAN Epic A row A3). */
+function adminConfigDirs(): string[] {
+  if (adminConfigDirOverride === null) {
+    return [];
+  }
+  return [adminConfigDirOverride ?? platformAdminConfigDir()];
+}
+
+/**
  * Cheap fingerprint of every candidate config file `readTiers(directory)`
- * may read: for each of the 3 tier directories (global, `<dir>`,
+ * may read: for each tier directory (admin, global, `<dir>`,
  * `<dir>/.opencode`) both `opencode.jsonc` and `opencode.json` (the
  * `.jsonc`-else-`.json` choice of `resolveConfigFile` flips when a file
  * appears or disappears). One `stat` per file: existence, mtimeMs, size.
@@ -395,7 +602,7 @@ function resolveGlobalConfigPath(): string {
  * "changed" (fail closed, never serve a possibly stale policy).
  */
 function tierFingerprint(directory: string): string | null {
-  const dirs = [globalConfigDir(), directory, join(directory, ".opencode")];
+  const dirs = [...adminConfigDirs(), globalConfigDir(), directory, join(directory, ".opencode")];
   const parts: string[] = [];
   for (const dir of dirs) {
     for (const name of ["opencode.jsonc", "opencode.json"]) {
@@ -457,12 +664,17 @@ function extractObject(
 }
 
 /**
- * Read and JSONC-parse a config file. Missing file, unreadable file, invalid
- * syntax, or a non-object top-level value are all non-fatal: logged (except
- * "missing", which is normal) and treated as `{}`.
+ * Read and JSONC-parse a config file. A missing or empty file is `{}`
+ * (normal, no warning). An unreadable file, invalid syntax, or a non-object
+ * top-level value is non-fatal: warned and returned as `null` ("broken";
+ * `readTier` decides what that means for the tier).
  */
-function readJsoncFile(path: string, source: ConfigSource): Record<string, unknown> {
-  if (!existsSync(path)) {
+function readJsoncFile(path: string, source: ConfigSource): Record<string, unknown> | null {
+  const exists = existsSync(path);
+  if (source === "admin") {
+    logDebug(exists ? "Reading admin opencode config" : "No admin opencode config", { path });
+  }
+  if (!exists) {
     return {};
   }
 
@@ -474,7 +686,7 @@ function readJsoncFile(path: string, source: ConfigSource): Record<string, unkno
       path,
       error: error instanceof Error ? error.message : String(error),
     });
-    return {};
+    return null;
   }
 
   // An empty (or whitespace-only) file is a valid "no settings" file, not a
@@ -496,19 +708,19 @@ function readJsoncFile(path: string, source: ConfigSource): Record<string, unkno
         path,
         error: `${printParseErrorCode(first.error)} at offset ${first.offset}`,
       });
-      return {};
+      return null;
     }
     if (isPlainObject(parsed)) {
       return parsed;
     }
     logWarn(`Ignoring ${source} opencode config: not a JSON object`, { path });
-    return {};
+    return null;
   } catch (error) {
     logWarn(`Failed to parse ${source} opencode config`, {
       path,
       error: error instanceof Error ? error.message : String(error),
     });
-    return {};
+    return null;
   }
 }
 
@@ -518,13 +730,14 @@ function isOwnPackage(value: unknown): boolean {
 
 /**
  * The `options` of this package's first `plugins[]` entry in one parsed
- * config file, or `{}` when there is no such entry or no options.
+ * config file, `{}` when there is no such entry or no options, `null`
+ * (broken, warned) when the entry's `options` is not an object.
  */
 function extractPluginOptions(
   config: Record<string, unknown>,
   path: string,
   source: ConfigSource
-): Record<string, unknown> {
+): Record<string, unknown> | null {
   const plugins = config.plugins;
   if (!Array.isArray(plugins)) {
     return {};
@@ -538,82 +751,540 @@ function extractPluginOptions(
   }
   if (!isPlainObject(entry.options)) {
     logWarn(`Ignoring ${source} session-manager plugin options: not a JSON object`, { path });
-    return {};
+    return null;
   }
   return entry.options;
 }
 
-function readTier(path: string, source: ConfigSource): ConfigTier {
-  return { source, path, options: extractPluginOptions(readJsoncFile(path, source), path, source) };
-}
-
-/** Global tier first, then the project tiers, weakest to strongest. */
-function readTiers(directory: string): ConfigTier[] {
-  return [
-    readTier(resolveGlobalConfigPath(), "global"),
-    ...resolveProjectConfigPaths(directory).map((path) => readTier(path, "project")),
-  ];
+/**
+ * What a BROKEN admin file (present, but unreadable, unparsable, not an
+ * object, or with non-object plugin options) reads as: a `policies` floor
+ * with the strictest value of every mirrored ACCESS key (deny; `maxHops` 0;
+ * `askTimeoutMs` 1; `false`), the same class rule as an invalid policy
+ * (A1). The admin file may hold floors, so losing it must never loosen
+ * anything. `logLevel` is left unset: it carries no access decision, and an
+ * `error` floor would drop the broken-file warning and every deny audit
+ * line from the log. No sender list is invented.
+ */
+function brokenAdminOptions(): Record<string, unknown> {
+  const policies: Record<string, unknown> = {};
+  for (const key of MIRRORED_KEYS) {
+    if (key.kind !== "level") {
+      setPath(policies, key.path, KEY_CLASS_STRICTEST[key.kind]);
+    }
+  }
+  return { policies };
 }
 
 /**
- * Merge `crossProject`. Only the GLOBAL tier may grant (`true`); a project
- * tier may only narrow (`false`). A project `true` is ignored and logged
- * (ADR 0004 amendment 2026-10-20: a cloned repo must not grant itself
- * cross-project access).
+ * One tier file. Broken (`null` from the readers, already warned): an admin
+ * file fails closed (`brokenAdminOptions`), any other tier reads as `{}`
+ * (see the file header).
  */
-function mergeCrossProject(tiers: ConfigTier[]): Record<string, unknown> {
-  const tools: Record<string, boolean> = {};
-  const merged: Record<string, unknown> = { tools };
-  const globalPath = tiers.find((tier) => tier.source === "global")?.path;
+function readTier(path: string, source: ConfigSource): ConfigTier {
+  const config = readJsoncFile(path, source);
+  const options = config === null ? null : extractPluginOptions(config, path, source);
+  if (options !== null) {
+    return { source, path, options };
+  }
+  if (source === "admin") {
+    logWarn("Broken admin opencode config: failing closed to the strictest policies value of every mirrored access key", {
+      path,
+    });
+    return { source, path, options: brokenAdminOptions() };
+  }
+  return { source, path, options: {} };
+}
 
+/** Admin tier, then global, then the project tiers, weakest to strongest. */
+function readTiers(directory: string): ConfigTier[] {
+  return [...readTrustedTiers(), ...resolveProjectConfigPaths(directory).map((path) => readTier(path, "project"))];
+}
+
+/**
+ * The non-project tiers, weakest first: the admin file (`adminConfigDirs`),
+ * then the global file.
+ */
+function readTrustedTiers(): ConfigTier[] {
+  return [
+    ...adminConfigDirs().map((dir) => readTier(resolveConfigFile(dir), "admin")),
+    readTier(resolveGlobalConfigPath(), "global"),
+  ];
+}
+
+/** logger.ts `DEFAULT_LEVEL`: what a `logLevel` policy is compared with when no tier sets the permission. */
+const DEFAULT_LOG_LEVEL_BASELINE: LogLevel = "info";
+
+type Section = "permissions" | "policies";
+
+/** One source object of a section in one tier file. */
+interface SectionLayer {
+  tier: ConfigTier;
+  section: Section;
+  /** Path from the options root: `[]` for the flat (legacy) keys, else `[section]`. */
+  prefix: readonly string[];
+}
+
+/**
+ * The layers of one tier file, weakest first: its flat keys (admin/global:
+ * `permissions`, project: `policies`, assumption 10), then its
+ * `permissions` and its `policies` section. In `permissions` a later layer
+ * wins, so a section value overrides the same file's flat value; `policies`
+ * layers combine by stricter-wins.
+ */
+function tierLayers(tier: ConfigTier): SectionLayer[] {
+  return [
+    { tier, section: tier.source === "project" ? "policies" : "permissions", prefix: [] },
+    { tier, section: "permissions", prefix: ["permissions"] },
+    { tier, section: "policies", prefix: ["policies"] },
+  ];
+}
+
+type Lookup =
+  | { state: "absent" }
+  | { state: "value"; value: unknown }
+  | { state: "badParent"; parent: string };
+
+/** Walk `path` from the options root; a non-object on the way is `badParent`. */
+function lookup(options: Record<string, unknown>, path: readonly string[]): Lookup {
+  let current: unknown = options;
+  for (let index = 0; index < path.length; index += 1) {
+    if (!isPlainObject(current)) {
+      return { state: "badParent", parent: path.slice(0, index).join(".") };
+    }
+    const next: unknown = current[path[index]];
+    if (next === undefined) {
+      return { state: "absent" };
+    }
+    current = next;
+  }
+  return { state: "value", value: current };
+}
+
+/** Per-merge state: warning de-duplication and the ignored grants. */
+interface MergeContext {
+  /** `true`: no warnings (a second read of the same files, `loadLoggerSettings`). */
+  silent: boolean;
+  warned: Set<string>;
+  ignoredGrants: IgnoredHandoffGrant[];
+}
+
+function newMergeContext(silent: boolean): MergeContext {
+  return { silent, warned: new Set(), ignoredGrants: [] };
+}
+
+function warnOnce(context: MergeContext, dedupe: string, message: string, extra: Record<string, unknown>): void {
+  if (context.silent || context.warned.has(dedupe)) {
+    return;
+  }
+  context.warned.add(dedupe);
+  logWarn(message, extra);
+}
+
+/** Warn about unknown keys in `value` against `tree`, recursing into known sub-sections. */
+function warnUnknownTree(value: Record<string, unknown>, tree: KeyTree, path: string, label: string): void {
+  warnUnknownKeys(value, Object.keys(tree), path, label);
+  for (const [key, sub] of Object.entries(tree)) {
+    const child = value[key];
+    if (sub !== true && isPlainObject(child)) {
+      warnUnknownTree(child, sub, path, label === "session-manager" ? key : `${label}.${key}`);
+    }
+  }
+}
+
+/** Unknown-key, malformed-section and deprecated-flat-key warnings for one tier file. */
+function checkTierKeys(tier: ConfigTier): void {
+  warnUnknownTree(tier.options, TOP_LEVEL_TREE, tier.path, "session-manager");
+  for (const [section, tree] of [
+    ["permissions", PERMISSIONS_TREE],
+    ["policies", POLICIES_TREE],
+  ] as const) {
+    const value = tier.options[section];
+    if (value === undefined) {
+      continue;
+    }
+    if (!isPlainObject(value)) {
+      const outcome =
+        section === "policies"
+          ? "failing closed to the strictest value of every mirrored key"
+          : tier.source === "project"
+            ? "ignoring it"
+            : "failing closed to deny on its handoff cells";
+      logWarn(`Invalid ${section} in a ${tier.source} opencode config: not a JSON object; ${outcome}`, {
+        path: tier.path,
+      });
+      continue;
+    }
+    warnUnknownTree(value, tree, tier.path, section);
+  }
+
+  const legacy: string[] = LEGACY_FLAT_KEYS.filter((key) => key !== "handoff" && tier.options[key] !== undefined);
+  const flatHandoff = tier.options.handoff;
+  if (flatHandoff !== undefined && (!isPlainObject(flatHandoff) || Object.keys(flatHandoff).some((key) => key !== "nonGitTargets"))) {
+    legacy.push("handoff");
+  }
+  if (legacy.length > 0) {
+    const mapsTo: Section = tier.source === "project" ? "policies" : "permissions";
+    logWarn(
+      `Deprecated flat session-manager keys in a ${tier.source} opencode config: read as "${mapsTo}" for one release; move them into "${mapsTo}"`,
+      { path: tier.path, keys: legacy.join(", "), mapsTo }
+    );
+  }
+}
+
+/** The strictest valid value of each key class: what an invalid policy fails closed to. */
+const KEY_CLASS_STRICTEST: Record<KeyClass, unknown> = {
+  effect: "deny",
+  count: 0,
+  positive: 1,
+  flag: false,
+  level: "error",
+};
+
+/**
+ * One mirrored key from one layer: the validated value, or `undefined` when
+ * unset or ignored. Fail closed (warned):
+ * - a `policies` layer, ANY tier (project included, flat project keys
+ *   included): an invalid value, or a non-object on its path, reads as the
+ *   strictest value of its class (`KEY_CLASS_STRICTEST`), so a broken floor
+ *   never disappears. In a project tier this can only tighten, like any
+ *   project policy.
+ * - a `permissions` layer of a NON-project tier: an invalid allow|ask|deny
+ *   value (or a non-object on its path) reads as `deny`; any other invalid
+ *   value is ignored (the code default or a weaker tier stays; a policy
+ *   still bounds it).
+ * - a project `permissions` layer: an invalid value is ignored.
+ */
+function readMirroredValue(layer: SectionLayer, key: MirroredKey, context: MergeContext): unknown {
+  const { tier } = layer;
+  const found = lookup(tier.options, [...layer.prefix, ...key.path]);
+  if (found.state === "absent") {
+    return undefined;
+  }
+  const failValue =
+    layer.section === "policies"
+      ? KEY_CLASS_STRICTEST[key.kind]
+      : key.kind === "effect" && tier.source !== "project"
+        ? "deny"
+        : undefined;
+  const outcome = failValue === undefined ? "ignoring it" : `failing closed to ${String(failValue)}`;
+  if (found.state === "badParent") {
+    const parent = found.parent;
+    warnOnce(context, `${tier.path}|${parent}|${outcome}`, `Invalid ${parent} in a ${tier.source} opencode config: not a JSON object; ${outcome}`, {
+      path: tier.path,
+    });
+    return failValue;
+  }
+  const parsed = KEY_CLASS_SCHEMA[key.kind].safeParse(found.value);
+  if (parsed.success) {
+    return parsed.data;
+  }
+  const name = [...layer.prefix, ...key.path].join(".");
+  warnOnce(context, `${tier.path}|${name}`, `Invalid ${name} in a ${tier.source} opencode config: not ${KEY_CLASS_EXPECTED[key.kind]}; ${outcome}`, {
+    path: tier.path,
+    value: String(found.value),
+  });
+  return failValue;
+}
+
+/** The two sides and the effective value of one mirrored key. */
+interface MirroredValue {
+  /** Rule 5: later tier wins, else the code default. */
+  permissions: unknown;
+  /** Rule 6: stricter-wins over every set policy; `undefined` = no policy set. */
+  policies: unknown;
+  /** stricter(permissions, policies); `undefined` only for an unset logLevel. */
+  effective: unknown;
+}
+
+/** stricter(permissions, policies); an unset logLevel permission compares as the logger default. */
+function effectiveValue(key: MirroredKey, permissions: unknown, policies: unknown): unknown {
+  if (policies === undefined) {
+    return permissions;
+  }
+  const base = permissions ?? (key.kind === "level" ? DEFAULT_LOG_LEVEL_BASELINE : policies);
+  return stricterValue(key.kind, base, policies);
+}
+
+function mergeMirroredKey(tiers: ConfigTier[], key: MirroredKey, context: MergeContext): MirroredValue {
+  let permissions: unknown = key.fallback;
+  let policies: unknown = undefined;
+  // The file that last changed the effective value (for the ignored-grant record).
+  let effectiveFrom = "default";
   for (const tier of tiers) {
-    const crossProject = extractObject(tier.options, "crossProject");
-    if (!crossProject) {
-      continue;
-    }
-    warnUnknownKeys(crossProject, CROSS_PROJECT_KEYS, tier.path, "crossProject");
-    const tierTools = extractObject(crossProject, "tools");
-    if (tierTools) {
-      warnUnknownKeys(tierTools, TOOLS_KEYS, tier.path, "crossProject.tools");
-    }
-
-    if (tier.source === "global") {
-      // Global decides.
-      if (typeof crossProject.enabled === "boolean") {
-        merged.enabled = crossProject.enabled;
+    for (const layer of tierLayers(tier)) {
+      const value = readMirroredValue(layer, key, context);
+      if (value === undefined) {
+        continue;
       }
-      for (const name of TOOL_NAMES) {
-        if (typeof tierTools?.[name] === "boolean") {
-          tools[name] = tierTools[name] as boolean;
+      const before = effectiveValue(key, permissions, policies);
+      if (layer.section === "permissions") {
+        permissions = value;
+      } else {
+        if (tier.source === "project" && layer.prefix.length === 0 && before !== undefined) {
+          recordLooserFlatProjectValue(context, key, tier, value, before, effectiveFrom);
         }
+        policies = policies === undefined ? value : stricterValue(key.kind, policies, value);
       }
+      if (effectiveValue(key, permissions, policies) !== before) {
+        effectiveFrom = tier.path;
+      }
+    }
+  }
+  return { permissions, policies, effective: effectiveValue(key, permissions, policies) };
+}
+
+/**
+ * A flat PROJECT key is a policy (tighten-only, assumption 10): a value
+ * looser than the effective value so far has no effect. Record it in
+ * `ignoredGrants` and warn, as the old tighten-only ladder did.
+ */
+function recordLooserFlatProjectValue(
+  context: MergeContext,
+  key: MirroredKey,
+  tier: ConfigTier,
+  value: unknown,
+  effective: unknown,
+  effectiveFrom: string
+): void {
+  if (stricterValue(key.kind, value, effective) === value) {
+    return;
+  }
+  const name = key.path.join(".");
+  const grant: IgnoredHandoffGrant = {
+    key: name,
+    path: tier.path,
+    value: String(value),
+    effective: String(effective),
+    effectiveFrom,
+  };
+  context.ignoredGrants.push(grant);
+  warnOnce(
+    context,
+    `${tier.path}|${name}|flatGrant`,
+    `Ignoring ${name} in a project opencode config: a flat project key is read as a policy and may only tighten; use "permissions.${name}" to override a default`,
+    { ...grant }
+  );
+}
+
+function setPath(target: Record<string, unknown>, path: readonly string[], value: unknown): void {
+  let current = target;
+  for (const segment of path.slice(0, -1)) {
+    const next = current[segment];
+    if (isPlainObject(next)) {
+      current = next;
+    } else {
+      const created: Record<string, unknown> = {};
+      current[segment] = created;
+      current = created;
+    }
+  }
+  current[path[path.length - 1]] = value;
+}
+
+/**
+ * `handoff.receive.allowList` (union of every `permissions` layer: section
+ * of every tier, plus the flat key of an admin/global file) or
+ * `handoff.receive.blockList` (union of every `policies` section). A flat
+ * project allowList is ignored and recorded (a flat project key can never
+ * grant). An invalid allowList is ignored whole with a warning (fewer
+ * grants, fail-safe). The blockList is filtered PER ELEMENT
+ * (`addValidBlockListEntries`): valid ids are always kept, so an invalid
+ * element or value can never remove a block.
+ */
+function mergeSenderList(tiers: ConfigTier[], name: "allowList" | "blockList", context: MergeContext): string[] {
+  const listSchema = handoffReceiveObjectSchema.shape[name];
+  const result = new Set<string>();
+  for (const tier of tiers) {
+    for (const layer of tierLayers(tier)) {
+      const found = lookup(tier.options, [...layer.prefix, "handoff", "receive", name]);
+      if (found.state !== "value") {
+        continue;
+      }
+      const label = [...layer.prefix, "handoff", "receive", name].join(".");
+      const accepted =
+        name === "allowList" ? layer.section === "permissions" : layer.prefix[0] === "policies";
+      if (!accepted) {
+        if (name === "allowList" && layer.prefix.length === 0) {
+          const effective = JSON.stringify([...result]);
+          context.ignoredGrants.push({
+            key: "handoff.receive.allowList",
+            path: tier.path,
+            value: JSON.stringify(found.value),
+            effective,
+            effectiveFrom: "permissions",
+          });
+          warnOnce(
+            context,
+            `${tier.path}|${label}|flat`,
+            'Ignoring the flat handoff.receive.allowList in a project opencode config: a flat project key is read as a policy and can never grant; use "permissions.handoff.receive.allowList"',
+            { path: tier.path, value: JSON.stringify(found.value), effective }
+          );
+        }
+        continue;
+      }
+      if (name === "blockList") {
+        // Per element: an invalid element must never un-block the valid ones.
+        addValidBlockListEntries(result, found.value, label, tier, context);
+        continue;
+      }
+      const parsed = listSchema.safeParse(found.value);
+      if (!parsed.success) {
+        warnOnce(context, `${tier.path}|${label}`, `Ignoring ${label} in a ${tier.source} opencode config: not an array of non-empty strings`, {
+          path: tier.path,
+          value: JSON.stringify(found.value),
+        });
+        continue;
+      }
+      for (const id of parsed.data) {
+        result.add(id);
+      }
+    }
+  }
+  return [...result];
+}
+
+/**
+ * Add every valid (non-empty string) element of one `blockList` value to
+ * `result`. Invalid elements are dropped with a warning; a non-array value
+ * adds nothing and warns. Nothing already in `result` is ever removed.
+ */
+function addValidBlockListEntries(
+  result: Set<string>,
+  value: unknown,
+  label: string,
+  tier: ConfigTier,
+  context: MergeContext
+): void {
+  const elementSchema = z.string().min(1);
+  if (!Array.isArray(value)) {
+    warnOnce(context, `${tier.path}|${label}`, `Ignoring ${label} in a ${tier.source} opencode config: not an array of non-empty strings; no entries added, none removed`, {
+      path: tier.path,
+      value: JSON.stringify(value),
+    });
+    return;
+  }
+  const invalid: unknown[] = [];
+  for (const element of value) {
+    const parsed = elementSchema.safeParse(element);
+    if (parsed.success) {
+      result.add(parsed.data);
+    } else {
+      invalid.push(element);
+    }
+  }
+  if (invalid.length > 0) {
+    warnOnce(context, `${tier.path}|${label}|elements`, `Ignoring invalid ${label} entries in a ${tier.source} opencode config: not non-empty strings; the valid entries are kept`, {
+      path: tier.path,
+      invalid: JSON.stringify(invalid),
+    });
+  }
+}
+
+/**
+ * `handoff.nonGitTargets` (flat only, unchanged ladder): a non-project
+ * value sets it (invalid: fail closed to deny); a project value applies
+ * only when as strict or stricter, a looser one is an ignored grant; an
+ * invalid project value is ignored.
+ */
+function mergeNonGitTargets(tiers: ConfigTier[], context: MergeContext): HandoffEffect {
+  let current: HandoffEffect = DEFAULT_HANDOFF_NON_GIT_TARGETS;
+  let from = "default";
+  for (const tier of tiers) {
+    const found = lookup(tier.options, ["handoff", "nonGitTargets"]);
+    if (found.state !== "value") {
       continue;
     }
-
-    // A project tier can only switch things off.
-    const ignoredGrants: string[] = [];
-    if (crossProject.enabled === false) {
-      merged.enabled = false;
-    } else if (crossProject.enabled === true) {
-      ignoredGrants.push("crossProject.enabled");
-    }
-    for (const name of TOOL_NAMES) {
-      if (tierTools?.[name] === false) {
-        tools[name] = false;
-      } else if (tierTools?.[name] === true) {
-        ignoredGrants.push(`crossProject.tools.${name}`);
+    const parsed = handoffEffectSchema.safeParse(found.value);
+    if (tier.source !== "project") {
+      if (!parsed.success) {
+        warnOnce(context, `${tier.path}|nonGitTargets`, `Invalid handoff.nonGitTargets in the ${tier.source} opencode config: not one of allow, ask, deny; failing closed to deny`, {
+          path: tier.path,
+          value: String(found.value),
+        });
       }
+      current = parsed.success ? parsed.data : "deny";
+      from = tier.path;
+      continue;
     }
-
-    if (ignoredGrants.length > 0) {
-      logWarn(
-        "Ignoring cross-project grants in a project opencode config: cross-project access is only honored from the global file",
-        { path: tier.path, keys: ignoredGrants.join(", "), global: globalPath }
+    if (!parsed.success) {
+      warnOnce(context, `${tier.path}|nonGitTargets`, "Ignoring handoff.nonGitTargets in a project opencode config: not one of allow, ask, deny", {
+        path: tier.path,
+        value: String(found.value),
+      });
+      continue;
+    }
+    if (HANDOFF_EFFECT_RANK[parsed.data] < HANDOFF_EFFECT_RANK[current]) {
+      context.ignoredGrants.push({
+        key: "handoff.nonGitTargets",
+        path: tier.path,
+        value: parsed.data,
+        effective: current,
+        effectiveFrom: from,
+      });
+      warnOnce(
+        context,
+        `${tier.path}|nonGitTargets|grant`,
+        "Ignoring handoff.nonGitTargets in a project opencode config: a project file may only tighten it (allow > ask > deny)",
+        { key: "handoff.nonGitTargets", path: tier.path, value: parsed.data, effective: current, effectiveFrom: from }
       );
+      continue;
+    }
+    current = parsed.data;
+    from = tier.path;
+  }
+  return current;
+}
+
+/** The merged (still unparsed) settings object plus what stays outside it. */
+interface MergeResult {
+  merged: Record<string, unknown>;
+  provenance: HandoffProvenance;
+  logLevel: LogLevel | undefined;
+}
+
+/**
+ * Merge every tier: the key-class table (rules 5 and 6), the sender lists,
+ * `nonGitTargets`, and (with a project `directory`) `export`. Every value
+ * is validated per key, so `merged` only holds schema-valid values.
+ */
+function mergeTiers(tiers: ConfigTier[], directory: string | null, silent: boolean): MergeResult {
+  const context = newMergeContext(silent);
+  if (!silent) {
+    for (const tier of tiers) {
+      checkTierKeys(tier);
     }
   }
 
-  return merged;
+  const merged: Record<string, unknown> = {};
+  const sides = new Map<string, MirroredValue>();
+  for (const key of MIRRORED_KEYS) {
+    const value = mergeMirroredKey(tiers, key, context);
+    sides.set(key.path.join("."), value);
+    if (value.effective !== undefined && key.path[0] !== "logLevel") {
+      setPath(merged, key.path, value.effective);
+    }
+  }
+  setPath(merged, ["handoff", "receive", "allowList"], mergeSenderList(tiers, "allowList", context));
+  setPath(merged, ["handoff", "receive", "blockList"], mergeSenderList(tiers, "blockList", context));
+  setPath(merged, ["handoff", "nonGitTargets"], mergeNonGitTargets(tiers, context));
+  if (directory !== null) {
+    merged.export = mergeExport(tiers, directory);
+  }
+
+  const cell = (name: "sameProject" | "otherProjects") => sides.get(`handoff.receive.${name}`) as MirroredValue;
+  const policy = (name: "sameProject" | "otherProjects") => (cell(name).policies as HandoffEffect | undefined) ?? null;
+  const provenance: HandoffProvenance = {
+    receive: {
+      permissions: {
+        sameProject: cell("sameProject").permissions as HandoffEffect,
+        otherProjects: cell("otherProjects").permissions as HandoffEffect,
+      },
+      policies: { sameProject: policy("sameProject"), otherProjects: policy("otherProjects") },
+    },
+    ignoredGrants: context.ignoredGrants,
+  };
+  return { merged, provenance, logLevel: sides.get("logLevel")?.effective as LogLevel | undefined };
 }
 
 /** Link hops `linksAreSafe` follows before it gives up (loop guard). */
@@ -978,7 +1649,8 @@ function exportDirectoryRejection(value: string, directory: string): string | nu
 }
 
 /**
- * Merge `export`: the strongest tier with a valid `directory` wins. From
+ * Merge `export` (`permissions` only; per tier the flat key, then
+ * `permissions.export`): the strongest valid `directory` wins. From
  * EVERY tier (global included) the value must be relative and resolve inside
  * the project directory: otherwise an unprompted same-project
  * `session_export` could write anywhere (for example into
@@ -987,12 +1659,14 @@ function exportDirectoryRejection(value: string, directory: string): string | nu
  */
 function mergeExport(tiers: ConfigTier[], directory: string): Record<string, unknown> {
   const merged: Record<string, unknown> = {};
-  for (const tier of tiers) {
-    const values = extractObject(tier.options, "export");
+  const sources = tiers.flatMap((tier) => [
+    { tier, values: extractObject(tier.options, "export") },
+    { tier, values: extractObject(extractObject(tier.options, "permissions") ?? {}, "export") },
+  ]);
+  for (const { tier, values } of sources) {
     if (!values) {
       continue;
     }
-    warnUnknownKeys(values, EXPORT_KEYS, tier.path, "export");
     const value = values.directory;
     if (typeof value !== "string") {
       continue;
@@ -1013,353 +1687,17 @@ function mergeExport(tiers: ConfigTier[], directory: string): Record<string, unk
 }
 
 /**
- * Merge `handoff`: the global value sets the cap (else the default); a
- * PROJECT value may only lower it, a raise is ignored with a warning. A
- * value that is not a non-negative integer (any tier) is ignored with a
- * warning and the previous cap stays: it is validated HERE, per key, and
- * never forwarded to the schema, because a schema failure would reset the
- * whole settings object to defaults, and `maxHops: 3` is LOOSER than a
- * global `0` or `1` (a hostile project file could raise the cap that way).
- * The permission cells, `receive.allowList` and `askTimeoutMs` follow the
- * same per-key, per-tier, tighten-only validation (see the file header);
- * the returned provenance records project pins and ignored grants.
- */
-function mergeHandoff(tiers: ConfigTier[]): { merged: Record<string, unknown>; provenance: HandoffProvenance } {
-  const merged: Record<string, unknown> = {};
-  const send: Record<string, HandoffEffect> = {};
-  const receive: Record<string, unknown> = {};
-  const provenance = emptyHandoffProvenance();
-  // Which file set each effective value so far (for the ignored-grant warning).
-  const setBy: Record<string, string> = {};
-  const globalPath = tiers.find((tier) => tier.source === "global")?.path;
-
-  for (const tier of tiers) {
-    const values = extractObject(tier.options, "handoff");
-    if (!values) {
-      if (tier.source === "global" && tier.options.handoff !== undefined) {
-        // A malformed GLOBAL handoff block fails closed on every cell.
-        logWarn("Invalid handoff in the global opencode config: not a JSON object; failing closed to deny", {
-          path: tier.path,
-        });
-        failClosedSection(send, "send", tier, setBy);
-        failClosedSection(receive, "receive", tier, setBy);
-      }
-      continue;
-    }
-    warnUnknownKeys(values, HANDOFF_KEYS, tier.path, "handoff");
-    mergeMaxHops(merged, values.maxHops, tier);
-
-    const sendValues = handoffSection(values, "send", HANDOFF_SEND_KEYS, tier);
-    const receiveValues = handoffSection(values, "receive", HANDOFF_RECEIVE_KEYS, tier);
-    if (tier.source === "global") {
-      if (sendValues === undefined && values.send !== undefined) {
-        failClosedSection(send, "send", tier, setBy);
-      }
-      if (receiveValues === undefined && values.receive !== undefined) {
-        failClosedSection(receive, "receive", tier, setBy);
-      }
-    }
-    const context: EffectMergeContext = { tier, provenance, setBy, globalPath };
-    for (const cell of ["sameProject", "otherProjects"] as const) {
-      mergeEffectCell(send, `send.${cell}`, cell, sendValues?.[cell], DEFAULT_HANDOFF_SEND[cell], false, context);
-      const pin = mergeEffectCell(
-        receive,
-        `receive.${cell}`,
-        cell,
-        receiveValues?.[cell],
-        DEFAULT_HANDOFF_RECEIVE[cell],
-        true,
-        context
-      );
-      if (pin !== null) {
-        const previous = provenance.receivePinned[cell];
-        provenance.receivePinned[cell] = previous === null ? pin : stricterPin(previous, pin);
-      }
-    }
-    mergeAllowList(receive, receiveValues?.allowList, context);
-    mergeAskTimeout(merged, values.askTimeoutMs, context);
-    // Same ladder as a send cell: grant only from the global file, project
-    // tighten-only (a looser project value is an ignored grant), invalid
-    // global value fails closed to deny, invalid project value ignored.
-    mergeEffectCell(
-      merged,
-      "nonGitTargets",
-      "nonGitTargets",
-      values.nonGitTargets,
-      DEFAULT_HANDOFF_NON_GIT_TARGETS,
-      false,
-      context
-    );
-  }
-
-  merged.send = send;
-  merged.receive = receive;
-  return { merged, provenance };
-}
-
-/** `handoff.maxHops` (B2 behaviour, unchanged): global sets, project only lowers. */
-function mergeMaxHops(merged: Record<string, unknown>, value: unknown, tier: ConfigTier): void {
-  if (value === undefined) {
-    return;
-  }
-  const parsed = handoffObjectSchema.shape.maxHops.safeParse(value);
-  if (!parsed.success) {
-    logWarn(`Ignoring handoff.maxHops in a ${tier.source} opencode config: not a non-negative integer`, {
-      path: tier.path,
-      maxHops: String(value),
-    });
-    return;
-  }
-  if (tier.source === "global") {
-    merged.maxHops = parsed.data;
-    return;
-  }
-  const cap = typeof merged.maxHops === "number" ? merged.maxHops : DEFAULT_MAX_HOPS;
-  if (parsed.data <= cap) {
-    merged.maxHops = parsed.data;
-  } else {
-    logWarn("Ignoring handoff.maxHops in a project opencode config: a project file may only lower the hop cap", {
-      path: tier.path,
-      maxHops: parsed.data,
-      cap,
-    });
-  }
-}
-
-/**
- * Fail closed for a malformed GLOBAL `handoff` / `handoff.send` /
- * `handoff.receive` value: both cells of the section become `deny` (the
- * same rule as an invalid global cell; a project tier can never loosen it).
- */
-function failClosedSection(
-  target: Record<string, unknown>,
-  name: "send" | "receive",
-  tier: ConfigTier,
-  setBy: Record<string, string>
-): void {
-  for (const cell of ["sameProject", "otherProjects"] as const) {
-    target[cell] = "deny";
-    setBy[`${name}.${cell}`] = tier.path;
-  }
-}
-
-/** `handoff.<name>` as an object (unknown keys warned), else `undefined`. */
-function handoffSection(
-  values: Record<string, unknown>,
-  name: "send" | "receive",
-  known: readonly string[],
-  tier: ConfigTier
-): Record<string, unknown> | undefined {
-  const section = values[name];
-  if (section === undefined) {
-    return undefined;
-  }
-  if (!isPlainObject(section)) {
-    const outcome = tier.source === "global" ? "; failing closed to deny" : "; ignoring it";
-    logWarn(`Invalid handoff.${name} in a ${tier.source} opencode config: not a JSON object${outcome}`, {
-      path: tier.path,
-    });
-    return undefined;
-  }
-  warnUnknownKeys(section, known, tier.path, `handoff.${name}`);
-  return section;
-}
-
-interface EffectMergeContext {
-  tier: ConfigTier;
-  provenance: HandoffProvenance;
-  setBy: Record<string, string>;
-  globalPath: string | undefined;
-}
-
-/** Record and log one project value that would have loosened the policy. */
-function ignoreHandoffGrant(
-  context: EffectMergeContext,
-  key: string,
-  value: string,
-  effective: string,
-  reason: string
-): void {
-  const effectiveFrom = context.setBy[key] ?? "default";
-  context.provenance.ignoredGrants.push({ key: `handoff.${key}`, path: context.tier.path, value, effective, effectiveFrom });
-  logWarn(`Ignoring handoff.${key} in a project opencode config: ${reason}`, {
-    key: `handoff.${key}`,
-    path: context.tier.path,
-    value,
-    effective,
-    effectiveFrom,
-    global: context.globalPath,
-  });
-}
-
-/** The stricter of two project pins (deny > ask). */
-function stricterPin(a: Exclude<HandoffEffect, "allow">, b: Exclude<HandoffEffect, "allow">): HandoffReceivePin {
-  return a === "deny" || b === "deny" ? "deny" : "ask";
-}
-
-/**
- * Merge one allow|ask|deny cell (`handoff.send.*` / `handoff.receive.*` /
- * `handoff.nonGitTargets`, the latter not pinnable).
- * GLOBAL: any valid value is a grant and sets the cell. PROJECT: the value
- * is APPLIED (becomes the merged cell) only when it is as strict or
- * stricter than the effective value so far (global, else the default); the
- * merged cell is never loosened by a project tier. An invalid value (any
- * tier) is ignored with a warning and never touches the cell.
- *
- * A project `ask`/`deny` on a `pinnable` (receive) cell is a project PIN
- * whether or not it was applied: it is returned so the caller records it,
- * and a looser one is NOT counted as an ignored grant (it still has an
- * effect, the pin; it is logged at info level instead). A looser project
- * `allow` (any cell) and a looser project `ask` on a send cell are ignored
- * grants: recorded and warned. Returns `null` when no pin was set.
- */
-function mergeEffectCell(
-  target: Record<string, unknown>,
-  key: string,
-  cell: "sameProject" | "otherProjects" | "nonGitTargets",
-  value: unknown,
-  fallback: HandoffEffect,
-  pinnable: boolean,
-  context: EffectMergeContext
-): HandoffReceivePin {
-  if (value === undefined) {
-    return null;
-  }
-  const { tier } = context;
-  const parsed = handoffEffectSchema.safeParse(value);
-  if (!parsed.success) {
-    if (tier.source === "global") {
-      // Fail closed: a typo in the GLOBAL grant file must not leave the
-      // looser code default in place (a project tier can never loosen it).
-      logWarn(`Invalid handoff.${key} in the global opencode config: not one of allow, ask, deny; failing closed to deny`, {
-        path: tier.path,
-        value: String(value),
-      });
-      target[cell] = "deny";
-      context.setBy[key] = tier.path;
-      return null;
-    }
-    logWarn(`Ignoring handoff.${key} in a project opencode config: not one of allow, ask, deny`, {
-      path: tier.path,
-      value: String(value),
-    });
-    return null;
-  }
-  if (tier.source === "global") {
-    target[cell] = parsed.data;
-    context.setBy[key] = tier.path;
-    return null;
-  }
-  const pin: HandoffReceivePin = pinnable && parsed.data !== "allow" ? parsed.data : null;
-  const current = (target[cell] as HandoffEffect | undefined) ?? fallback;
-  if (HANDOFF_EFFECT_RANK[parsed.data] < HANDOFF_EFFECT_RANK[current]) {
-    if (pin === null) {
-      ignoreHandoffGrant(
-        context,
-        key,
-        parsed.data,
-        current,
-        "a project file may only tighten handoff permissions (allow > ask > deny); grants are only honored from the global file"
-      );
-    } else {
-      logInfo(`handoff.${key} in a project opencode config does not tighten the effective value; kept as a project pin`, {
-        key: `handoff.${key}`,
-        path: tier.path,
-        value: parsed.data,
-        effective: current,
-        effectiveFrom: context.setBy[key] ?? "default",
-      });
-    }
-    return pin;
-  }
-  target[cell] = parsed.data;
-  context.setBy[key] = tier.path;
-  return pin;
-}
-
-/**
- * Merge `handoff.receive.allowList`: only the GLOBAL file contributes
- * trusted sender ids. Any project-tier list is ignored and warned (a
- * project can never add trusted senders). An invalid global list is ignored
- * with a warning (the default empty list stays).
- */
-function mergeAllowList(receive: Record<string, unknown>, value: unknown, context: EffectMergeContext): void {
-  if (value === undefined) {
-    return;
-  }
-  const { tier } = context;
-  if (tier.source !== "global") {
-    ignoreHandoffGrant(
-      context,
-      "receive.allowList",
-      JSON.stringify(value),
-      JSON.stringify(receive.allowList ?? []),
-      "trusted senders are only honored from the global file"
-    );
-    return;
-  }
-  const parsed = handoffReceiveObjectSchema.shape.allowList.safeParse(value);
-  if (!parsed.success) {
-    logWarn("Ignoring handoff.receive.allowList in a global opencode config: not an array of non-empty strings", {
-      path: tier.path,
-      value: JSON.stringify(value),
-    });
-    return;
-  }
-  receive.allowList = [...new Set(parsed.data)];
-  context.setBy["receive.allowList"] = tier.path;
-}
-
-/**
- * Merge `handoff.askTimeoutMs`: global sets it; a project tier may only
- * LOWER it (tighten-only), a raise is ignored, recorded and warned. An
- * invalid value (not a positive integer) is ignored with a warning.
- */
-function mergeAskTimeout(merged: Record<string, unknown>, value: unknown, context: EffectMergeContext): void {
-  if (value === undefined) {
-    return;
-  }
-  const { tier } = context;
-  const parsed = handoffObjectSchema.shape.askTimeoutMs.safeParse(value);
-  if (!parsed.success) {
-    logWarn(`Ignoring handoff.askTimeoutMs in a ${tier.source} opencode config: not a positive integer`, {
-      path: tier.path,
-      value: String(value),
-    });
-    return;
-  }
-  if (tier.source === "global") {
-    merged.askTimeoutMs = parsed.data;
-    context.setBy.askTimeoutMs = tier.path;
-    return;
-  }
-  const current = typeof merged.askTimeoutMs === "number" ? merged.askTimeoutMs : DEFAULT_HANDOFF_ASK_TIMEOUT_MS;
-  if (parsed.data > current) {
-    ignoreHandoffGrant(
-      context,
-      "askTimeoutMs",
-      String(parsed.data),
-      String(current),
-      "a project file may only lower the ask timeout"
-    );
-    return;
-  }
-  merged.askTimeoutMs = parsed.data;
-  context.setBy.askTimeoutMs = tier.path;
-}
-
-/**
  * Load session-manager settings for a project directory: the plugin options
- * of the global and project config files, merged with the tighten-only
- * ladder for project files (see the file header),
- * validated against the zod schema with defaults applied for anything
- * absent. Result is cached per `directory` together with a fingerprint of
- * the tier files (`tierFingerprint`: existence, mtimeMs and size of each
- * candidate file); every call re-stats them and rebuilds when any file
- * changed, appeared or disappeared, or when a stat fails (fail closed: no
- * cache use). The fingerprint is taken BEFORE the files are read, so a
- * write racing the read is caught on the next call (unless it preserves
- * both mtimeMs and size: then the cached policy stays until restart).
+ * of every tier file, merged per the file header (`permissions` later tier
+ * wins, `policies` stricter wins, effective = stricter of both), validated
+ * against the zod schema with defaults applied for anything absent. Result
+ * is cached per `directory` together with a fingerprint of the tier files
+ * (`tierFingerprint`: existence, mtimeMs and size of each candidate file);
+ * every call re-stats them and rebuilds when any file changed, appeared or
+ * disappeared, or when a stat fails (fail closed: no cache use). The
+ * fingerprint is taken BEFORE the files are read, so a write racing the
+ * read is caught on the next call (unless it preserves both mtimeMs and
+ * size: then the cached policy stays until restart).
  * `resetSettingsCache()` still clears everything (tests).
  */
 export function loadSettings(directory: string): SessionManagerSettings {
@@ -1370,47 +1708,29 @@ export function loadSettings(directory: string): SessionManagerSettings {
   }
 
   const tiers = readTiers(directory);
-  for (const tier of tiers) {
-    warnUnknownKeys(tier.options, TOP_LEVEL_KEYS, tier.path, "session-manager");
-  }
+  const result = mergeTiers(tiers, directory, false);
+  let provenance = result.provenance;
 
-  const handoff = mergeHandoff(tiers);
-  const merged = {
-    crossProject: mergeCrossProject(tiers),
-    export: mergeExport(tiers, directory),
-    handoff: handoff.merged,
-  };
-  let provenance = handoff.provenance;
-
-  // Every merge above validates per key and drops an invalid value with a
-  // warning, so `merged` only holds schema-valid values: no project value
-  // can trip the schema and reset a tighter global value (e.g. maxHops 0)
-  // to a looser default.
   let settings: SessionManagerSettings;
   try {
-    settings = sessionManagerSettingsSchema.parse(merged);
+    settings = sessionManagerSettingsSchema.parse(result.merged);
   } catch (error) {
     // Last resort, fail-closed: a merged config that somehow still fails
     // validation must never widen access. Reset the NON-handoff parts to
     // schema defaults (crossProject disabled) but keep the per-key-validated
-    // merged handoff policy, project tightenings and pins included: a
-    // global `send.*`/`receive.*: "deny"`, allowList or project pin must
-    // survive the fallback, never reset to the looser code defaults. Only
-    // when the merged handoff itself fails (broken schema) does the
-    // GLOBAL-only policy apply, and then without project pins.
+    // merged handoff policy; only when that fails too do the non-project
+    // tiers alone apply.
     logWarn("Invalid session-manager settings after merge; using defaults with the merged handoff policy", {
       paths: tiers.map((tier) => tier.path).join(", "),
       error: error instanceof Error ? error.message : String(error),
     });
-    const mergedHandoff = handoffObjectSchema.safeParse(handoff.merged);
-    settings = {
-      ...sessionManagerSettingsSchema.parse({}),
-      handoff: mergedHandoff.success
-        ? mergedHandoff.data
-        : globalOnlyHandoff(tiers.find((tier) => tier.source === "global")),
-    };
-    if (!mergedHandoff.success) {
-      provenance = emptyHandoffProvenance();
+    const mergedHandoff = handoffObjectSchema.safeParse(result.merged.handoff);
+    if (mergedHandoff.success) {
+      settings = { ...sessionManagerSettingsSchema.parse({}), handoff: mergedHandoff.data };
+    } else {
+      const trusted = trustedHandoff();
+      settings = { ...sessionManagerSettingsSchema.parse({}), handoff: trusted.handoff };
+      provenance = trusted.provenance;
     }
   }
 
@@ -1423,58 +1743,30 @@ export function loadSettings(directory: string): SessionManagerSettings {
   return settings;
 }
 
-/** Verbosity rank: a larger rank logs more (debug > info > warn > error). */
-const LOG_LEVEL_VERBOSITY: Record<LogLevel, number> = { error: 0, warn: 1, info: 2, debug: 3 };
-
-/** logger.ts `DEFAULT_LEVEL`: the `logLevel` baseline when the global tier sets none. */
-const DEFAULT_LOG_LEVEL_BASELINE: LogLevel = "info";
-
 /**
  * `logLevel` and `logFile` from the same files and tiers as `loadSettings`.
- * An invalid value (any tier) is ignored. Not cached (read once at plugin
- * setup); unknown keys are warned about by `loadSettings`, not here.
- * - `logLevel` is TIGHTEN-ONLY: the baseline is the GLOBAL value (else the
- *   default "info"); a project tier may only choose a level LESS verbose
- *   than or equal to the effective level so far (debug > info > warn >
- *   error). A more verbose project value is ignored with a warning: a
- *   hostile repo must not force debug-level retention. With several project
- *   files the least verbose accepted value sticks (a later file may lower
- *   it further, never raise it back). No global value and no accepted
- *   project value: `logLevel` stays unset (logger.ts applies "info").
- * - `logFile`: the strongest tier with a valid value wins (bounded by the
- *   plugin setup, see the file header).
+ * Not cached (read once at plugin setup); warnings come from `loadSettings`,
+ * not here.
+ * - `logLevel`: a mirrored key (permissions later wins, policies stricter
+ *   wins, effective = the less verbose of both). No tier sets it: unset
+ *   (logger.ts applies "info").
+ * - `logFile`: `permissions` only (flat key read as such in every tier);
+ *   the strongest tier with a valid value wins (bounded by the plugin setup,
+ *   see the file header).
  */
 export function loadLoggerSettings(directory: string): LoggerSettings {
-  const result: LoggerSettings = {};
-  let baselineFrom = "default";
   const tiers = readTiers(directory);
-  const globalPath = tiers.find((tier) => tier.source === "global")?.path;
+  const result: LoggerSettings = {};
+  const { logLevel } = mergeTiers(tiers, null, true);
+  if (logLevel !== undefined) {
+    result.logLevel = logLevel;
+  }
   for (const tier of tiers) {
-    const level = loggerOptionsSchema.shape.logLevel.safeParse(tier.options.logLevel);
-    if (level.success) {
-      if (tier.source === "global") {
-        result.logLevel = level.data;
-        baselineFrom = tier.path;
-      } else {
-        const current = result.logLevel ?? DEFAULT_LOG_LEVEL_BASELINE;
-        if (LOG_LEVEL_VERBOSITY[level.data] <= LOG_LEVEL_VERBOSITY[current]) {
-          result.logLevel = level.data;
-          baselineFrom = tier.path;
-        } else {
-          logWarn("Ignoring logLevel in a project opencode config: a project file may only choose a less verbose level", {
-            key: "logLevel",
-            path: tier.path,
-            value: level.data,
-            effective: current,
-            effectiveFrom: baselineFrom,
-            global: globalPath,
-          });
-        }
+    for (const source of [tier.options, extractObject(tier.options, "permissions")]) {
+      const file = loggerOptionsSchema.shape.logFile.safeParse(source?.logFile);
+      if (file.success) {
+        result.logFile = file.data;
       }
-    }
-    const file = loggerOptionsSchema.shape.logFile.safeParse(tier.options.logFile);
-    if (file.success) {
-      result.logFile = file.data;
     }
   }
   return result;
@@ -1486,25 +1778,22 @@ export function resetSettingsCache(): void {
 }
 
 /**
- * The `handoff` settings from the GLOBAL tier only (no project files, no
- * directory). Used by handoff-policy.ts as the fail-closed receiver policy
- * when the target project root cannot be resolved. Same per-key validation
- * as `loadSettings`; an unreadable or invalid global file yields defaults.
- * Not cached (the global file is small and read on demand).
+ * The `handoff` settings from the NON-project tiers only (admin and
+ * global; no project files, no directory). Used by handoff-policy.ts as the
+ * fail-closed receiver policy when the target project root cannot be
+ * resolved (assumption 12): same merge rules, so each receive cell is the
+ * stricter of the effective `permissions` value and the `policies` floor,
+ * and the blockList is kept. Not cached.
  */
 export function loadGlobalHandoffSettings(): HandoffSettings {
-  return globalOnlyHandoff(readTier(resolveGlobalConfigPath(), "global"));
+  return trustedHandoff().handoff;
 }
 
-/**
- * The validated `handoff` policy of ONE global tier (none: code defaults).
- * Every key is validated per key by `mergeHandoff`, so the schema can only
- * fail on a broken schema; then the code defaults apply.
- */
-function globalOnlyHandoff(globalTier: ConfigTier | undefined): HandoffSettings {
-  const { merged } = mergeHandoff(globalTier === undefined ? [] : [globalTier]);
-  const parsed = handoffObjectSchema.safeParse(merged);
-  return parsed.success ? parsed.data : handoffObjectSchema.parse({});
+/** The validated `handoff` policy of the non-project tiers (schema failure: code defaults). */
+function trustedHandoff(): { handoff: HandoffSettings; provenance: HandoffProvenance } {
+  const { merged, provenance } = mergeTiers(readTrustedTiers(), null, false);
+  const parsed = handoffObjectSchema.safeParse(merged.handoff);
+  return { handoff: parsed.success ? parsed.data : handoffObjectSchema.parse({}), provenance };
 }
 
 /**
@@ -1522,9 +1811,9 @@ export function isCrossProjectAllowed(toolName: string, settings: SessionManager
  */
 export function crossProjectDeniedMessage(toolName: string): string {
   return (
-    `Cross-project access is disabled for ${toolName}. Enable "crossProject.enabled" ` +
-    `and "crossProject.tools.${toolName}" in the global ${GLOBAL_CONFIG_LABEL} ` +
-    `(a project opencode.jsonc can only narrow cross-project access, never grant it).`
+    `Cross-project access is disabled for ${toolName}. Enable "permissions.crossProject.enabled" ` +
+    `and "permissions.crossProject.tools.${toolName}" in the global ${GLOBAL_CONFIG_LABEL} ` +
+    `or in the project opencode.jsonc (a "policies" value set in any tier is never loosened).`
   );
 }
 

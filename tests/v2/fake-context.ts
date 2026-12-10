@@ -26,7 +26,7 @@ export function initGitRepo(directory: string): void {
 
 /**
  * An `opencode.jsonc` body carrying `options` as this plugin's
- * `plugins[].options` entry (ADR 0010).
+ * `plugins[].options` entry (ADR 0009).
  */
 export function opencodeConfig(options: unknown): string {
   return JSON.stringify({ plugins: [{ package: "opencode-session-manager", options }] });

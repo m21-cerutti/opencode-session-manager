@@ -115,7 +115,12 @@ describe('CLI (Bun runtime)', () => {
       // Raised 295KB -> 302KB (Epic L, Phase L2): the non-git directory
       // fallback root (explainProjectRoot) and handoff.nonGitTargets took
       // the bundle to 296838 bytes. ~5KB headroom, same purpose as before.
-      expect(stats.size).toBeLessThan(302000);
+      // A4: raised 302KB -> 310KB (Epic A, Phases A1-A3): the permissions /
+      // policies merge (key-class table, flat-key aliases, fail-closed rules),
+      // the blockList / allowList / policies steps in decide() and the admin
+      // tier reader took the bundle to 302677 bytes (tsup prints 295.58 KiB).
+      // ~7KB headroom, same purpose as before.
+      expect(stats.size).toBeLessThan(310000);
     });
   });
 

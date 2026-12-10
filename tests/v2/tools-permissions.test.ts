@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { resetLogger } from "../../src/runtime/logger";
 import { createPermissionStore, permissionsDirectory } from "../../src/runtime/permissions";
-import { resetSettingsCache } from "../../src/runtime/settings";
+import { resetSettingsCache, setAdminConfigDirForTests } from "../../src/runtime/settings";
 import { call, makeSession, opencodeConfig, setupPlugin } from "./fake-context";
 
 const TRANSCRIPT = [
@@ -50,12 +50,16 @@ describe("session_permissions tool", () => {
     await mkdir(home, { recursive: true });
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    // A4: no admin tier unless a test injects one: the real %ProgramData%\opencode must never be read.
+    setAdminConfigDirForTests(null);
     resetSettingsCache();
   });
 
   afterEach(async () => {
     process.env.HOME = homeBackup.HOME;
     process.env.USERPROFILE = homeBackup.USERPROFILE;
+    // A4: restore the platform admin directory (the seam is module state).
+    setAdminConfigDirForTests(undefined);
     resetSettingsCache();
     resetLogger();
     await rm(root, { recursive: true, force: true });

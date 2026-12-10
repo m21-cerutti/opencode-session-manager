@@ -93,7 +93,8 @@ as a gap at runtime and fails closed.
 - Dependencies: `@opencode-ai/plugin`, `@opencode-ai/sdk`, `better-sqlite3`
   and `@types/better-sqlite3` removed; `@opencode/plugin` 2.0.32 dev + peer.
   tsup keeps `@opencode/*` and `effect` external.
-- Settings: `crossProject.tools` keys are now `session_list`,
+- Settings *(option shape and tier rules superseded by ADR 0009, see the
+  amendment 2026-11-04 at the end of this record)*: `crossProject.tools` keys are now `session_list`,
   `session_search`, `session_handoff`, `session_export`, `session_analyze`,
   `session_read_transcript`, `session_delete`, `session_rename`,
   `session_notify`, all default `false`. The retired
@@ -200,3 +201,16 @@ UNVERIFIED (needs a live V2 2.0.32 host; nightly N2 is offline):
     project (ADR 0004 amendment 2026-10-20).
 14. `ctx.permission.assert` prompts for the cross-project `session_export` and
     `session_handoff` assertions (ADR 0004 amendment 2026-10-20).
+
+## Amendment 2026-11-04 — option shape and tier rules
+
+[ADR 0009](0009_project_receive_grants.md) (Proposed) supersedes the flat
+settings shape this record assumed (`session-manager.jsonc` style keys, grants
+from the global file only). The plugin options inside `plugins[]` now have two
+sections: `permissions` (defaults, later tier wins, a project file may grant)
+and `policies` (floors, stricter wins, never loosened), read from an admin
+(managed), the global and two project files. `receive.blockList` is an absolute
+deny. Flat keys are accepted for one release with a warning. The tool list, the
+routes and the UNVERIFIED notes above are unchanged; ADR 0009 adds its own
+UNVERIFIED notes (admin tier). Not rewritten: the history above stays as
+written.

@@ -33,6 +33,7 @@ import {
   type LogEntry,
   type LogSink,
 } from "../../src/runtime/logger";
+import { setAdminConfigDirForTests } from "../../src/runtime/settings";
 
 function makeSink() {
   const calls: LogEntry[] = [];
@@ -156,11 +157,17 @@ describe("logger", () => {
       home = makeTempDir();
       process.env.HOME = home;
       process.env.USERPROFILE = home;
+      // The admin (managed) tier is read too: switch it off so the real
+      // %ProgramData%\opencode (or /etc/opencode) never leaks in. Admin cases
+      // below inject a temp directory instead.
+      setAdminConfigDirForTests(null);
     });
 
     afterEach(() => {
       process.env.HOME = homeBackup.HOME;
       process.env.USERPROFILE = homeBackup.USERPROFILE;
+      // Restore the platform admin directory (the seam is module state).
+      setAdminConfigDirForTests(undefined);
     });
 
     /** `opencode.jsonc` text with `options` as this plugin's `plugins[].options`. */
@@ -192,14 +199,50 @@ describe("logger", () => {
       expect(getLogLevel()).toBe("warn");
     });
 
-    it("ignores a project logLevel more verbose than the baseline (tighten-only)", () => {
+    it("clamps a flat project logLevel more verbose than the baseline to info (tighten-only)", () => {
       const dir = makeTempDir();
       writeProjectConfig(dir, pluginConfig(`{ "logLevel": "debug", "logFile": true }`));
 
-      // No global level: baseline is the default "info", so debug is ignored.
-      expect(readLoggerConfig(dir)).toEqual({ logFile: true });
+      // No global level: baseline is the default "info", so debug is clamped.
+      // A4: the clamped level is reported as `info` (the logger baseline); it
+      // used to be omitted (`{ logFile: true }`).
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "info", logFile: true });
       configureLogger({ directory: dir });
       expect(getLogLevel()).toBe("info");
+    });
+
+    it("lets a project permissions logLevel be more verbose than the baseline (project permissions override)", () => {
+      // A4: only the flat key and the policies section are tighten-only.
+      const dir = makeTempDir();
+      writeProjectConfig(dir, pluginConfig(`{ "permissions": { "logLevel": "debug" } }`));
+
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "debug" });
+      configureLogger({ directory: dir });
+      expect(getLogLevel()).toBe("debug");
+    });
+
+    it("a global policies logLevel floor beats a more verbose project permissions level", () => {
+      const globalDir = join(home, ".config", "opencode");
+      mkdirSync(globalDir, { recursive: true });
+      writeFileSync(join(globalDir, "opencode.jsonc"), pluginConfig(`{ "policies": { "logLevel": "warn" } }`), "utf8");
+      const dir = makeTempDir();
+      writeProjectConfig(dir, pluginConfig(`{ "permissions": { "logLevel": "debug" } }`));
+
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "warn" });
+      configureLogger({ directory: dir });
+      expect(getLogLevel()).toBe("warn");
+    });
+
+    it("an admin policies logLevel floor reaches the logger (injected admin directory)", () => {
+      const adminDir = makeTempDir();
+      writeFileSync(join(adminDir, "opencode.jsonc"), pluginConfig(`{ "policies": { "logLevel": "error" } }`), "utf8");
+      setAdminConfigDirForTests(adminDir);
+      const dir = makeTempDir();
+      writeProjectConfig(dir, pluginConfig(`{ "permissions": { "logLevel": "debug" } }`));
+
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "error" });
+      configureLogger({ directory: dir });
+      expect(getLogLevel()).toBe("error");
     });
 
     it("reads logLevel and logFile from the GLOBAL opencode.jsonc too", () => {
@@ -229,13 +272,43 @@ describe("logger", () => {
       expect(readLoggerConfig(dir)).toEqual({});
     });
 
-    it("ignores an unknown level in the config file", () => {
+    // A4: an unknown level in a PROJECT file used to be ignored (default info).
+    // A flat project key is a policy and an invalid policy value fails closed
+    // to the strictest level, `error`.
+    it("fails closed to error on an unknown level in a flat project key", () => {
       const dir = makeTempDir();
       writeProjectConfig(dir, pluginConfig(`{ "logLevel": "verbose" }`));
+
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "error" });
+      configureLogger({ directory: dir });
+      expect(getLogLevel()).toBe("error");
+    });
+
+    it("ignores an unknown level in a project permissions section (default info)", () => {
+      const dir = makeTempDir();
+      writeProjectConfig(dir, pluginConfig(`{ "permissions": { "logLevel": "verbose" } }`));
 
       expect(readLoggerConfig(dir)).toEqual({});
       configureLogger({ directory: dir });
       expect(getLogLevel()).toBe("info");
+    });
+
+    it("ignores an unknown level in the GLOBAL file (flat key = permissions; default info)", () => {
+      const globalDir = join(home, ".config", "opencode");
+      mkdirSync(globalDir, { recursive: true });
+      writeFileSync(join(globalDir, "opencode.jsonc"), pluginConfig(`{ "logLevel": "verbose" }`), "utf8");
+      const dir = makeTempDir();
+
+      expect(readLoggerConfig(dir)).toEqual({});
+      configureLogger({ directory: dir });
+      expect(getLogLevel()).toBe("info");
+    });
+
+    it("an unknown level in a policies section fails closed to error", () => {
+      const dir = makeTempDir();
+      writeProjectConfig(dir, pluginConfig(`{ "policies": { "logLevel": "verbose" } }`));
+
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "error" });
     });
 
     it("lets the env override beat the config file", () => {

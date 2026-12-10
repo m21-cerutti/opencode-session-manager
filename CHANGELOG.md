@@ -63,34 +63,85 @@ version or date is set yet.
   effect any more.
 - **Settings moved: `session-manager.jsonc` is no longer read** (global and
   project). Settings are the `options` of this package's `plugins[]` entry in
-  `opencode.jsonc`, read from three files: global
-  `~/.config/opencode/opencode.jsonc`, `<project>/opencode.jsonc`,
+  `opencode.jsonc`, read from four files, weakest first: the admin (managed)
+  file, global `~/.config/opencode/opencode.jsonc`, `<project>/opencode.jsonc`,
   `<project>/.opencode/opencode.jsonc` (`opencode.json` when no `.jsonc`).
   No fallback and no warning: a leftover file is silently ignored, so its
   grants AND its restrictions are lost until moved (an old `maxHops: 0` comes
   back as the default 3). Migration: README "Migrating from
   `session-manager.jsonc`".
-- **Project files can no longer grant.** `crossProject.*`, the
-  `handoff.send.*` / `handoff.receive.*` cells, `handoff.receive.allowList`
-  and `handoff.nonGitTargets` are honored from the global file only; a
-  project file may only tighten (ignored grants are warned with both paths).
-  A global grant applies to every project on the machine.
+- **BREAKING: the default `handoff.send.otherProjects` is now `deny`** (was
+  `ask`). A handoff or notify from a project into another project is refused
+  unless the sender's tiers set `permissions.handoff.send.otherProjects` to
+  `ask` or `allow`, in addition to the `crossProject` switches and the
+  receiver's grant.
+- **Options split into `permissions` and `policies`** (inside the `options` of
+  the `plugins[]` entry; design record
+  [ADR 0009](docs/adr/0009_project_receive_grants.md), Proposed). `permissions`
+  are defaults: the later tier wins (code default < admin < global < project
+  root < project `.opencode`); lists (`receive.allowList`) are unioned.
+  `policies` are floors: a policy that is not set is not applied, set values
+  combine stricter-wins across tiers and are never loosened by any tier or by
+  an allowList hit; a project `policies` value can only tighten. Effective
+  value = stricter of the effective `permissions` value and the combined
+  `policies`. Mirrored keys: `crossProject.*`, `handoff.maxHops`,
+  `handoff.askTimeoutMs`, `handoff.send.*`, `handoff.receive.{sameProject,
+  otherProjects}`, `logLevel`. `permissions` only: `receive.allowList`,
+  `export.directory`, `logFile`. `handoff.nonGitTargets` stays flat: grants
+  from the admin or global file, a project value may only tighten.
+- **Project files can now grant, through `permissions`.** `crossProject.*`,
+  the `handoff.send.*` / `handoff.receive.*` cells and
+  `handoff.receive.allowList` set in a project file apply. **Self-grant
+  risk:** a committed or cloned project file can grant itself inbound
+  handoffs (project ids are not secret and a clone keeps the id of its origin)
+  and `crossProject`. The boundaries that hold are a `policies` floor in the
+  global or admin file, the `blockList` and host policies; the earlier "global
+  file only" rule and the project "pin" are gone, and the planned "untracked
+  and git-ignored" check was dropped (ADR 0009). A global grant still applies
+  to every project on the machine.
+- **Flat option keys are deprecated for one release** and warned about:
+  `crossProject`, `handoff.*` (except `nonGitTargets`) and `logLevel` directly
+  under `options` are read as `permissions` in the admin or global file and as
+  that file's `policies` (tighten-only, as before) in a project file.
+- **Invalid `policies` values fail closed** in every tier, a project file
+  included: they read as the strictest value of their class (`deny`;
+  `maxHops` 0; `askTimeoutMs` 1; `false`; `error`). An invalid project
+  `logLevel` therefore fails closed to `error`, which also silences deny audit
+  lines.
 - **`export.directory` must be relative and inside the project**, from every
   tier including the global one. Absolute, UNC / device, drive-letter, `~`
   and `..`-escaping values are ignored with a warning.
 - **Receiver-side policy for `session_handoff` and `session_notify`.** The
-  sender cell (`handoff.send.*`, defaults `allow` / `ask`) is composed with
+  sender cell (`handoff.send.*`, defaults `allow` / `deny`) is composed with
   the target project's receiver cell (`handoff.receive.*`, defaults `allow` /
   `deny`): deny wins, else ask, else allow. By default a handoff or notify
   into another project is refused (`receive.otherProjects: "deny"`), even
   with `crossProject.tools.session_handoff` on. A handoff can now prompt on a
   policy `ask`. Reference: `docs/handoff_permission_matrix.md`.
-- **`logLevel` and `logFile` are read from the global file too** (V1: project
-  file only). A project `logLevel` may only be less verbose; `logFile` must
-  lie under the default log directory or `<project>/.opencode`.
+- **`logLevel` and `logFile` are read from every tier** (V1: project file
+  only). `logLevel` is a mirrored key: a project `permissions.logLevel` may be
+  more verbose, so set a `policies.logLevel` floor in the global or admin file
+  (a flat project `logLevel` is read as a policy, less verbose only); `logFile`
+  must lie under the default log directory or `<project>/.opencode`.
 
 ### Added (V2 port)
 
+- **`policies.handoff.receive.blockList`:** sender project ids that are always
+  denied, unioned over all tiers; a hit is `deny` before any other rule, with
+  no prompt (also under client `--auto`), and no tier can remove an entry.
+- **Admin (managed) tier** (UNVERIFIED live): `opencode.jsonc` in
+  `%ProgramData%\opencode` (Windows), `/etc/opencode` (Linux) or
+  `/Library/Application Support/opencode` (macOS; the MDM plist is not read).
+  Its `permissions` are the lowest-precedence defaults, its `policies` the
+  floor. A missing file changes nothing; a broken file fails closed to the
+  strictest `policies` value of every mirrored access key (`logLevel`
+  excluded). Residual risk: on Windows the directory comes from the
+  `ProgramData` environment variable, so a user who can change the host's
+  environment can redirect or drop the tier.
+- **Settings cache reload:** the per-directory settings cache is rebuilt when
+  a tier file's existence, mtime or size changes (a rewrite that preserves
+  both mtime and size keeps the cached policy until restart). The plugin init
+  log line carries the process id and a build stamp.
 - **Handoff policy keys:** `handoff.send.{sameProject,otherProjects}`,
   `handoff.receive.{sameProject,otherProjects,allowList}`,
   `handoff.askTimeoutMs` (default 300000; an unanswered prompt is denied, never
@@ -194,6 +245,13 @@ version or date is set yet.
   merge/replace semantics and size limits; JSONL path writable; single setup()
   recorder; hook ordering and effect finality; `reject` replied per request;
   `evaluate` for tools without `permission` option; `close()` replied events.
+- **UNVERIFIED, settings and receiver policy** (README UNVERIFIED items 21-27,
+  ADR 0009 Notes): a `plugins[]` entry with `options` not loading the package
+  twice; the project id and directory the policy binds; the host project id of
+  a directory without git; `ctx.permission.assert` reject versus no-UI
+  failure; `tool.use` policies covering this plugin's checks; client `--auto`
+  against an `ask`; and the admin tier (path read, managed config carrying
+  plugin `options`, the host's option merge, the `ProgramData` variable).
 
 ### Added
 

@@ -186,9 +186,10 @@ function policyDenyMessage(
   return (
     `Refusing ${toolName}: the handoff policy denies it (${decision.sameProject ? "same project" : "another project"} ` +
     `${senderProjectID} -> ${decision.targetProjectID}: sender cell ${decision.senderEffect}, receiver cell ` +
-    `${decision.receiverEffect}${nonGit}). Only handoff.send / handoff.receive (and receive.allowList)` +
-    `${decision.nonGitTarget === true ? " / handoff.nonGitTargets" : ""} in the global ` +
-    "~/.config/opencode/opencode.jsonc plugins[].options can grant it"
+    `${decision.receiverEffect}${nonGit}). Grants come from "permissions" (handoff.send / handoff.receive, ` +
+    "receive.allowList) in the admin, global or project opencode.jsonc plugins[].options, bounded by " +
+    `"policies" from any tier${decision.nonGitTarget === true ? "; the flat handoff.nonGitTargets is granted only in the admin or global file (a project file may only tighten it)" : ""}` +
+    "; a receive.blockList entry always denies"
   );
 }
 
@@ -343,7 +344,7 @@ const PROJECT_ID_PROPERTY = {
   type: "string",
   description:
     "Project ID to scope to (defaults to the calling session's project). Another project needs " +
-    "crossProject.enabled plus the tool's crossProject.tools flag in the global ~/.config/opencode/opencode.jsonc plugins[].options. " +
+    "crossProject.enabled plus the tool's crossProject.tools flag in permissions.crossProject of the admin, global or project opencode.jsonc plugins[].options, floored by policies.crossProject. " +
     "Sessions outside the resolved project are always dropped from the result.",
 } as const;
 
@@ -381,6 +382,10 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     }
   }
   configureLogger({ directory: pluginDirectory, sink: createFileSink(logPath), logFile: false });
+  // configureLogger reads the tier files BEFORE the sink is attached (their
+  // warnings, e.g. a broken admin file, go to stderr only). Build the
+  // settings once now so those warnings land in the plugin log.
+  loadSettings(pluginDirectory);
   if (rejectedLogFile !== null) {
     logWarn("Ignoring logFile outside the allowed log directories; using the default log file", {
       logFile: rejectedLogFile,
@@ -556,10 +561,22 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     }
   }
 
-  /** The two policy cells every `handoff` / `notify` audit line carries (required by `auditPolicy`). */
-  type PolicyEffects = Required<Pick<StoreLine, "senderEffect" | "receiverEffect">>;
+  /**
+   * The two policy cells every `handoff` / `notify` audit line carries
+   * (required by `auditPolicy`), plus the receiver list hits (additive JSONL
+   * fields; readers read lines defensively).
+   */
+  type PolicyEffects = Required<Pick<StoreLine, "senderEffect" | "receiverEffect">> & {
+    blockListHit: boolean;
+    allowListHit: boolean;
+  };
   function policyEffects(decision: PolicyDecision): PolicyEffects {
-    return { senderEffect: decision.senderEffect, receiverEffect: decision.receiverEffect };
+    return {
+      senderEffect: decision.senderEffect,
+      receiverEffect: decision.receiverEffect,
+      blockListHit: decision.blockListHit,
+      allowListHit: decision.allowListHit,
+    };
   }
 
   /** Policy fields shared by the audit lines and the prompt metadata. */
@@ -569,9 +586,11 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
       sameProject: decision.sameProject,
       senderEffect: decision.senderEffect,
       receiverEffect: decision.receiverEffect,
+      blockListHit: decision.blockListHit,
       allowListHit: decision.allowListHit,
       allowListBlockedByPin: decision.allowListBlockedByPin,
       allowListIgnoredNoRoot: decision.allowListIgnoredNoRoot,
+      policyEffect: decision.policyEffect,
       nonGitTarget: decision.nonGitTarget,
       targetProjectID: decision.targetProjectID,
     };
@@ -1526,7 +1545,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
       name: "session_notify",
       description:
         "Send a prompt to an EXISTING session (not the calling one), prefixed with \"[from session <callerID>] \". " +
-        "Needs the user's permission; another project additionally needs crossProject.tools.session_notify in the global ~/.config/opencode/opencode.jsonc plugins[].options.",
+        "Needs the user's permission; another project additionally needs crossProject.tools.session_notify in permissions.crossProject of the admin, global or project opencode.jsonc plugins[].options, floored by policies.crossProject.",
       input: {
         type: "object",
         properties: {

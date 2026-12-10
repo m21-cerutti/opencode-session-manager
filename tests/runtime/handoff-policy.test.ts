@@ -2,11 +2,19 @@
  * Epic K / K5: receiver-side handoff/notify policy (`src/runtime/handoff-policy.ts`).
  *
  * Written from the behaviour spec (compose, binding cache, two resolver
- * stages, same-project rule, pin vs allowList, fail-closed no-root path,
- * root rule + git-discovery pre-flight), independent of the code author.
+ * stages, same-project rule, receive order blockList -> allowList -> policies
+ * floor, ping-pong, fail-closed no-root path, root rule + git-discovery
+ * pre-flight), independent of the code author.
+ *
+ * A4 (Epic A, PLAN_project_receive_grants.md): the project "pin" is gone. A
+ * receive cell is a `permissions` value (project beats global), an allowList
+ * hit lifts it for the listed sender, a `policies` floor (project, global or
+ * admin) always wins, a blockList hit is an absolute deny.
  *
  * Isolation: HOME/USERPROFILE point at a throwaway home so the real global
- * `~/.config/opencode/opencode.jsonc` is never read. Most resolver cases
+ * `~/.config/opencode/opencode.jsonc` is never read; the admin tier is off
+ * (`setAdminConfigDirForTests(null)`) unless a test injects a temp directory,
+ * so the real `%ProgramData%\opencode` is never read. Most resolver cases
  * inject an identity `resolveRoot` (directory = project root) so no git
  * process is needed; the root-rule and pre-flight cases use real temp
  * repositories. `node:child_process` is wrapped (pass-through) to prove git is
@@ -46,20 +54,30 @@ import {
   resolveStage1ByDirectory,
   resolveStage2ByProjectId,
   type Effect,
+  type PolicyDecision,
   type PolicySender,
   type RootResolver,
+  type Stage1Result,
 } from "../../src/runtime/handoff-policy";
 import { resetLogger } from "../../src/runtime/logger";
 import { CAN_CREATE_JUNCTION } from "../link-support";
 import {
   canonicalPath,
-  getHandoffProvenance,
   isSafeLocalAbsolutePath,
   loadSettings,
   resetSettingsCache,
+  setAdminConfigDirForTests,
 } from "../../src/runtime/settings";
 
 const EFFECTS: Effect[] = ["allow", "ask", "deny"];
+
+/** Narrow a Stage 1 result to a decision (`resolveStage1ByDirectory` never defers any more). */
+function decided(result: Stage1Result): PolicyDecision {
+  if (result.decision === "defer") {
+    throw new Error("unexpected Stage 1 defer");
+  }
+  return result;
+}
 
 /** `true` when a `git` binary is callable. */
 function hasGit(): boolean {
@@ -104,6 +122,8 @@ describe("handoff-policy", () => {
     mkdirSync(home, { recursive: true });
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    // No admin tier unless a test injects one: the real %ProgramData%\opencode must never be read.
+    setAdminConfigDirForTests(null);
     resetSettingsCache();
     resetBindingCache();
     gitSpy.calls.length = 0;
@@ -112,6 +132,8 @@ describe("handoff-policy", () => {
   afterEach(() => {
     process.env.HOME = homeBackup.HOME;
     process.env.USERPROFILE = homeBackup.USERPROFILE;
+    // Restore the platform admin directory (the seam is module state).
+    setAdminConfigDirForTests(undefined);
     resetSettingsCache();
     resetBindingCache();
     resetLogger();
@@ -122,10 +144,28 @@ describe("handoff-policy", () => {
     return JSON.stringify({ plugins: [{ package: "opencode-session-manager", options }] });
   }
 
+  /**
+   * Global `permissions` section (A4: the tests used flat keys, which are
+   * deprecated and add a warning per file; a global flat key means the same
+   * as the `permissions` section). `options` is the content of `permissions`.
+   */
   function writeGlobal(options: unknown): void {
+    writeGlobalFull({ permissions: options });
+  }
+
+  /** Global file with the full plugin options (`permissions` and / or `policies`). */
+  function writeGlobalFull(options: unknown): void {
     const dir = join(home, ".config", "opencode");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "opencode.jsonc"), pluginConfig(options), "utf8");
+  }
+
+  /** Admin (managed) file with the full plugin options, through the injected admin directory. */
+  function writeAdmin(options: unknown): void {
+    const dir = join(root, "admin");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "opencode.jsonc"), pluginConfig(options), "utf8");
+    setAdminConfigDirForTests(dir);
   }
 
   function writeProject(directory: string, options: unknown): void {
@@ -238,7 +278,8 @@ describe("handoff-policy", () => {
         decision: "deny",
         stage: 1,
         sameProject: false,
-        senderEffect: "ask",
+        // A4: the default send.otherProjects is deny now (BREAKING, was ask).
+        senderEffect: "deny",
         receiverEffect: "deny",
         targetProjectID: "P",
         receiverRoot: target,
@@ -358,7 +399,9 @@ describe("handoff-policy", () => {
       const senderDir = makeDir("sender");
       const target = makeDir("target");
       writeGlobal({ handoff: { receive: { otherProjects: "allow" }, send: { otherProjects: "allow" } } });
-      writeProject(target, { handoff: { receive: { otherProjects: "deny" } } });
+      // A4: written as a project `permissions` value (project beats global);
+      // a flat project key would be a tighten-only policy with a deprecation warning.
+      writeProject(target, { permissions: { handoff: { receive: { otherProjects: "deny" } } } });
 
       const result = resolveStage2ByProjectId({
         sender: sender("S", senderDir, senderDir),
@@ -486,7 +529,7 @@ describe("handoff-policy", () => {
             maxHops: 3,
             askTimeoutMs: 300000,
             send: { sameProject: "allow", otherProjects: "allow" },
-            receive: { sameProject: cell, otherProjects: cell, allowList: [] },
+            receive: { sameProject: cell, otherProjects: cell, allowList: [], blockList: [] },
             nonGitTargets: "deny",
           }),
         });
@@ -552,102 +595,636 @@ describe("handoff-policy", () => {
     });
   });
 
-  // ------------------------------------------------------------- pin vs allowList
+  // A4 (assumption 12): the unresolvable-root path keeps working with the
+  // permissions / policies model: stricter of the code default and the
+  // effective admin + global cell, the blockList still applies, and an
+  // allowList hit never substitutes allow without a root.
+  describe("fail-closed receiver policy: policies, blockList, no allowList substitution (assumption 12)", () => {
+    const GRANTS = { handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow", allowList: ["X"] } } };
 
-  describe("project pin versus global allowList", () => {
-    function scenario(project: unknown | undefined, globalReceive: Record<string, unknown> = {}) {
-      writeGlobal({
-        handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["X"], ...globalReceive } },
-      });
+    function runNoRoot() {
       const senderDir = makeDir("sender");
-      const target = makeDir("target");
-      if (project !== undefined) writeProject(target, project);
-      return {
-        target,
-        result: resolveStage2ByProjectId({
-          sender: sender("X", senderDir, senderDir),
-          targetProjectID: "Y",
-          targetDirectory: target,
-          resolveRoot: identity,
-        }),
-      };
-    }
-
-    it("control: an allowList hit with no project key substitutes allow", () => {
-      const { result } = scenario(undefined);
-
-      expect(result).toMatchObject({
-        allowListHit: true,
-        allowListBlockedByPin: false,
-        allowListIgnoredNoRoot: false,
-        receiverEffect: "allow",
-        decision: "allow",
-      });
-    });
-
-    it("a project receive.otherProjects 'ask' pin blocks the allowList hit (receiver stays deny)", () => {
-      const { target, result } = scenario({ handoff: { receive: { otherProjects: "ask" } } });
-
-      expect(getHandoffProvenance(loadSettings(target)).receivePinned.otherProjects).toBe("ask");
-      expect(result).toMatchObject({
-        allowListHit: true,
-        allowListBlockedByPin: true,
-        receiverEffect: "deny",
-        decision: "deny",
-      });
-    });
-
-    it("a project 'deny' pin blocks the allowList hit even over a global allow", () => {
-      const { result } = scenario({ handoff: { receive: { otherProjects: "deny" } } }, { otherProjects: "allow" });
-
-      expect(result).toMatchObject({ allowListBlockedByPin: true, receiverEffect: "deny", decision: "deny" });
-    });
-
-    it("a project 'ask' pin over a global allow makes the receiver cell ask", () => {
-      const { result } = scenario({ handoff: { receive: { otherProjects: "ask" } } }, { otherProjects: "allow" });
-
-      expect(result).toMatchObject({ allowListHit: true, allowListBlockedByPin: true, receiverEffect: "ask", decision: "ask" });
-    });
-
-    it("a project allowList cannot add a trusted sender", () => {
-      writeGlobal({ handoff: { send: { otherProjects: "allow" } } });
-      const senderDir = makeDir("sender");
-      const target = makeDir("target");
-      writeProject(target, { handoff: { receive: { allowList: ["X"] } } });
-      const result = resolveStage2ByProjectId({
+      return resolveStage2ByProjectId({
         sender: sender("X", senderDir, senderDir),
         targetProjectID: "Y",
-        targetDirectory: target,
-        resolveRoot: identity,
+        targetDirectory: makeDir("target"),
+        resolveRoot: () => null,
       });
+    }
 
-      expect(result).toMatchObject({ allowListHit: false, receiverEffect: "deny", decision: "deny" });
-    });
-
-    it("a sender id absent from the allowList gets no substitution", () => {
-      writeGlobal({ handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["SOMEONE_ELSE"] } } });
+    function runWithRoot() {
       const senderDir = makeDir("sender");
-      const result = resolveStage2ByProjectId({
+      return resolveStage2ByProjectId({
         sender: sender("X", senderDir, senderDir),
         targetProjectID: "Y",
         targetDirectory: makeDir("target"),
         resolveRoot: identity,
       });
+    }
 
-      expect(result).toMatchObject({ allowListHit: false, receiverEffect: "deny" });
+    it.each(["ask", "deny"] as const)("a global policies floor of %s plus an allowList hit: no root gives deny, never allow or ask", (floor) => {
+      writeGlobalFull({ permissions: GRANTS, policies: { handoff: { receive: { otherProjects: floor } } } });
+
+      expect(runNoRoot()).toMatchObject({
+        receiverRoot: null,
+        allowListHit: true,
+        allowListIgnoredNoRoot: true,
+        allowListBlockedByPin: false,
+        receiverEffect: "deny",
+        decision: "deny",
+      });
+      // Control: with a resolved root the same config yields the floor itself, so the no-root path is the stricter one.
+      expect(runWithRoot().decision).toBe(floor);
     });
 
-    it("the allowList never applies to the same-project cell", () => {
-      writeGlobal({ handoff: { receive: { sameProject: "ask", allowList: ["S"] } } });
-      const dir = makeDir("both");
+    it("an ADMIN policies floor plus a global allowList hit: no root gives deny", () => {
+      writeAdmin({ policies: { handoff: { receive: { otherProjects: "ask" } } } });
+      writeGlobal(GRANTS);
+
+      expect(runNoRoot()).toMatchObject({ receiverRoot: null, allowListIgnoredNoRoot: true, receiverEffect: "deny", decision: "deny" });
+      expect(runWithRoot().decision).toBe("ask");
+    });
+
+    it("no allowList substitution: the sender is in the allowList of every tier and permissions allow, still deny without a root", () => {
+      writeAdmin({ permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["X"] } } } });
+      writeGlobal(GRANTS);
+
+      const result = runNoRoot();
+
+      expect(result).toMatchObject({ allowListHit: true, allowListIgnoredNoRoot: true, receiverEffect: "deny", decision: "deny" });
+      expect(runWithRoot().decision).toBe("allow");
+    });
+
+    it("the blockList still applies without a root (blockListHit, allowList not consulted)", () => {
+      writeGlobalFull({ permissions: GRANTS, policies: { handoff: { receive: { blockList: ["X"] } } } });
+
+      expect(runNoRoot()).toMatchObject({
+        receiverRoot: null,
+        blockListHit: true,
+        allowListHit: false,
+        allowListIgnoredNoRoot: false,
+        receiverEffect: "deny",
+        decision: "deny",
+      });
+    });
+
+    it("an admin blockList applies without a root and through an injected non-project settings loader", () => {
+      const senderDir = makeDir("sender");
       const result = resolveStage2ByProjectId({
-        sender: sender("S", dir, dir),
-        targetProjectID: "S",
-        targetDirectory: dir,
-        resolveRoot: identity,
+        sender: sender("X", senderDir, senderDir),
+        targetProjectID: "Y",
+        targetDirectory: makeDir("target"),
+        resolveRoot: () => null,
+        loadGlobalHandoffSettings: () => ({
+          maxHops: 3,
+          askTimeoutMs: 300000,
+          send: { sameProject: "allow", otherProjects: "allow" },
+          receive: { sameProject: "allow", otherProjects: "allow", allowList: ["X"], blockList: ["X"] },
+          nonGitTargets: "deny",
+        }),
       });
 
-      expect(result).toMatchObject({ sameProject: true, allowListHit: false, receiverEffect: "ask" });
+      expect(result).toMatchObject({ blockListHit: true, decision: "deny", receiverRoot: null });
+    });
+
+    it("Stage 1 (provisional) without a resolvable root: blockList hit and no allowList substitution", () => {
+      writeGlobalFull({ permissions: GRANTS, policies: { handoff: { receive: { blockList: ["X"] } } } });
+      const senderDir = makeDir("sender");
+
+      const result = decided(
+        resolveStage1ByDirectory({
+          sender: sender("X", senderDir, senderDir),
+          targetDirectory: makeDir("target"),
+          resolveRoot: () => null,
+        })
+      );
+
+      expect(result).toMatchObject({ provisional: true, receiverRoot: null, blockListHit: true, decision: "deny" });
+    });
+
+    it("a self-granting project file cannot help without a root: its allowList is never read", () => {
+      writeGlobal({ handoff: { send: { otherProjects: "allow" } } });
+      writeProject(makeDir("target"), { permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["X"] } } } });
+
+      expect(runNoRoot()).toMatchObject({ allowListHit: false, receiverEffect: "deny", decision: "deny" });
+    });
+  });
+
+  // ------------------------------------------------------------- receive decision order
+  //
+  // A4: replaces the old "project pin versus global allowList" block. The pin
+  // is gone (PLAN assumptions 10, 11, 16): the receiver order is blockList ->
+  // cell / allowList (permissions side) -> policies floor -> nonGitTargets.
+
+  describe("receive decision order: blockList, allowList, policies floor", () => {
+    const SEND_ALLOW = { handoff: { send: { otherProjects: "allow" } } };
+
+    /** Another project (`X` -> `Y`) at Stage 2 with the identity root rule. */
+    function run(options: { senderId?: string; targetId?: string; resolveRoot?: RootResolver } = {}) {
+      const senderDir = makeDir("sender");
+      const target = makeDir("target");
+      return resolveStage2ByProjectId({
+        sender: sender(options.senderId ?? "X", senderDir, senderDir),
+        targetProjectID: options.targetId ?? "Y",
+        targetDirectory: target,
+        resolveRoot: options.resolveRoot ?? identity,
+      });
+    }
+
+    /** Stage 1 without a binding (provisional) for the same pair. */
+    function runStage1(senderId = "X") {
+      const senderDir = makeDir("sender");
+      return decided(
+        resolveStage1ByDirectory({
+          sender: sender(senderId, senderDir, senderDir),
+          targetDirectory: makeDir("target"),
+          resolveRoot: identity,
+        })
+      );
+    }
+
+    describe("defaults and the fields surfaced in PolicyDecision", () => {
+      it("unknown sender + default settings = deny (no list hit, no policy)", () => {
+        writeGlobal(SEND_ALLOW);
+
+        const result = run();
+
+        expect(result).toMatchObject({
+          sameProject: false,
+          blockListHit: false,
+          allowListHit: false,
+          allowListBlockedByPin: false,
+          allowListIgnoredNoRoot: false,
+          policyEffect: null,
+          receiverEffect: "deny",
+          decision: "deny",
+        });
+      });
+
+      it("control: a global allowList hit substitutes allow (permissions side), nothing else set", () => {
+        writeGlobal({ handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["X"] } } });
+
+        expect(run()).toMatchObject({
+          allowListHit: true,
+          allowListBlockedByPin: false,
+          allowListIgnoredNoRoot: false,
+          blockListHit: false,
+          policyEffect: null,
+          receiverEffect: "allow",
+          decision: "allow",
+        });
+      });
+
+      it("a sender id absent from the allowList gets no substitution", () => {
+        writeGlobal({ handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["SOMEONE_ELSE"] } } });
+
+        expect(run()).toMatchObject({ allowListHit: false, receiverEffect: "deny", decision: "deny" });
+      });
+
+      it("the allowList never applies to the same-project cell", () => {
+        writeGlobal({ handoff: { receive: { sameProject: "ask", allowList: ["S"] } } });
+        const dir = makeDir("both");
+        const result = resolveStage2ByProjectId({
+          sender: sender("S", dir, dir),
+          targetProjectID: "S",
+          targetDirectory: dir,
+          resolveRoot: identity,
+        });
+
+        expect(result).toMatchObject({ sameProject: true, allowListHit: false, receiverEffect: "ask" });
+      });
+
+      it("policyEffect surfaces the floor of the cell that applies (sameProject policy for the same project, otherProjects policy otherwise)", () => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { sameProject: "allow", otherProjects: "allow" } } },
+          policies: { handoff: { receive: { sameProject: "ask", otherProjects: "deny" } } },
+        });
+        const dir = makeDir("both");
+        const same = resolveStage2ByProjectId({
+          sender: sender("S", dir, dir),
+          targetProjectID: "S",
+          targetDirectory: dir,
+          resolveRoot: identity,
+        });
+
+        expect(same).toMatchObject({ sameProject: true, policyEffect: "ask", receiverEffect: "ask", decision: "ask" });
+        expect(run()).toMatchObject({ sameProject: false, policyEffect: "deny", receiverEffect: "deny", decision: "deny" });
+      });
+
+      it("the sender's own policies floor applies to the sender cell", () => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow" } } },
+          policies: { handoff: { send: { otherProjects: "ask" } } },
+        });
+
+        expect(run()).toMatchObject({ senderEffect: "ask", receiverEffect: "allow", decision: "ask" });
+      });
+    });
+
+    describe("ping-pong matrix: both sides must list each other", () => {
+      // Receiver B accepts sender A only when B lists A (allowList of the
+      // RECEIVING project). Ping = A -> B (needs B to list A), pong = B -> A
+      // (needs A to list B).
+      function pingPong(aListsB: boolean, bListsA: boolean) {
+        writeGlobal(SEND_ALLOW);
+        const a = makeDir("proj-a");
+        const b = makeDir("proj-b");
+        if (aListsB) writeProject(a, { permissions: { handoff: { receive: { allowList: ["B"] } } } });
+        if (bListsA) writeProject(b, { permissions: { handoff: { receive: { allowList: ["A"] } } } });
+        const ping = resolveStage2ByProjectId({ sender: sender("A", a, a), targetProjectID: "B", targetDirectory: b, resolveRoot: identity });
+        const pong = resolveStage2ByProjectId({ sender: sender("B", b, b), targetProjectID: "A", targetDirectory: a, resolveRoot: identity });
+        return { a, b, ping, pong };
+      }
+
+      it("both list each other: ping and pong pass", () => {
+        const { ping, pong } = pingPong(true, true);
+
+        expect(ping).toMatchObject({ allowListHit: true, decision: "allow" });
+        expect(pong).toMatchObject({ allowListHit: true, decision: "allow" });
+      });
+
+      it("one-sided (B lists A only): ping passes, pong is refused", () => {
+        const { ping, pong } = pingPong(false, true);
+
+        expect(ping).toMatchObject({ allowListHit: true, receiverEffect: "allow", decision: "allow" });
+        expect(pong).toMatchObject({ allowListHit: false, receiverEffect: "deny", decision: "deny" });
+      });
+
+      it("one-sided the other way (A lists B only): ping is refused, pong passes", () => {
+        const { ping, pong } = pingPong(true, false);
+
+        expect(ping).toMatchObject({ allowListHit: false, decision: "deny" });
+        expect(pong).toMatchObject({ allowListHit: true, decision: "allow" });
+      });
+
+      it("none lists the other: ping and pong are both refused", () => {
+        const { ping, pong } = pingPong(false, false);
+
+        expect(ping).toMatchObject({ allowListHit: false, decision: "deny" });
+        expect(pong).toMatchObject({ allowListHit: false, decision: "deny" });
+      });
+
+      it("Stage 1 (provisional, no binding) reaches the same verdicts for the one-sided case", () => {
+        const { a, b } = pingPong(false, true);
+
+        const ping = decided(resolveStage1ByDirectory({ sender: sender("A", a, a), targetDirectory: b, resolveRoot: identity }));
+        const pong = decided(resolveStage1ByDirectory({ sender: sender("B", b, b), targetDirectory: a, resolveRoot: identity }));
+
+        expect(ping).toMatchObject({ provisional: true, allowListHit: true, decision: "allow" });
+        expect(pong).toMatchObject({ provisional: true, allowListHit: false, decision: "deny" });
+      });
+    });
+
+    describe("allowList hit -> allow, then the policies floor applies (policy always wins)", () => {
+      it.each([
+        ["allow", "allow"],
+        ["ask", "ask"],
+        ["deny", "deny"],
+      ] as const)("global allowList hit under a global policies floor of %s gives %s", (floor, expected) => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["X"] } } },
+          policies: { handoff: { receive: { otherProjects: floor } } },
+        });
+
+        expect(run()).toMatchObject({
+          allowListHit: true,
+          allowListBlockedByPin: expected !== "allow",
+          policyEffect: floor,
+          receiverEffect: expected,
+          decision: expected,
+        });
+      });
+
+      it("global policies receive.otherProjects deny + a project allowList containing the sender = deny (policy always wins)", () => {
+        writeGlobalFull({
+          permissions: SEND_ALLOW,
+          policies: { handoff: { receive: { otherProjects: "deny" } } },
+        });
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["X"] } } } });
+
+        expect(run()).toMatchObject({
+          allowListHit: true,
+          allowListBlockedByPin: true,
+          policyEffect: "deny",
+          receiverEffect: "deny",
+          decision: "deny",
+        });
+      });
+
+      it("global policies receive.otherProjects ask + a project allowList containing the sender = ask, never allow", () => {
+        writeGlobalFull({
+          permissions: SEND_ALLOW,
+          policies: { handoff: { receive: { otherProjects: "ask" } } },
+        });
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["X"] } } } });
+
+        const result = run();
+
+        expect(result).toMatchObject({ allowListHit: true, allowListBlockedByPin: true, policyEffect: "ask", receiverEffect: "ask", decision: "ask" });
+        expect(result.decision).not.toBe("allow");
+      });
+
+      it("an ADMIN policies receive.otherProjects deny + a project allowList containing the sender = deny", () => {
+        writeAdmin({ policies: { handoff: { receive: { otherProjects: "deny" } } } });
+        writeGlobal(SEND_ALLOW);
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["X"] } } } });
+
+        expect(run()).toMatchObject({ allowListHit: true, allowListBlockedByPin: true, policyEffect: "deny", decision: "deny" });
+      });
+
+      it("an ADMIN policies receive.otherProjects ask + a project allowList containing the sender = ask, never allow", () => {
+        writeAdmin({ policies: { handoff: { receive: { otherProjects: "ask" } } } });
+        writeGlobal(SEND_ALLOW);
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { allowList: ["X"] } } } });
+
+        const result = run();
+
+        expect(result).toMatchObject({ allowListHit: true, policyEffect: "ask", decision: "ask" });
+        expect(result.decision).not.toBe("allow");
+      });
+
+      it("an ADMIN policy is not loosened by a GLOBAL policy or a global allowList either", () => {
+        writeAdmin({ policies: { handoff: { receive: { otherProjects: "deny" } } } });
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow", allowList: ["X"] } } },
+          policies: { handoff: { receive: { otherProjects: "allow" } } },
+        });
+
+        expect(run()).toMatchObject({ allowListHit: true, policyEffect: "deny", decision: "deny" });
+      });
+
+      it("the receiver project's own policies (tighten-only) also floor its allowList", () => {
+        writeGlobal({ handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["X"] } } });
+        const target = makeDir("target");
+        writeProject(target, { policies: { handoff: { receive: { otherProjects: "deny" } } } });
+
+        expect(run()).toMatchObject({ allowListHit: true, allowListBlockedByPin: true, policyEffect: "deny", decision: "deny" });
+      });
+
+      it("a project allowList with no policy = allow (the receiving project grants itself the sender)", () => {
+        writeGlobal(SEND_ALLOW);
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { allowList: ["X"] } } } });
+
+        // A4: replaces "a project allowList cannot add a trusted sender".
+        expect(run()).toMatchObject({
+          allowListHit: true,
+          allowListBlockedByPin: false,
+          policyEffect: null,
+          receiverEffect: "allow",
+          decision: "allow",
+        });
+      });
+
+      it("a project permissions receive.otherProjects 'deny' with a listed sender means deny except the listed senders", () => {
+        // A4: replaces the old pin test ("a project 'deny' pin blocks the
+        // allowList hit"). A permissions value is the base cell; the list
+        // lifts it for the listed sender only.
+        writeGlobal(SEND_ALLOW);
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "deny", allowList: ["X"] } } } });
+
+        expect(run({ senderId: "X" })).toMatchObject({ allowListHit: true, allowListBlockedByPin: false, receiverEffect: "allow", decision: "allow" });
+        expect(run({ senderId: "Z" })).toMatchObject({ allowListHit: false, receiverEffect: "deny", decision: "deny" });
+      });
+
+      it("a project permissions receive.otherProjects 'ask' applies to unlisted senders; a listed one is allowed", () => {
+        // A4: replaces the old "'ask' pin makes the receiver cell ask".
+        writeGlobal(SEND_ALLOW);
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "ask", allowList: ["X"] } } } });
+
+        expect(run({ senderId: "Z" })).toMatchObject({ allowListHit: false, receiverEffect: "ask", decision: "ask" });
+        expect(run({ senderId: "X" })).toMatchObject({ allowListHit: true, receiverEffect: "allow", decision: "allow" });
+      });
+
+      it("a project permissions value beats the global and admin permissions cell (project override)", () => {
+        writeAdmin({ permissions: { handoff: { receive: { otherProjects: "deny" } } } });
+        writeGlobal({ handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "deny" } } });
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { otherProjects: "allow" } } } });
+
+        expect(run()).toMatchObject({ allowListHit: false, receiverEffect: "allow", decision: "allow" });
+      });
+
+      it("a FLAT project receive.otherProjects is a policy: it can tighten, never loosen", () => {
+        // A4: flat project keys are tighten-only policies (assumption 10).
+        writeGlobal({ handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow" } } });
+        const target = makeDir("target");
+        writeProject(target, { handoff: { receive: { otherProjects: "ask" } } });
+        expect(run()).toMatchObject({ policyEffect: "ask", receiverEffect: "ask", decision: "ask" });
+
+        writeProject(target, { handoff: { receive: { otherProjects: "allow" } } });
+        resetSettingsCache();
+        expect(run()).toMatchObject({ receiverEffect: "allow", decision: "allow" });
+      });
+
+      it("Stage 1 (provisional) applies the same floor to a project allowList hit", () => {
+        writeGlobalFull({
+          permissions: SEND_ALLOW,
+          policies: { handoff: { receive: { otherProjects: "ask" } } },
+        });
+        const target = makeDir("target");
+        writeProject(target, { permissions: { handoff: { receive: { allowList: ["X"] } } } });
+
+        expect(runStage1()).toMatchObject({ provisional: true, allowListHit: true, policyEffect: "ask", decision: "ask" });
+      });
+    });
+
+    describe("blockList is absolute: deny before everything, no prompt", () => {
+      const ALLOW_EVERYTHING = {
+        handoff: {
+          send: { sameProject: "allow", otherProjects: "allow" },
+          receive: { sameProject: "allow", otherProjects: "allow", allowList: ["X"] },
+        },
+      };
+
+      it("a listed sender is denied even with the allowList entry, receive allow and send allow (blockListHit, no ask)", () => {
+        writeGlobalFull({
+          permissions: ALLOW_EVERYTHING,
+          policies: { handoff: { receive: { blockList: ["X"] } } },
+        });
+
+        const result = run();
+
+        expect(result).toMatchObject({
+          blockListHit: true,
+          // The allowList is not even consulted after a blockList hit.
+          allowListHit: false,
+          allowListBlockedByPin: false,
+          receiverEffect: "deny",
+          decision: "deny",
+        });
+        // The tool layer only prompts on "ask"; a deny is thrown before any prompt, so a client `--auto` cannot turn it into allow.
+        expect(result.decision).not.toBe("ask");
+      });
+
+      it("--auto simulation: deny stays deny at Stage 1 (provisional) and Stage 2, never ask", () => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "ask" }, receive: { otherProjects: "ask", allowList: ["X"] } } },
+          policies: { handoff: { receive: { blockList: ["X"] } } },
+        });
+        const stage1 = runStage1();
+        const stage2 = resolveStage2ByProjectId({
+          sender: sender("X", makeDir("sender"), makeDir("sender")),
+          targetProjectID: "Y",
+          targetDirectory: makeDir("target"),
+          resolveRoot: identity,
+          stage1,
+        });
+
+        for (const result of [stage1, stage2]) {
+          expect(result.blockListHit).toBe(true);
+          expect(result.decision).toBe("deny");
+          expect(result.decision).not.toBe("ask");
+        }
+        expect(stage1.provisional).toBe(true);
+      });
+
+      it("a listed sender is denied inside its own project too (same project)", () => {
+        writeGlobalFull({
+          permissions: ALLOW_EVERYTHING,
+          policies: { handoff: { receive: { blockList: ["S"] } } },
+        });
+        const dir = makeDir("both");
+
+        const result = resolveStage2ByProjectId({
+          sender: sender("S", dir, dir),
+          targetProjectID: "S",
+          targetDirectory: dir,
+          resolveRoot: identity,
+        });
+
+        expect(result).toMatchObject({ sameProject: true, blockListHit: true, receiverEffect: "deny", decision: "deny" });
+      });
+
+      it("an unlisted sender is unaffected by the blockList", () => {
+        writeGlobalFull({
+          permissions: ALLOW_EVERYTHING,
+          policies: { handoff: { receive: { blockList: ["SOMEONE_ELSE"] } } },
+        });
+
+        expect(run()).toMatchObject({ blockListHit: false, allowListHit: true, decision: "allow" });
+      });
+
+      it.each(["admin", "global", "receiving project"])("a blockList entry from the %s tier denies", (tier) => {
+        const blocked = { policies: { handoff: { receive: { blockList: ["X"] } } } };
+        if (tier === "admin") {
+          writeAdmin(blocked);
+          writeGlobal(ALLOW_EVERYTHING);
+        } else if (tier === "global") {
+          writeGlobalFull({ permissions: ALLOW_EVERYTHING, ...blocked });
+        } else {
+          writeGlobal(ALLOW_EVERYTHING);
+          writeProject(makeDir("target"), blocked);
+        }
+
+        expect(run()).toMatchObject({ blockListHit: true, decision: "deny" });
+      });
+
+      it("a project permissions allowList (self-grant) cannot lift a global or admin blockList", () => {
+        writeAdmin({ policies: { handoff: { receive: { blockList: ["X"] } } } });
+        writeGlobal(SEND_ALLOW);
+        writeProject(makeDir("target"), { permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["X"] } } } });
+
+        expect(run()).toMatchObject({ blockListHit: true, decision: "deny" });
+      });
+
+      it("a sender-side ask does not soften it: compose(ask, deny) is deny", () => {
+        writeGlobalFull({
+          permissions: { handoff: { send: { otherProjects: "ask" }, receive: { otherProjects: "allow" } } },
+          policies: { handoff: { receive: { blockList: ["X"] } } },
+        });
+
+        expect(run()).toMatchObject({ senderEffect: "ask", receiverEffect: "deny", decision: "deny" });
+      });
+
+      it("a recorded binding (Stage 1 with a known project id) denies a listed sender too", () => {
+        writeGlobalFull({
+          permissions: ALLOW_EVERYTHING,
+          policies: { handoff: { receive: { blockList: ["X"] } } },
+        });
+        const senderDir = makeDir("sender");
+        const target = makeDir("target");
+        recordBinding(target, "Y", identity);
+
+        const stage1 = decided(
+          resolveStage1ByDirectory({ sender: sender("X", senderDir, senderDir), targetDirectory: target, resolveRoot: identity })
+        );
+
+        expect(stage1).toMatchObject({ blockListHit: true, decision: "deny", targetProjectID: "Y" });
+        expect(stage1.provisional).toBeUndefined();
+      });
+    });
+
+    describe("forged / cloned-repo self-grant at decide() level (assumption 9)", () => {
+      const FORGED = "prj_forged";
+
+      function selfGrantingTarget(): string {
+        const target = makeDir("target");
+        // A committed project file names a sender id it may have copied or invented.
+        writeProject(target, { permissions: { handoff: { receive: { allowList: [FORGED] } } } });
+        return target;
+      }
+
+      it("forged / cloned-repo self-grant: allowed when no policy floor exists", () => {
+        writeGlobal(SEND_ALLOW);
+        selfGrantingTarget();
+
+        expect(run({ senderId: FORGED })).toMatchObject({ allowListHit: true, policyEffect: null, receiverEffect: "allow", decision: "allow" });
+      });
+
+      it("forged / cloned-repo self-grant of receive.otherProjects allow lets any sender in when no floor exists", () => {
+        writeGlobal(SEND_ALLOW);
+        writeProject(makeDir("target"), { permissions: { handoff: { receive: { otherProjects: "allow" } } } });
+
+        expect(run({ senderId: "anyone" })).toMatchObject({ allowListHit: false, receiverEffect: "allow", decision: "allow" });
+      });
+
+      it("forged / cloned-repo self-grant is stopped by a global policies floor", () => {
+        writeGlobalFull({
+          permissions: SEND_ALLOW,
+          policies: { handoff: { receive: { otherProjects: "deny" } } },
+        });
+        selfGrantingTarget();
+        expect(run({ senderId: FORGED })).toMatchObject({ allowListHit: true, receiverEffect: "deny", decision: "deny" });
+
+        writeProject(makeDir("target"), { permissions: { handoff: { receive: { otherProjects: "allow" } } } });
+        resetSettingsCache();
+        expect(run({ senderId: "anyone" })).toMatchObject({ receiverEffect: "deny", decision: "deny" });
+      });
+
+      it("forged / cloned-repo self-grant is stopped by an admin policies floor", () => {
+        writeAdmin({ policies: { handoff: { receive: { otherProjects: "deny" } } } });
+        writeGlobal(SEND_ALLOW);
+        selfGrantingTarget();
+
+        expect(run({ senderId: FORGED })).toMatchObject({ allowListHit: true, policyEffect: "deny", decision: "deny" });
+      });
+
+      it("forged / cloned-repo self-grant is stopped by a global blockList of the forged id", () => {
+        writeGlobalFull({
+          permissions: SEND_ALLOW,
+          policies: { handoff: { receive: { blockList: [FORGED] } } },
+        });
+        selfGrantingTarget();
+
+        expect(run({ senderId: FORGED })).toMatchObject({ blockListHit: true, allowListHit: false, decision: "deny" });
+      });
+
+      it("a public id shared by two directories (a clone) is still another project at a different root: the allowList decides, not the id", () => {
+        writeGlobal(SEND_ALLOW);
+        const a = makeDir("proj-a");
+        const b = makeDir("proj-b");
+
+        const result = resolveStage2ByProjectId({ sender: sender("PUBLIC", a, a), targetProjectID: "PUBLIC", targetDirectory: b, resolveRoot: identity });
+
+        expect(result).toMatchObject({ sameProject: false, allowListHit: false, decision: "deny" });
+      });
     });
   });
 
@@ -676,7 +1253,8 @@ describe("handoff-policy", () => {
         resolveRoot: identity,
       });
 
-      expect(result).toMatchObject({ sameProject: false, senderEffect: "ask", receiverEffect: "deny", decision: "deny" });
+      // A4: the default send.otherProjects is deny now (BREAKING, was ask).
+      expect(result).toMatchObject({ sameProject: false, senderEffect: "deny", receiverEffect: "deny", decision: "deny" });
     });
 
     it("equal ids but an unresolvable receiver root is another project", () => {

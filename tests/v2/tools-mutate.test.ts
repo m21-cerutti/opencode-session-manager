@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetLogger, setLogSink, type LogEntry } from "../../src/runtime/logger";
 import { createPermissionStore, permissionsDirectory } from "../../src/runtime/permissions";
-import { loadSettings, resetSettingsCache } from "../../src/runtime/settings";
+import { loadSettings, resetSettingsCache, setAdminConfigDirForTests } from "../../src/runtime/settings";
 import { call, initGitRepo, makeSession, opencodeConfig, setupPlugin, type FakeOptions } from "./fake-context";
 
 /**
@@ -53,6 +53,8 @@ describe("V2 mutating and list tools", () => {
     process.env.HOME = home;
     process.env.USERPROFILE = home;
     storeSpy.removeHook = undefined;
+    // No admin tier unless a test injects one: the real %ProgramData%\opencode must never be read.
+    setAdminConfigDirForTests(null);
     resetSettingsCache();
   });
 
@@ -62,6 +64,8 @@ describe("V2 mutating and list tools", () => {
     process.env.HOME = homeBackup.HOME;
     process.env.USERPROFILE = homeBackup.USERPROFILE;
     storeSpy.removeHook = undefined;
+    // Restore the platform admin directory (the seam is module state).
+    setAdminConfigDirForTests(undefined);
     resetSettingsCache();
     resetLogger();
     rmSync(root, { recursive: true, force: true });
@@ -489,7 +493,8 @@ describe("V2 mutating and list tools", () => {
 
     it("reaches another project when enabled", async () => {
       // Default handoff.receive.otherProjects is deny (Epic K): trust the sender globally.
-      enableCrossProject("session_notify", { handoff: { receive: { allowList: ["prj_current"] } } });
+      // A4: the default send.otherProjects is deny now (was ask), so the sender cell is set to ask explicitly.
+      enableCrossProject("session_notify", { handoff: { send: { otherProjects: "ask" }, receive: { allowList: ["prj_current"] } } });
       // The target's directory must exist so its project root resolves.
       mkdirSync(join(root, "x"), { recursive: true });
       const fake = await setup();
@@ -651,11 +656,13 @@ describe("V2 mutating and list tools", () => {
         expect(fake.prompts).toHaveLength(0);
       });
 
-      it("the default ask bound is 300000 ms; a project file cannot raise a lowered global bound", async () => {
+      it("the default ask bound is 300000 ms; a project policies value cannot raise a lowered global bound", async () => {
         expect(loadSettings(root).handoff.askTimeoutMs).toBe(300000);
 
+        // A4: a project `policies` value only tightens (a project `permissions`
+        // value MAY raise it now, assumption 5; a global policies floor stops that).
         writeGlobalSettings({ handoff: { askTimeoutMs: 50 } });
-        writeProjectSettings({ handoff: { askTimeoutMs: 600000 } });
+        writeProjectSettings({ policies: { handoff: { askTimeoutMs: 600000 } } });
         resetSettingsCache();
         const fake = await setup({ assert: HANG });
 
@@ -678,7 +685,8 @@ describe("V2 mutating and list tools", () => {
       });
 
       it("a SENDER ask (other project, receiver allowList allow) proceeds after exactly one prompt", async () => {
-        enableCrossProject("session_notify", { handoff: { receive: { allowList: ["prj_current"] } } });
+        // A4: sender cell ask is explicit (the default send.otherProjects is deny now).
+        enableCrossProject("session_notify", { handoff: { send: { otherProjects: "ask" }, receive: { allowList: ["prj_current"] } } });
         const fake = await setup({ assert: async () => {} });
 
         const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
@@ -713,9 +721,13 @@ describe("V2 mutating and list tools", () => {
         expect(fake.prompts).toHaveLength(0);
       });
 
-      it("a project receive.otherProjects pin beats a global allowList hit: assert never called", async () => {
-        enableCrossProject("session_notify", { handoff: { receive: { allowList: ["prj_current"] } } });
-        writeProjectSettings({ handoff: { receive: { otherProjects: "ask" } } });
+      // A4: was "a project receive.otherProjects pin beats a global allowList
+      // hit" (it passed only because the old default sender cell asked). The
+      // pin is gone: the project `policies` floor always wins. send is allow
+      // here so the receiver floor alone decides.
+      it("a project policies receive.otherProjects deny floor beats a global allowList hit: assert never called", async () => {
+        enableCrossProject("session_notify", { handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["prj_current"] } } });
+        writeProjectSettings({ policies: { handoff: { receive: { otherProjects: "deny" } } } });
         const fake = await setup({ assert: async () => {} });
 
         const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
@@ -744,6 +756,167 @@ describe("V2 mutating and list tools", () => {
         const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: "x" });
 
         expect(ok).toBe(false);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+    });
+
+    // A4 (Epic A): the permissions / policies model at the tool level for
+    // session_notify. `assert: async () => {}` simulates a client `--auto`
+    // (every prompt is approved at once), so the only thing that can stop a
+    // call is a deny decided BEFORE the prompt.
+    describe("permissions / policies model at the tool level (A4)", () => {
+      const NOTIFY_OPEN = {
+        send: { sameProject: "allow", otherProjects: "allow" },
+        receive: { sameProject: "allow", otherProjects: "allow" },
+      };
+
+      function writeAdminRaw(content: string): void {
+        const dir = join(root, "admin");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "opencode.jsonc"), content, "utf8");
+        setAdminConfigDirForTests(dir);
+      }
+
+      it("blockList --auto simulation: a sender in the receiver's blockList is refused (other AND same project), assert is NEVER called, nothing is sent", async () => {
+        enableCrossProject("session_notify", {
+          permissions: { handoff: { ...NOTIFY_OPEN, receive: { ...NOTIFY_OPEN.receive, allowList: ["prj_current"] } } },
+          policies: { handoff: { receive: { blockList: ["prj_current"] } } },
+        });
+        const fake = await setup({ assert: async () => {} });
+
+        const other = await call(fake, "session_notify", { sessionId: "ses_other", text: SECRET_TEXT });
+        const same = await call(fake, "session_notify", { sessionId: "ses_target", text: SECRET_TEXT });
+
+        for (const result of [other, same]) {
+          expect(result.ok).toBe(false);
+          expect(result.body.error).toContain("the handoff policy denies it");
+          expect(result.body.error).not.toContain(SECRET_TEXT);
+        }
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+        const lines = await auditLines();
+        expect(lines.length).toBeGreaterThan(0);
+        for (const line of lines) {
+          // The store reader keeps the documented line fields (the list-hit flags are not part of what it returns).
+          expect(line).toMatchObject({ effect: "deny", receiverEffect: "deny" });
+        }
+      });
+
+      it("an admin blockList entry is refused the same way even when a project file allowList-lists the sender", async () => {
+        const adminDir = join(root, "admin");
+        mkdirSync(adminDir, { recursive: true });
+        writeFileSync(
+          join(adminDir, "opencode.jsonc"),
+          opencodeConfig({ policies: { handoff: { receive: { blockList: ["prj_current"] } } } }),
+          "utf8"
+        );
+        setAdminConfigDirForTests(adminDir);
+        enableCrossProject("session_notify", { permissions: { handoff: NOTIFY_OPEN } });
+        writeProjectSettings({ permissions: { handoff: { receive: { allowList: ["prj_current"] } } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("default send.otherProjects deny: a notify to another project is refused with no prompt (sender cell deny)", async () => {
+        // Only the reach and the receiver are open; the sender cell is the new default.
+        enableCrossProject("session_notify", { permissions: { handoff: { receive: { otherProjects: "allow" } } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("sender cell deny");
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("a global policies deny floor beats a project allowList containing the sender: refused, assert never called", async () => {
+        enableCrossProject("session_notify", {
+          permissions: { handoff: { send: { otherProjects: "allow" } } },
+          policies: { handoff: { receive: { otherProjects: "deny" } } },
+        });
+        writeProjectSettings({ permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["prj_current"] } } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("the handoff policy denies it");
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+        expect((await auditLines())[0]).toMatchObject({ effect: "deny", senderEffect: "allow", receiverEffect: "deny" });
+      });
+
+      it("a global policies ask floor + a project allowList hit goes through the PROMPT path (one assert), never a silent allow", async () => {
+        enableCrossProject("session_notify", {
+          permissions: { handoff: { send: { otherProjects: "allow" }, askTimeoutMs: 50 } },
+          policies: { handoff: { receive: { otherProjects: "ask" } } },
+        });
+        writeProjectSettings({ permissions: { handoff: { receive: { otherProjects: "allow", allowList: ["prj_current"] } } } });
+        // Unanswered prompt: the call must NOT be allowed on its own (never auto-allowed).
+        const hung = await setup({ assert: HANG });
+
+        const timedOut = await call(hung, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(timedOut.ok).toBe(false);
+        expect(hung.asserts).toHaveLength(1);
+        expect(hung.prompts).toHaveLength(0);
+
+        const approving = await setup({ assert: async () => {} });
+        const approved = await call(approving, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(approved.ok).toBe(true);
+        expect(approving.asserts).toHaveLength(1);
+        expect(approving.prompts).toHaveLength(1);
+      });
+
+      it("a project allowList hit with no policy: not denied, only the mandatory notify prompt (one assert), then sent", async () => {
+        enableCrossProject("session_notify", { permissions: { handoff: { send: { otherProjects: "allow" } } } });
+        writeProjectSettings({ permissions: { handoff: { receive: { allowList: ["prj_current"] } } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.asserts[0]).toMatchObject({ action: "session_notify" });
+        expect(fake.prompts).toHaveLength(1);
+        expect((await auditLines()).every((line) => line.effect !== "deny")).toBe(true);
+      });
+
+      it("the refusal text uses the new model wording (permissions, policies, blockList) and never contains the notify text", async () => {
+        enableCrossProject("session_notify", { permissions: { handoff: { send: { otherProjects: "allow" } } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_other", text: SECRET_TEXT });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain('Grants come from "permissions" (handoff.send / handoff.receive, receive.allowList)');
+        expect(body.error).toContain('bounded by "policies" from any tier');
+        expect(body.error).toContain("a receive.blockList entry always denies");
+        expect(body.error).not.toContain(SECRET_TEXT);
+        expect(body.error).not.toContain("Full prompt that was NOT sent");
+        await auditLines(); // flush the queued audit line before reading the file
+        expect(auditFileText()).not.toContain(SECRET_TEXT);
+        expect(pluginLog()).not.toContain(SECRET_TEXT);
+      });
+
+      it("a broken ADMIN file fails closed at the tool level: even fully open global cells cannot send", async () => {
+        writeAdminRaw(`{ "plugins": [{ "package": "opencode-session-manager", "options": { "policies": ]]] }] }`);
+        enableCrossProject("session_notify", { permissions: { handoff: NOTIFY_OPEN } });
+        const fake = await setup({ assert: async () => {} });
+
+        const other = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+        const same = await call(fake, "session_notify", { sessionId: "ses_target", text: "x" });
+
+        expect(other.ok).toBe(false);
+        expect(same.ok).toBe(false);
         expect(fake.asserts).toHaveLength(0);
         expect(fake.prompts).toHaveLength(0);
       });
@@ -917,7 +1090,8 @@ describe("V2 mutating and list tools", () => {
         }
       });
 
-      it("a receiver-side deny line carries both effects (default send ask, receive deny)", async () => {
+      // A4: the default send.otherProjects is deny now (BREAKING, was ask).
+      it("a receiver-side deny line carries both effects (default send deny, receive deny)", async () => {
         enableCrossProject("session_notify");
         const fake = await setup({ assert: async () => {} });
         await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
@@ -925,7 +1099,7 @@ describe("V2 mutating and list tools", () => {
         const lines = await auditLines();
 
         expect(lines).toHaveLength(1);
-        expect(lines[0]).toMatchObject({ effect: "deny", senderEffect: "ask", receiverEffect: "deny" });
+        expect(lines[0]).toMatchObject({ effect: "deny", senderEffect: "deny", receiverEffect: "deny" });
       });
 
       describe("a non-git target session", () => {
