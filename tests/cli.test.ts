@@ -112,7 +112,10 @@ describe('CLI (Bun runtime)', () => {
       // src/runtime/handoff-policy.ts (pre-flight, root rule, resolver) into
       // the bundle plus the bounded-ask / audit wiring in index.ts; measured
       // 290561 bytes. ~4.4KB headroom, same purpose as before.
-      expect(stats.size).toBeLessThan(295000);
+      // Raised 295KB -> 302KB (Epic L, Phase L2): the non-git directory
+      // fallback root (explainProjectRoot) and handoff.nonGitTargets took
+      // the bundle to 296838 bytes. ~5KB headroom, same purpose as before.
+      expect(stats.size).toBeLessThan(302000);
     });
   });
 

@@ -24,6 +24,30 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+/**
+ * Pass-through wrapper of `fs.statSync` so one cache test can make `stat`
+ * fail for chosen paths (the settings cache fingerprint stats the tier files).
+ * `statFailure` is `null` (real behaviour) except inside that test.
+ */
+const fsHook = vi.hoisted(() => ({
+  statFailure: null as null | ((path: string) => NodeJS.ErrnoException | null),
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    statSync: ((path: Parameters<typeof actual.statSync>[0], options?: Parameters<typeof actual.statSync>[1]) => {
+      const failure = fsHook.statFailure?.(String(path)) ?? null;
+      if (failure !== null) {
+        throw failure;
+      }
+      return actual.statSync(path, options as never);
+    }) as typeof actual.statSync,
+  };
+});
+
+import { CAN_CREATE_JUNCTION } from "../link-support";
 import { configureLogger, resetLogger, type LogEntry, type LogSink } from "../../src/runtime/logger";
 import {
   assertNoLinksBelow,
@@ -65,6 +89,7 @@ const DEFAULT_SETTINGS: SessionManagerSettings = {
     send: { sameProject: "allow", otherProjects: "ask" },
     receive: { sameProject: "allow", otherProjects: "deny", allowList: [] },
     askTimeoutMs: 300000,
+    nonGitTargets: "deny",
   },
 };
 
@@ -157,6 +182,7 @@ describe("settings", () => {
       process.env.SESSION_MANAGER_LOG_LEVEL = envLevelBackup;
     }
 
+    fsHook.statFailure = null;
     resetSettingsCache();
     resetLogger();
     vi.restoreAllMocks();
@@ -944,6 +970,7 @@ describe("settings", () => {
         send: { sameProject: "allow", otherProjects: "ask" },
         receive: { sameProject: "allow", otherProjects: "deny", allowList: [] },
         askTimeoutMs: 300000,
+        nonGitTargets: "deny",
       });
       expect(getHandoffProvenance(settings)).toEqual({
         receivePinned: { sameProject: null, otherProjects: null },
@@ -974,6 +1001,7 @@ describe("settings", () => {
           send: { sameProject: "ask", otherProjects: "allow" },
           receive: { sameProject: "ask", otherProjects: "ask", allowList: ["prj_a", "prj_b"] },
           askTimeoutMs: 900000,
+          nonGitTargets: "deny",
         });
         expect(warnings).toHaveLength(0);
       });
@@ -1389,6 +1417,7 @@ describe("settings", () => {
           askTimeoutMs: 999999,
           send: { sameProject: "allow", otherProjects: "allow" },
           receive: { sameProject: "allow", otherProjects: "allow", allowList: ["prj_x"] },
+          nonGitTargets: "deny",
         });
         expect(isCrossProjectAllowed("session_handoff", settings)).toBe(true);
       });
@@ -1478,6 +1507,184 @@ describe("settings", () => {
       });
     });
 
+    describe("handoff.nonGitTargets (Epic L)", () => {
+      const nonGit = (settings: SessionManagerSettings) => settings.handoff.nonGitTargets;
+      const nonGitConfig = (value: unknown) => `{ "handoff": { "nonGitTargets": ${JSON.stringify(value)} } }`;
+
+      it("defaults to deny, with no ignored grant, no pin and no warning", () => {
+        const settings = loadSettings(makeProjectDir());
+
+        expect(nonGit(settings)).toBe("deny");
+        expect(getHandoffProvenance(settings)).toEqual({
+          receivePinned: { sameProject: null, otherProjects: null },
+          ignoredGrants: [],
+        });
+        expect(warnings).toHaveLength(0);
+      });
+
+      it.each(["allow", "ask", "deny"] as const)("a global %s is applied without a warning", (value) => {
+        writeGlobalConfig(nonGitConfig(value));
+
+        const settings = loadSettings(makeProjectDir());
+
+        expect(nonGit(settings)).toBe(value);
+        expect(getHandoffProvenance(settings).ignoredGrants).toEqual([]);
+        expect(warnings).toHaveLength(0);
+      });
+
+      it("a global nonGitTargets leaves every other handoff cell at its default", () => {
+        writeGlobalConfig(nonGitConfig("allow"));
+
+        expect(loadSettings(makeProjectDir()).handoff).toEqual({ ...DEFAULT_SETTINGS.handoff, nonGitTargets: "allow" });
+      });
+
+      it.each(["allow", "ask"] as const)(
+        "a looser project %s over the default deny is ignored, recorded and warned",
+        (value) => {
+          const projectDir = makeProjectDir(nonGitConfig(value));
+
+          const settings = loadSettings(projectDir);
+
+          expect(nonGit(settings)).toBe("deny");
+          expect(getHandoffProvenance(settings).ignoredGrants).toEqual([
+            {
+              key: "handoff.nonGitTargets",
+              path: dotOpencodeFile(projectDir),
+              value,
+              effective: "deny",
+              effectiveFrom: "default",
+            },
+          ]);
+          expect(warningEntry("Ignoring handoff.nonGitTargets in a project opencode config").extra).toMatchObject({
+            key: "handoff.nonGitTargets",
+            path: dotOpencodeFile(projectDir),
+            value,
+            effective: "deny",
+            effectiveFrom: "default",
+          });
+        }
+      );
+
+      it("a looser project value over a global ask names both files in the warning", () => {
+        writeGlobalConfig(nonGitConfig("ask"));
+        const projectDir = makeProjectDir(nonGitConfig("allow"));
+
+        const settings = loadSettings(projectDir);
+
+        expect(nonGit(settings)).toBe("ask");
+        expect(warningEntry("Ignoring handoff.nonGitTargets").extra).toMatchObject({
+          path: dotOpencodeFile(projectDir),
+          global: globalFile(),
+          effective: "ask",
+          effectiveFrom: globalFile(),
+        });
+      });
+
+      it.each([
+        ["allow", "ask", "ask"],
+        ["allow", "deny", "deny"],
+        ["ask", "deny", "deny"],
+        ["ask", "ask", "ask"],
+        ["deny", "deny", "deny"],
+      ] as const)("global %s + project %s gives %s (project may tighten, never an ignored grant)", (global, project, expected) => {
+        writeGlobalConfig(nonGitConfig(global));
+        const projectDir = makeProjectDir(nonGitConfig(project));
+
+        const settings = loadSettings(projectDir);
+
+        expect(nonGit(settings)).toBe(expected);
+        expect(getHandoffProvenance(settings).ignoredGrants).toEqual([]);
+        expect(warnings).toHaveLength(0);
+      });
+
+      it("the project value never becomes a project pin on a receive cell", () => {
+        const settings = loadSettings(makeProjectDir(nonGitConfig("deny")));
+
+        expect(getHandoffProvenance(settings).receivePinned).toEqual({ sameProject: null, otherProjects: null });
+      });
+
+      it("a later project file cannot loosen what an earlier one tightened", () => {
+        writeGlobalConfig(nonGitConfig("allow"));
+        const projectDir = makeProjectDir(nonGitConfig("ask"));
+        writeRaw(projectDir, "opencode.jsonc", pluginConfig(nonGitConfig("deny")));
+        // Weakest first: the direct file (deny), then .opencode (ask, now looser than deny).
+
+        const settings = loadSettings(projectDir);
+
+        expect(nonGit(settings)).toBe("deny");
+        expect(getHandoffProvenance(settings).ignoredGrants.map((grant) => grant.key)).toEqual(["handoff.nonGitTargets"]);
+      });
+
+      // One-element cases: a bare array case would be spread into several arguments.
+      it.each([["maybe"], [5], [null], [true], [["allow"]]])("an invalid GLOBAL value %j fails closed to deny, with a warning", (value) => {
+        writeGlobalConfig(nonGitConfig(value));
+
+        const settings = loadSettings(makeProjectDir());
+
+        expect(nonGit(settings)).toBe("deny");
+        expect(warned("Invalid handoff.nonGitTargets in the global opencode config")).toBe(true);
+      });
+
+      it("an invalid GLOBAL value is not loosened by a project 'allow' (ignored grant, effective from the global file)", () => {
+        writeGlobalConfig(nonGitConfig("maybe"));
+        const projectDir = makeProjectDir(nonGitConfig("allow"));
+
+        const settings = loadSettings(projectDir);
+
+        expect(nonGit(settings)).toBe("deny");
+        expect(getHandoffProvenance(settings).ignoredGrants).toMatchObject([
+          { key: "handoff.nonGitTargets", value: "allow", effective: "deny", effectiveFrom: globalFile() },
+        ]);
+      });
+
+      it.each([["maybe"], [5], [null]])("an invalid PROJECT value %j is ignored with a warning and the global value stays", (value) => {
+        writeGlobalConfig(nonGitConfig("ask"));
+        const projectDir = makeProjectDir(nonGitConfig(value));
+
+        const settings = loadSettings(projectDir);
+
+        expect(nonGit(settings)).toBe("ask");
+        expect(getHandoffProvenance(settings).ignoredGrants).toEqual([]);
+        expect(warned("Ignoring handoff.nonGitTargets in a project opencode config: not one of allow, ask, deny")).toBe(true);
+      });
+
+      it("is a known handoff key (no unknown-key warning from either tier); a typo is still warned", () => {
+        writeGlobalConfig(nonGitConfig("ask"));
+        const projectDir = makeProjectDir(nonGitConfig("deny"));
+        loadSettings(projectDir);
+        expect(warned("unknown")).toBe(false);
+
+        warnings.length = 0;
+        const typoDir = makeProjectDir(`{ "handoff": { "nonGitTarget": "deny" } }`);
+        loadSettings(typoDir);
+        expect(warningEntry("Ignoring unknown handoff config keys").extra).toMatchObject({ keys: "nonGitTarget" });
+      });
+
+      it("a global handoff block that is not an object leaves nonGitTargets at the default deny", () => {
+        writeGlobalConfig(`{ "handoff": 7 }`);
+
+        expect(nonGit(loadSettings(makeProjectDir()))).toBe("deny");
+      });
+
+      it("a syntactically broken global file leaves nonGitTargets at the default deny", () => {
+        writeGlobalConfig(`{ "handoff": { "nonGitTargets": "allow" `);
+
+        expect(nonGit(loadSettings(makeProjectDir()))).toBe("deny");
+      });
+
+      it("loadGlobalHandoffSettings reports the global value only (no project files), deny when invalid", () => {
+        writeGlobalConfig(nonGitConfig("ask"));
+        makeProjectDir(nonGitConfig("deny"));
+        expect(loadGlobalHandoffSettings().nonGitTargets).toBe("ask");
+
+        writeGlobalConfig(nonGitConfig("nope"));
+        expect(loadGlobalHandoffSettings().nonGitTargets).toBe("deny");
+
+        writeGlobalConfig(nonGitConfig("allow"));
+        expect(loadGlobalHandoffSettings().nonGitTargets).toBe("allow");
+      });
+    });
+
     describe("lexical gate and link scan", () => {
       it("isSafeLocalAbsolutePath rejects UNC, device, NT-namespace, relative, NUL and dash paths", () => {
         for (const value of ["\\\\h\\s", "//h/s", "\\\\?\\C:\\x", "\\\\.\\x", "\\??\\C:\\x", "/??/x", "rel", "", "C:\\a\0b", "-C:\\x"]) {
@@ -1494,17 +1701,12 @@ describe("settings", () => {
         expect(pathLinksAreLocal("\\\\host\\share\\x")).toBe(false);
       });
 
-      it("pathLinksAreLocal rejects a dangling junction and accepts a junction to a local directory", () => {
+      it.skipIf(!CAN_CREATE_JUNCTION)("pathLinksAreLocal rejects a dangling junction and accepts a junction to a local directory", () => {
         const dir = makeTempDir("session-manager-links-");
         const real = join(dir, "real");
         mkdirSync(real);
-        try {
-          symlinkSync(real, join(dir, "good"), "junction");
-          symlinkSync(join(dir, "gone"), join(dir, "dangling"), "junction");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "EPERM") return;
-          throw error;
-        }
+        symlinkSync(real, join(dir, "good"), "junction");
+        symlinkSync(join(dir, "gone"), join(dir, "dangling"), "junction");
 
         expect(pathLinksAreLocal(join(dir, "good"))).toBe(true);
         expect(pathLinksAreLocal(join(dir, "dangling"))).toBe(false);
@@ -1756,15 +1958,10 @@ describe("settings", () => {
 
     // The load-time gate is lexical only (no I/O); a path through a
     // junction is refused at write time by assertNoLinksBelow.
-    it("keeps a lexically-inside project path through a junction, and the write-time guard refuses it", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("keeps a lexically-inside project path through a junction, and the write-time guard refuses it", () => {
       const outside = makeTempDir("session-manager-link-target-");
       const projectDir = makeProjectDir();
-      try {
-        symlinkSync(outside, join(projectDir, "link"), "junction");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EPERM") return; // no link privilege: skip
-        throw error;
-      }
+      symlinkSync(outside, join(projectDir, "link"), "junction");
       writeProjectConfig(projectDir, `{ "export": { "directory": "link/exports" } }`);
 
       const settings = loadSettings(projectDir);
@@ -1991,21 +2188,16 @@ describe("settings", () => {
     );
 
     // QA B2 re-check Minor 3: a junction to a missing target must not pass.
-    it("rejects a path through a dangling junction", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("rejects a path through a dangling junction", () => {
       const parent = makeTempDir("session-manager-within-");
       const missing = join(makeTempDir("session-manager-link-target-"), "missing");
-      try {
-        symlinkSync(missing, join(parent, "dangling"), "junction");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EPERM") return; // no link privilege: skip
-        throw error;
-      }
+      symlinkSync(missing, join(parent, "dangling"), "junction");
 
       expect(isWithinDirectory(join(parent, "dangling", "x.log"), parent, false)).toBe(false);
       expect(isWithinDirectory(join(parent, "dangling"), parent, false)).toBe(false);
     });
 
-    it("accepts a path through a junction that stays inside the parent", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("accepts a path through a junction that stays inside the parent", () => {
       const parent = makeTempDir("session-manager-within-");
       mkdirSync(join(parent, "real"));
       symlinkSync(join(parent, "real"), join(parent, "link"), "junction");
@@ -2028,7 +2220,7 @@ describe("settings", () => {
       expect(isWithinDirectory(parent, parent, false)).toBe(false);
     });
 
-    it("rejects a path that leaves the parent through a junction", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("rejects a path that leaves the parent through a junction", () => {
       const outside = makeTempDir("session-manager-link-target-");
       const parent = makeTempDir("session-manager-within-");
       symlinkSync(outside, join(parent, "link"), "junction");
@@ -2059,15 +2251,10 @@ describe("settings", () => {
       expect(isWithinProjectSubdirectory(join(project, ".opencode-sibling", "x.log"), project, ".opencode")).toBe(false);
     });
 
-    it("distrusts .opencode when it is a junction outside the project, even for a path right below it", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("distrusts .opencode when it is a junction outside the project, even for a path right below it", () => {
       const outside = makeTempDir("session-manager-link-target-");
       const project = makeTempDir("session-manager-project-");
-      try {
-        symlinkSync(outside, join(project, ".opencode"), "junction");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EPERM") return; // no link privilege: skip
-        throw error;
-      }
+      symlinkSync(outside, join(project, ".opencode"), "junction");
 
       expect(isProjectSubdirectoryTrusted(project, ".opencode")).toBe(false);
       expect(isWithinProjectSubdirectory(join(project, ".opencode", "AGENTS.md"), project, ".opencode")).toBe(false);
@@ -2075,15 +2262,10 @@ describe("settings", () => {
       expect(isWithinDirectory(join(project, ".opencode", "AGENTS.md"), join(project, ".opencode"), false)).toBe(true);
     });
 
-    it("still trusts .opencode when it is a junction that stays inside the project", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("still trusts .opencode when it is a junction that stays inside the project", () => {
       const project = makeTempDir("session-manager-project-");
       mkdirSync(join(project, "real"));
-      try {
-        symlinkSync(join(project, "real"), join(project, ".opencode"), "junction");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EPERM") return; // no link privilege: skip
-        throw error;
-      }
+      symlinkSync(join(project, "real"), join(project, ".opencode"), "junction");
 
       expect(isProjectSubdirectoryTrusted(project, ".opencode")).toBe(true);
       expect(isWithinProjectSubdirectory(join(project, ".opencode", "x.log"), project, ".opencode")).toBe(true);
@@ -2091,17 +2273,18 @@ describe("settings", () => {
   });
 
   describe("cache", () => {
-    it("does not re-read the config file for the same directory", () => {
+    it("serves the cached instance while the config files are unchanged, and rebuilds when one changes", () => {
       const projectDir = makeProjectDir(`{ "export": { "directory": "first" } }`);
 
       const first = loadSettings(projectDir);
       expect(first.export.directory).toBe("first");
+      expect(loadSettings(projectDir)).toBe(first); // same cached instance (files unchanged)
 
       writeProjectConfig(projectDir, `{ "export": { "directory": "second" } }`);
 
       const second = loadSettings(projectDir);
-      expect(second.export.directory).toBe("first");
-      expect(second).toBe(first); // same cached instance
+      expect(second.export.directory).toBe("second");
+      expect(second).not.toBe(first);
     });
 
     it("re-reads after resetSettingsCache()", () => {
@@ -2121,6 +2304,224 @@ describe("settings", () => {
       expect(loadSettings(projectA).export.directory).toBe("a-exports");
       expect(loadSettings(projectB).export.directory).toBe("b-exports");
       expect(loadSettings(projectA).export.directory).toBe("a-exports");
+    });
+
+    // ----------------------------------------------------------------------
+    // Epic L: tier fingerprint (existence, mtimeMs, size of the 3 tier dirs,
+    // each with .jsonc and .json). No resetSettingsCache() in these tests.
+    // Each rewrite below changes the file SIZE ("ask" 3, "deny" 4, "allow" 5
+    // characters), so detection never depends on the mtime granularity.
+    // ----------------------------------------------------------------------
+    describe("tier fingerprint invalidation (Epic L)", () => {
+      const nonGitConfig = (value: string) => `{ "handoff": { "nonGitTargets": ${JSON.stringify(value)} } }`;
+      const nonGit = (directory: string) => loadSettings(directory).handoff.nonGitTargets;
+      const globalJsonc = () => join(globalConfigDir(), "opencode.jsonc");
+
+      it("returns the SAME object while no tier file changed (no files, then with files)", () => {
+        const projectDir = makeProjectDir();
+        const defaults = loadSettings(projectDir);
+        expect(loadSettings(projectDir)).toBe(defaults);
+
+        writeGlobalConfig(nonGitConfig("ask"));
+        writeProjectConfig(projectDir, nonGitConfig("deny"));
+        const configured = loadSettings(projectDir);
+        expect(configured).not.toBe(defaults);
+        expect(loadSettings(projectDir)).toBe(configured);
+        expect(loadSettings(projectDir)).toBe(configured);
+      });
+
+      it("rewriting the GLOBAL file changes the next result without resetSettingsCache", () => {
+        const projectDir = makeProjectDir();
+        writeGlobalConfig(nonGitConfig("ask"));
+        const first = loadSettings(projectDir);
+        expect(first.handoff.nonGitTargets).toBe("ask");
+
+        writeGlobalConfig(nonGitConfig("allow"));
+
+        const second = loadSettings(projectDir);
+        expect(second.handoff.nonGitTargets).toBe("allow");
+        expect(second).not.toBe(first);
+        expect(loadSettings(projectDir)).toBe(second);
+      });
+
+      it("a GLOBAL change invalidates every cached directory", () => {
+        const projectA = makeProjectDir();
+        const projectB = makeProjectDir();
+        writeGlobalConfig(nonGitConfig("ask"));
+        expect(nonGit(projectA)).toBe("ask");
+        expect(nonGit(projectB)).toBe("ask");
+
+        writeGlobalConfig(nonGitConfig("allow"));
+
+        expect(nonGit(projectA)).toBe("allow");
+        expect(nonGit(projectB)).toBe("allow");
+      });
+
+      it("a global file appearing after a defaults-only load is picked up", () => {
+        const projectDir = makeProjectDir();
+        expect(nonGit(projectDir)).toBe("deny");
+
+        writeGlobalConfig(nonGitConfig("ask"));
+
+        expect(nonGit(projectDir)).toBe("ask");
+      });
+
+      it("a .jsonc appearing over an existing .json flips the file that is read (global tier)", () => {
+        const projectDir = makeProjectDir();
+        writeRaw(globalConfigDir(), "opencode.json", pluginConfig(nonGitConfig("ask")));
+        expect(nonGit(projectDir)).toBe("ask");
+
+        writeRaw(globalConfigDir(), "opencode.jsonc", pluginConfig(nonGitConfig("allow")));
+
+        // .jsonc wins over .json in the same directory.
+        expect(nonGit(projectDir)).toBe("allow");
+      });
+
+      it("a .jsonc appearing over an existing .json flips the file that is read (project .opencode tier)", () => {
+        writeGlobalConfig(nonGitConfig("allow"));
+        const projectDir = makeProjectDir();
+        writeRaw(join(projectDir, ".opencode"), "opencode.json", pluginConfig(nonGitConfig("ask")));
+        expect(nonGit(projectDir)).toBe("ask");
+
+        writeRaw(join(projectDir, ".opencode"), "opencode.jsonc", pluginConfig(nonGitConfig("deny")));
+
+        expect(nonGit(projectDir)).toBe("deny");
+      });
+
+      it("removing the .jsonc falls back to the .json; removing both falls back to the defaults", () => {
+        const projectDir = makeProjectDir();
+        writeRaw(globalConfigDir(), "opencode.json", pluginConfig(nonGitConfig("ask")));
+        writeRaw(globalConfigDir(), "opencode.jsonc", pluginConfig(nonGitConfig("allow")));
+        expect(nonGit(projectDir)).toBe("allow");
+
+        rmSync(globalJsonc());
+        expect(nonGit(projectDir)).toBe("ask");
+
+        rmSync(join(globalConfigDir(), "opencode.json"));
+        expect(nonGit(projectDir)).toBe("deny");
+      });
+
+      it("removing a global grant is seen at once: the value falls back to deny", () => {
+        const projectDir = makeProjectDir();
+        writeGlobalConfig(nonGitConfig("allow"));
+        expect(nonGit(projectDir)).toBe("allow");
+
+        rmSync(globalJsonc());
+
+        expect(nonGit(projectDir)).toBe("deny");
+      });
+
+      it("a change in the project .opencode file is seen without a reset", () => {
+        writeGlobalConfig(nonGitConfig("allow"));
+        const projectDir = makeProjectDir(nonGitConfig("ask"));
+        const first = loadSettings(projectDir);
+        expect(first.handoff.nonGitTargets).toBe("ask");
+
+        writeProjectConfig(projectDir, nonGitConfig("deny"));
+
+        const second = loadSettings(projectDir);
+        expect(second.handoff.nonGitTargets).toBe("deny");
+        expect(second).not.toBe(first);
+      });
+
+      it("a change in the direct project opencode.jsonc, and its removal, are seen without a reset", () => {
+        writeGlobalConfig(nonGitConfig("allow"));
+        const projectDir = makeProjectDir();
+        expect(nonGit(projectDir)).toBe("allow");
+
+        writeRaw(projectDir, "opencode.jsonc", pluginConfig(nonGitConfig("ask")));
+        expect(nonGit(projectDir)).toBe("ask");
+
+        rmSync(join(projectDir, "opencode.jsonc"));
+        expect(nonGit(projectDir)).toBe("allow");
+      });
+
+      it("an unrelated project directory is not invalidated by another project's file change", () => {
+        writeGlobalConfig(nonGitConfig("allow"));
+        const projectA = makeProjectDir(nonGitConfig("ask"));
+        const projectB = makeProjectDir();
+        const bBefore = loadSettings(projectB);
+        loadSettings(projectA);
+
+        writeProjectConfig(projectA, nonGitConfig("deny"));
+
+        expect(nonGit(projectA)).toBe("deny");
+        expect(loadSettings(projectB)).toBe(bBefore);
+      });
+
+      it("a rebuilt result carries fresh handoff provenance (ignored grants follow the files)", () => {
+        const projectDir = makeProjectDir(nonGitConfig("allow"));
+        expect(getHandoffProvenance(loadSettings(projectDir)).ignoredGrants).toHaveLength(1);
+
+        writeProjectConfig(projectDir, nonGitConfig("deny"));
+
+        expect(getHandoffProvenance(loadSettings(projectDir)).ignoredGrants).toEqual([]);
+      });
+
+      describe("stat errors", () => {
+        const eacces = () => Object.assign(new Error("EACCES: permission denied, stat"), { code: "EACCES" }) as NodeJS.ErrnoException;
+        const onlyPath = (target: string, error: () => NodeJS.ErrnoException) => (path: string) =>
+          path.toLowerCase() === target.toLowerCase() ? error() : null;
+
+        it("a stat error other than 'missing' disables the cache: always rebuilt, a content change is seen at once, the cache returns when stat works", () => {
+          writeGlobalConfig(nonGitConfig("ask"));
+          const projectDir = makeProjectDir();
+          const first = loadSettings(projectDir);
+          expect(loadSettings(projectDir)).toBe(first);
+
+          fsHook.statFailure = onlyPath(globalJsonc(), eacces);
+
+          const second = loadSettings(projectDir);
+          expect(second).not.toBe(first);
+          expect(second.handoff.nonGitTargets).toBe("ask");
+          // Never served from the cache while stat fails.
+          const third = loadSettings(projectDir);
+          expect(third).not.toBe(second);
+
+          writeGlobalConfig(nonGitConfig("allow"));
+          expect(loadSettings(projectDir).handoff.nonGitTargets).toBe("allow");
+
+          fsHook.statFailure = null;
+          const fourth = loadSettings(projectDir);
+          expect(fourth.handoff.nonGitTargets).toBe("allow");
+          expect(loadSettings(projectDir)).toBe(fourth);
+        });
+
+        it("fails closed: a stat error on the global tier never keeps serving an older, looser policy", () => {
+          const projectDir = makeProjectDir();
+          writeGlobalConfig(nonGitConfig("allow"));
+          expect(nonGit(projectDir)).toBe("allow");
+
+          fsHook.statFailure = onlyPath(globalJsonc(), eacces);
+          // Tightened while stat is broken: the very next call must see deny.
+          writeGlobalConfig(nonGitConfig("deny"));
+
+          expect(nonGit(projectDir)).toBe("deny");
+        });
+
+        it("a stat error on a project tier file disables the cache too", () => {
+          const projectDir = makeProjectDir(nonGitConfig("deny"));
+          const first = loadSettings(projectDir);
+          expect(loadSettings(projectDir)).toBe(first);
+
+          fsHook.statFailure = onlyPath(join(projectDir, ".opencode", "opencode.jsonc"), eacces);
+
+          expect(loadSettings(projectDir)).not.toBe(first);
+        });
+
+        it.each(["ENOENT", "ENOTDIR"])("a %s stat error counts as 'absent', not as an error (the cache stays)", (code) => {
+          writeGlobalConfig(nonGitConfig("ask"));
+          const projectDir = makeProjectDir();
+          const first = loadSettings(projectDir);
+
+          // The direct project file does not exist, so absent -> absent: same fingerprint.
+          fsHook.statFailure = onlyPath(join(projectDir, "opencode.jsonc"), () =>
+            Object.assign(new Error(`${code}: no such file or directory, stat`), { code }) as NodeJS.ErrnoException
+          );
+
+          expect(loadSettings(projectDir)).toBe(first);
+        });
+      });
     });
   });
 });

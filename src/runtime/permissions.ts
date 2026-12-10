@@ -99,6 +99,10 @@ export interface StoreLine {
   senderProjectID?: string;
   /** `handoff` / `notify`: the receiver's project id, when known. */
   receiverProjectID?: string;
+  /** `handoff` / `notify`: the sender cell of the policy (`allow`, `ask` or `deny`). */
+  senderEffect?: string;
+  /** `handoff` / `notify`: the receiver cell of the policy after the pin / allowList step. */
+  receiverEffect?: string;
   /** `handoff`: policy stage (1 before `session.create`, 2 after). */
   stage?: number;
   /** `handoff` / `notify`: ask outcome (`approved`, `rejected`, `timeout`, `unavailable`, `error`, `uncovered`). */
@@ -361,6 +365,8 @@ const STRING_FIELDS = [
   "targetSessionID",
   "senderProjectID",
   "receiverProjectID",
+  "senderEffect",
+  "receiverEffect",
   "outcome",
   "reason",
   "promptDigest",

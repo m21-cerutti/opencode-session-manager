@@ -73,11 +73,21 @@
  *   add trusted senders).
  * - `handoff.askTimeoutMs` (positive integer ms, default 300000): global
  *   sets it, a project may only lower it.
+ * - `handoff.nonGitTargets` (allow|ask|deny, default deny): the extra
+ *   receiver cell for ANOTHER project whose root is a non-git directory
+ *   fallback root (handoff-policy.ts). Same ladder as a send cell: grants
+ *   only from the GLOBAL file, a project value applies only when as strict
+ *   or stricter (a looser one is an ignored grant, warned with both paths),
+ *   an invalid global value fails closed to deny, an invalid project value
+ *   is ignored. Never a project pin.
  *   Known limitation: project ids can be forged or shared (a clone keeps the
  *   id), so only a GLOBAL `receive.otherProjects: "deny"` with the sender
  *   absent from the global allowList is a hard boundary; project-tier
- *   receive rules are defence in depth. Settings are cached per directory for
- *   the process lifetime (`resetSettingsCache` for tests).
+ *   receive rules are defence in depth. Settings are cached per directory and
+ *   rebuilt when a tier file's existence, mtimeMs or size changes (one stat
+ *   per candidate file per call; `resetSettingsCache` for tests). NOT every
+ *   change is detected: a rewrite that preserves both mtimeMs and size
+ *   keeps the cached policy until the process restarts.
  *
  * The home directory is resolved at call time (not at module load) so tests
  * can redirect the global lookup by overriding HOME/USERPROFILE before calling
@@ -105,7 +115,7 @@
  * option still override the file level, unchanged).
  */
 
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -214,6 +224,12 @@ export const DEFAULT_HANDOFF_RECEIVE: Readonly<{
 /** How long an `ask` prompt may wait before it counts as a denial. */
 export const DEFAULT_HANDOFF_ASK_TIMEOUT_MS = 300_000;
 
+/**
+ * `handoff.nonGitTargets` default: another project whose root is a non-git
+ * directory fallback root (handoff-policy.ts) is denied.
+ */
+export const DEFAULT_HANDOFF_NON_GIT_TARGETS: HandoffEffect = "deny";
+
 const handoffSendObjectSchema = z.object({
   sameProject: handoffEffectSchema.default(DEFAULT_HANDOFF_SEND.sameProject),
   otherProjects: handoffEffectSchema.default(DEFAULT_HANDOFF_SEND.otherProjects),
@@ -243,6 +259,7 @@ const handoffObjectSchema = z.object({
   send: handoffSendObjectSchema.default(defaultHandoffSend),
   receive: handoffReceiveObjectSchema.default(defaultHandoffReceive),
   askTimeoutMs: z.number().int().positive().default(DEFAULT_HANDOFF_ASK_TIMEOUT_MS),
+  nonGitTargets: handoffEffectSchema.default(DEFAULT_HANDOFF_NON_GIT_TARGETS),
 });
 
 const sessionManagerSettingsSchema = z.object({
@@ -256,6 +273,7 @@ const sessionManagerSettingsSchema = z.object({
     send: defaultHandoffSend(),
     receive: defaultHandoffReceive(),
     askTimeoutMs: DEFAULT_HANDOFF_ASK_TIMEOUT_MS,
+    nonGitTargets: DEFAULT_HANDOFF_NON_GIT_TARGETS,
   })),
 });
 
@@ -345,7 +363,13 @@ interface ConfigTier {
   options: Record<string, unknown>;
 }
 
-const settingsCache = new Map<string, SessionManagerSettings>();
+/** A cached `loadSettings` result plus the tier-file fingerprint it was built from. */
+interface SettingsCacheEntry {
+  settings: SessionManagerSettings;
+  fingerprint: string;
+}
+
+const settingsCache = new Map<string, SettingsCacheEntry>();
 
 /** `<dir>/opencode.jsonc` when it exists, else `<dir>/opencode.json`. */
 function resolveConfigFile(dir: string): string {
@@ -353,8 +377,43 @@ function resolveConfigFile(dir: string): string {
   return existsSync(jsonc) ? jsonc : join(dir, "opencode.json");
 }
 
+function globalConfigDir(): string {
+  return join(homedir(), ".config", "opencode");
+}
+
 function resolveGlobalConfigPath(): string {
-  return resolveConfigFile(join(homedir(), ".config", "opencode"));
+  return resolveConfigFile(globalConfigDir());
+}
+
+/**
+ * Cheap fingerprint of every candidate config file `readTiers(directory)`
+ * may read: for each of the 3 tier directories (global, `<dir>`,
+ * `<dir>/.opencode`) both `opencode.jsonc` and `opencode.json` (the
+ * `.jsonc`-else-`.json` choice of `resolveConfigFile` flips when a file
+ * appears or disappears). One `stat` per file: existence, mtimeMs, size.
+ * `null` on any stat error other than "absent": the caller treats that as
+ * "changed" (fail closed, never serve a possibly stale policy).
+ */
+function tierFingerprint(directory: string): string | null {
+  const dirs = [globalConfigDir(), directory, join(directory, ".opencode")];
+  const parts: string[] = [];
+  for (const dir of dirs) {
+    for (const name of ["opencode.jsonc", "opencode.json"]) {
+      const path = join(dir, name);
+      try {
+        const stats = statSync(path, { throwIfNoEntry: false });
+        parts.push(stats === undefined ? `${path}|absent` : `${path}|${stats.mtimeMs}|${stats.size}`);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          parts.push(`${path}|absent`);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+  return parts.join("\n");
 }
 
 /** Project files, weakest first: the direct file, then `.opencode/`. */
@@ -1019,6 +1078,18 @@ function mergeHandoff(tiers: ConfigTier[]): { merged: Record<string, unknown>; p
     }
     mergeAllowList(receive, receiveValues?.allowList, context);
     mergeAskTimeout(merged, values.askTimeoutMs, context);
+    // Same ladder as a send cell: grant only from the global file, project
+    // tighten-only (a looser project value is an ignored grant), invalid
+    // global value fails closed to deny, invalid project value ignored.
+    mergeEffectCell(
+      merged,
+      "nonGitTargets",
+      "nonGitTargets",
+      values.nonGitTargets,
+      DEFAULT_HANDOFF_NON_GIT_TARGETS,
+      false,
+      context
+    );
   }
 
   merged.send = send;
@@ -1127,7 +1198,8 @@ function stricterPin(a: Exclude<HandoffEffect, "allow">, b: Exclude<HandoffEffec
 }
 
 /**
- * Merge one allow|ask|deny cell (`handoff.send.*` / `handoff.receive.*`).
+ * Merge one allow|ask|deny cell (`handoff.send.*` / `handoff.receive.*` /
+ * `handoff.nonGitTargets`, the latter not pinnable).
  * GLOBAL: any valid value is a grant and sets the cell. PROJECT: the value
  * is APPLIED (becomes the merged cell) only when it is as strict or
  * stricter than the effective value so far (global, else the default); the
@@ -1144,7 +1216,7 @@ function stricterPin(a: Exclude<HandoffEffect, "allow">, b: Exclude<HandoffEffec
 function mergeEffectCell(
   target: Record<string, unknown>,
   key: string,
-  cell: "sameProject" | "otherProjects",
+  cell: "sameProject" | "otherProjects" | "nonGitTargets",
   value: unknown,
   fallback: HandoffEffect,
   pinnable: boolean,
@@ -1281,13 +1353,20 @@ function mergeAskTimeout(merged: Record<string, unknown>, value: unknown, contex
  * of the global and project config files, merged with the tighten-only
  * ladder for project files (see the file header),
  * validated against the zod schema with defaults applied for anything
- * absent. Result is cached per `directory`; call `resetSettingsCache()` to
- * force a reload (tests only).
+ * absent. Result is cached per `directory` together with a fingerprint of
+ * the tier files (`tierFingerprint`: existence, mtimeMs and size of each
+ * candidate file); every call re-stats them and rebuilds when any file
+ * changed, appeared or disappeared, or when a stat fails (fail closed: no
+ * cache use). The fingerprint is taken BEFORE the files are read, so a
+ * write racing the read is caught on the next call (unless it preserves
+ * both mtimeMs and size: then the cached policy stays until restart).
+ * `resetSettingsCache()` still clears everything (tests).
  */
 export function loadSettings(directory: string): SessionManagerSettings {
+  const fingerprint = tierFingerprint(directory);
   const cached = settingsCache.get(directory);
-  if (cached) {
-    return cached;
+  if (cached !== undefined && fingerprint !== null && cached.fingerprint === fingerprint) {
+    return cached.settings;
   }
 
   const tiers = readTiers(directory);
@@ -1336,7 +1415,11 @@ export function loadSettings(directory: string): SessionManagerSettings {
   }
 
   handoffProvenance.set(settings, provenance);
-  settingsCache.set(directory, settings);
+  if (fingerprint === null) {
+    settingsCache.delete(directory);
+  } else {
+    settingsCache.set(directory, { settings, fingerprint });
+  }
   return settings;
 }
 

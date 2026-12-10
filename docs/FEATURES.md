@@ -41,7 +41,9 @@ implemented; **message-author (role) filtering is not provided** — see
 
 ---
 
-## This plugin — project scoping (Phase 3a)
+## This plugin — project scoping (Phase 3a, V1 line)
+
+> V1 description. For V2 the settings moved from `session-manager.jsonc` to `opencode.jsonc` `plugins[].options`, `session_list_projects` is dropped, and `session_handoff` / `session_notify` gained a receiver-side policy: see [README, Configuration](../README.md#configuration-optional), [Security](../README.md#security) and [handoff_permission_matrix.md](handoff_permission_matrix.md).
 
 The matrix above rates "Global cross-project view" as a binary. In practice the
 ecosystem splits into two camps: tools that only ever see the current project,
@@ -57,7 +59,7 @@ explicit opt-in, per tool**:
 |---|---|
 | Default scope | The current project — the directory of the **calling tool invocation** (`ToolContext.directory`, read per call, never the directory the plugin was loaded in), resolved by matching it against `project.worktree`, then against `project.sandboxes`, so a linked git worktree resolves to its repository's project and gets same-project access ([ADR-0004](adr/0004_cross_project_permission_model.md#correction--linked-worktrees-2026-10-05)) |
 | Selecting another project | The optional `projectId` argument on 9 tools |
-| Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>` in `session-manager.jsonc`; both default to `false` |
+| Granting another project | `crossProject.enabled` **and** `crossProject.tools.<tool>`; both default to `false`. V1: in `session-manager.jsonc`. **V2: in the `options` of this package's `plugins[]` entry in the *global* `~/.config/opencode/opencode.jsonc` only; a project file can only narrow** ([README, Configuration](../README.md#configuration-optional)) |
 | Refusal | Fail-closed, with a message naming the project and both switches to flip |
 | Unresolvable current project | Warns, then splits: `session_list` / `session_search` / `session_handoff` still run and mark the response `unscoped: true`; the `sessionId`-scoped tools fail closed, since no project can be proven to be the current one. The fallback is not a permission — see [ADR-0004](adr/0004_cross_project_permission_model.md#correction--the-fallback-was-fail-open-2026-09-28) |
 
@@ -356,9 +358,10 @@ Save a session's conversation to a structured file (Markdown, JSON). Useful for:
 
 **In this plugin (`session_export`, Phase 5a):** the tool now **writes the
 file**, it no longer only renders it. The document goes to `export.directory`
-(default `<project>/.opencode/exports/`, created recursively; an allowed
-cross-project `projectId` resolves it against that project's worktree instead),
-under `<sanitizedSessionId>-<YYYYMMDDTHHmmssZ>.<md|json>`. The absolute `path`
+(default `<project>/.opencode/exports/`, created recursively; V1: an allowed
+cross-project `projectId` resolved it against that project's worktree instead;
+**V2: always the caller's project, and `export.directory` must be relative and
+inside the project**), under `<sanitizedSessionId>-<YYYYMMDDTHHmmssZ>.<md|json>`. The absolute `path`
 comes back in the response next to the unchanged `content`. Two rules matter:
 the session id is sanitized into the filename, so no id can write outside the
 export directory; and an existing name is never overwritten — `-1`, `-2`, … is
@@ -423,8 +426,11 @@ See and operate on sessions from all projects, not just the current one. Useful 
 ### Zero-config auto-export
 Export transcripts automatically on `session.idle` without any user action. Useful for: passive audit trails, vault integration (Obsidian, Logseq).
 
-**Not implemented in this plugin.** It registers no event hooks at all —
-`session_export` is on-demand only. Listed here because the matrix above rates
+**Not implemented in this plugin.** It registers no `session.idle` hook:
+`session_export` is on-demand only. The V1 line registered no event hooks at
+all; the V2 port subscribes only to permission events, for the
+`session_permissions` recorder ([ADR 0008](adr/0008_session_permissions.md)),
+never to session lifecycle events. Listed here because the matrix above rates
 the ecosystem on it.
 
 ### CLI interface

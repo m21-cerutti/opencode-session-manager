@@ -50,6 +50,7 @@ import {
   type RootResolver,
 } from "../../src/runtime/handoff-policy";
 import { resetLogger } from "../../src/runtime/logger";
+import { CAN_CREATE_JUNCTION } from "../link-support";
 import {
   canonicalPath,
   getHandoffProvenance,
@@ -146,15 +147,9 @@ describe("handoff-policy", () => {
     return dir;
   }
 
-  /** Junction `path` -> `target`; `false` when the OS refuses (EPERM): the test then returns early. */
-  function tryJunction(target: string, path: string): boolean {
-    try {
-      symlinkSync(target, path, "junction");
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM") return false;
-      throw error;
-    }
+  /** Junction `path` -> `target`. The tests using it are `it.skipIf(!CAN_CREATE_JUNCTION)`. */
+  function junction(target: string, path: string): void {
+    symlinkSync(target, path, "junction");
   }
 
   function sender(projectID: string, rootDir: string | null, settingsDir: string): PolicySender {
@@ -214,7 +209,7 @@ describe("handoff-policy", () => {
   // ----------------------------------------------------------- binding cache + stage 1
 
   describe("binding cache and Stage 1", () => {
-    it("defers for a directory without a host-recorded binding", () => {
+    it("decides provisionally (other project by root, default receive deny) for a directory without a host-recorded binding", () => {
       const senderDir = makeDir("sender");
       const target = makeDir("target");
       const result = resolveStage1ByDirectory({
@@ -223,7 +218,7 @@ describe("handoff-policy", () => {
         resolveRoot: identity,
       });
 
-      expect(result).toMatchObject({ decision: "defer", stage: 1 });
+      expect(result).toMatchObject({ decision: "deny", stage: 1, provisional: true, sameProject: false });
       expect(lookupBinding(target, identity)).toBeUndefined();
     });
 
@@ -262,17 +257,19 @@ describe("handoff-policy", () => {
       expect(result).toMatchObject({ decision: "allow", sameProject: true, senderEffect: "allow", receiverEffect: "allow" });
     });
 
-    it("resetBindingCache forgets every binding (Stage 1 defers again)", () => {
+    it("resetBindingCache forgets every binding (Stage 1 is provisional again)", () => {
       const senderDir = makeDir("sender");
       const target = makeDir("target");
       recordBinding(target, "P", identity);
       resetBindingCache();
 
       expect(lookupBinding(target, identity)).toBeUndefined();
-      expect(
-        resolveStage1ByDirectory({ sender: sender("S", senderDir, senderDir), targetDirectory: target, resolveRoot: identity })
-          .decision
-      ).toBe("defer");
+      const result = resolveStage1ByDirectory({
+        sender: sender("S", senderDir, senderDir),
+        targetDirectory: target,
+        resolveRoot: identity,
+      });
+      expect(result.decision !== "defer" && result.provisional).toBe(true);
     });
 
     it("does not bind a directory whose root is unresolvable", () => {
@@ -428,16 +425,16 @@ describe("handoff-policy", () => {
       expect(stage2.decision).toBe("deny");
     });
 
-    it("a deferred Stage 1 does not constrain Stage 2 and is not a mismatch", () => {
+    it("a provisional Stage 1 allow does not loosen Stage 2 and is not a mismatch", () => {
       writeGlobal({ handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow" } } });
       const senderDir = makeDir("sender");
       const target = makeDir("target");
       const s = sender("S", senderDir, senderDir);
       const stage1 = resolveStage1ByDirectory({ sender: s, targetDirectory: target, resolveRoot: identity });
-      expect(stage1.decision).toBe("defer");
+      expect(stage1).toMatchObject({ decision: "allow", provisional: true });
 
       const stage2 = resolveStage2ByProjectId({ sender: s, targetProjectID: "T", targetDirectory: target, resolveRoot: identity, stage1 });
-      expect(stage2.stage1Decision).toBe("defer");
+      expect(stage2.stage1Decision).toBe("allow");
       expect(stage2.bindingMismatch).toBe(false);
       expect(stage2.decision).toBe("allow");
     });
@@ -490,6 +487,7 @@ describe("handoff-policy", () => {
             askTimeoutMs: 300000,
             send: { sameProject: "allow", otherProjects: "allow" },
             receive: { sameProject: cell, otherProjects: cell, allowList: [] },
+            nonGitTargets: "deny",
           }),
         });
         expect(result.receiverEffect).toBe("deny");
@@ -730,10 +728,10 @@ describe("handoff-policy", () => {
       expect(result.decision).toBe("allow");
     });
 
-    it("a junction alias of the same root is the same project (canonical compare)", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("a junction alias of the same root is the same project (canonical compare)", () => {
       const dir = makeDir("real");
       const alias = join(root, "alias");
-      if (!tryJunction(dir, alias)) return;
+      junction(dir, alias);
       const result = resolveStage2ByProjectId({
         sender: sender("S", alias, dir),
         targetProjectID: "S",
@@ -815,9 +813,10 @@ describe("handoff-policy", () => {
       expect(gitSpy.calls).toHaveLength(0);
     });
 
-    it("returns null for a directory that is not a git repository", () => {
+    it("returns null for a directory that is not a git repository", (context) => {
       const plain = makeDir("plain");
-      if (insideSomeRepo(plain)) return; // temp dir inside someone's repo: "not a repo" cannot hold here
+      // Temp dir inside someone's repo: "not a repo" cannot hold here (explicit skip, not a silent pass).
+      if (insideSomeRepo(plain)) context.skip();
 
       expect(resolveProjectRoot(plain)).toBeNull();
     });
@@ -880,17 +879,17 @@ describe("handoff-policy", () => {
       expect(gitDiscoveryPreflight(join(root, "nope"))).toBe(false);
     });
 
-    it("fails when .git is a junction", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("fails when .git is a junction", () => {
       const dir = makeDir("junctioned");
       const real = makeDir("real-git");
-      if (!tryJunction(real, join(dir, ".git"))) return;
+      junction(real, join(dir, ".git"));
 
       expect(gitDiscoveryPreflight(dir)).toBe(false);
     });
 
-    it("fails when the directory itself is a dangling junction", () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("fails when the directory itself is a dangling junction", () => {
       const dangling = join(root, "dangling");
-      if (!tryJunction(join(root, "missing-target"), dangling)) return;
+      junction(join(root, "missing-target"), dangling);
 
       expect(gitDiscoveryPreflight(dangling)).toBe(false);
     });
@@ -948,11 +947,11 @@ describe("handoff-policy", () => {
         expect(gitDiscoveryPreflight(repoWithCommondir(`cd-${label.replace(/\W+/g, "-")}`, content)), label).toBe(false);
       });
 
-      it("fails when commondir is a junction", () => {
+      it.skipIf(!CAN_CREATE_JUNCTION)("fails when commondir is a junction", () => {
         const dir = makeDir("cd-junction");
         mkdirSync(join(dir, ".git"));
         const target = makeDir("cd-junction-target");
-        if (!tryJunction(target, join(dir, ".git", "commondir"))) return;
+        junction(target, join(dir, ".git", "commondir"));
 
         expect(gitDiscoveryPreflight(dir)).toBe(false);
       });

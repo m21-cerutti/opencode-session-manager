@@ -41,14 +41,16 @@
 
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { Plugin } from "@opencode/plugin";
 
 import { branchExists, getMainWorktreeBranch, getMainWorktreePath, isGitRepo } from "../runtime/git";
 import {
+  explainProjectRoot,
   promptDigest,
   recordBinding,
-  resolveProjectRoot,
+  resolvePolicyRoot,
   resolveStage1ByDirectory,
   resolveStage2ByProjectId,
   type PolicyDecision,
@@ -150,16 +152,42 @@ class PermissionRejected extends Error {
   }
 }
 
+/**
+ * Cheap build stamp for the plugin-initialised log line: the mtime (ISO) of
+ * the running module file (the bundle in production), so a stale process
+ * that kept an old bundle is visible in the log. `"unknown"` when it cannot
+ * be derived. Reads file metadata only.
+ */
+function buildStamp(): string {
+  try {
+    return statSync(fileURLToPath(import.meta.url)).mtime.toISOString();
+  } catch {
+    return "unknown";
+  }
+}
+
 /** The refusal text of a composed `deny` (receiver-side handoff policy, Epic K). */
 function policyDenyMessage(
   toolName: string,
   senderProjectID: string,
-  decision: { senderEffect: string; receiverEffect: string; sameProject: boolean; targetProjectID: string }
+  decision: {
+    senderEffect: string;
+    receiverEffect: string;
+    sameProject: boolean;
+    targetProjectID: string;
+    nonGitTarget?: boolean;
+    nonGitTargetsEffect?: string | null;
+  }
 ): string {
+  const nonGit =
+    decision.nonGitTarget === true
+      ? `; the target is a directory without a git repository: handoff.nonGitTargets ${decision.nonGitTargetsEffect ?? "deny"}`
+      : "";
   return (
     `Refusing ${toolName}: the handoff policy denies it (${decision.sameProject ? "same project" : "another project"} ` +
     `${senderProjectID} -> ${decision.targetProjectID}: sender cell ${decision.senderEffect}, receiver cell ` +
-    `${decision.receiverEffect}). Only handoff.send / handoff.receive (and receive.allowList) in the global ` +
+    `${decision.receiverEffect}${nonGit}). Only handoff.send / handoff.receive (and receive.allowList)` +
+    `${decision.nonGitTarget === true ? " / handoff.nonGitTargets" : ""} in the global ` +
     "~/.config/opencode/opencode.jsonc plugins[].options can grant it"
   );
 }
@@ -494,7 +522,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     if (typeof hostDirectory === "string" && hostDirectory.length > 0) {
       recordBinding(hostDirectory, caller.projectID);
     }
-    return { projectID: caller.scope.projectID, root: resolveProjectRoot(caller.scope.directory), settings };
+    return { projectID: caller.scope.projectID, root: resolvePolicyRoot(caller.scope.directory)?.root ?? null, settings };
   }
 
   /**
@@ -507,7 +535,8 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     kind: "handoff" | "notify",
     senderSessionID: string,
     prompt: string,
-    fields: Omit<StoreLine, "ts" | "kind" | "sessionID" | "promptDigest" | "prompt">
+    fields: Omit<StoreLine, "ts" | "kind" | "sessionID" | "promptDigest" | "prompt" | "senderEffect" | "receiverEffect"> &
+      PolicyEffects
   ): void {
     try {
       const line: StoreLine = {
@@ -527,6 +556,12 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     }
   }
 
+  /** The two policy cells every `handoff` / `notify` audit line carries (required by `auditPolicy`). */
+  type PolicyEffects = Required<Pick<StoreLine, "senderEffect" | "receiverEffect">>;
+  function policyEffects(decision: PolicyDecision): PolicyEffects {
+    return { senderEffect: decision.senderEffect, receiverEffect: decision.receiverEffect };
+  }
+
   /** Policy fields shared by the audit lines and the prompt metadata. */
   function policyFields(decision: PolicyDecision): Record<string, unknown> {
     return {
@@ -537,6 +572,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
       allowListHit: decision.allowListHit,
       allowListBlockedByPin: decision.allowListBlockedByPin,
       allowListIgnoredNoRoot: decision.allowListIgnoredNoRoot,
+      nonGitTarget: decision.nonGitTarget,
       targetProjectID: decision.targetProjectID,
     };
   }
@@ -905,7 +941,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           // (`isSafeLocalAbsolutePath`: no UNC, device or relative path) and
           // by the link scan (`pathLinksAreLocal`: lstat/readlink only)
           // BEFORE any other filesystem or git call touches it; its project
-          // root (`resolveProjectRoot`) is required before git or the host
+          // root (`explainProjectRoot`) is required before git or the host
           // sees it (below, after the reach gate). Fail closed: throw, no
           // session created.
           let targetDirectory: string;
@@ -951,14 +987,20 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
             }
           }
 
-          // An explicit directory needs a host-resolvable project root (the
-          // shared root rule) before git or the host sees it: unresolvable
-          // = refused (the receiver policy would fail closed to deny anyway).
-          if (explicitDirectory !== undefined && resolveProjectRoot(targetDirectory) === null) {
-            throw new Error(
-              `Refusing session_handoff: no safe project root could be resolved for ${targetDirectory} ` +
-                "(not inside a git repository, git unavailable, or a non-local link/gitfile on the way)"
-            );
+          // An explicit directory needs a project root (the shared root
+          // rule, `explainProjectRoot`: a git root or the non-git directory
+          // fallback root) before git or the host sees it. Refused only when
+          // a gate fails (unsafe path, pre-flight, hostile/broken .git,
+          // filesystem root, home directory, not a directory); the error
+          // names the gate. A non-git target is then up to the policy
+          // (handoff.nonGitTargets).
+          if (explicitDirectory !== undefined) {
+            const rootCheck = explainProjectRoot(targetDirectory);
+            if (!rootCheck.ok) {
+              throw new Error(
+                `Refusing session_handoff: no safe project root could be resolved for ${targetDirectory}: ${rootCheck.gate}`
+              );
+            }
           }
 
           // Agent validation against the target location, before create.
@@ -1025,15 +1067,20 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           const digest = promptDigest(sentPrompt);
           const senderProjectID = caller.scope.projectID;
 
-          // Stage 1 (pre-create): only a host-recorded binding decides; an
-          // unknown directory defers to Stage 2. Deny = nothing is created.
+          // Stage 1 (pre-create): a host-recorded binding decides with its
+          // projectID; an unknown directory gets a PROVISIONAL, pessimistic
+          // decision (classified by canonical root: own root = same project,
+          // anything else = another project). Deny = nothing is created and
+          // no prompt is shown.
           const stage1 = resolveStage1ByDirectory({ sender, targetDirectory });
           if (stage1.decision === "deny") {
             auditPolicy("handoff", caller.id, sentPrompt, {
               stage: 1,
               effect: "deny",
+              ...policyEffects(stage1),
               senderProjectID,
-              receiverProjectID: stage1.targetProjectID,
+              ...(stage1.provisional === true && !stage1.sameProject ? {} : { receiverProjectID: stage1.targetProjectID }),
+              ...(stage1.provisional === true ? { reason: "no host-recorded binding: provisional pre-create decision" } : {}),
             });
             logInfo("session_handoff: denied by the handoff policy (stage 1)", { sessionId: caller.id, promptDigest: digest });
             throw new Error(`${policyDenyMessage("session_handoff", senderProjectID, stage1)}; nothing was created`);
@@ -1050,11 +1097,17 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
               `to ${target} (agent ${agentID}) in project ${decision.targetProjectID}, directory ${targetDirectory}`,
           });
 
-          // Pre-create prompt: only when Stage 1 already knows the target is
-          // the caller's own projectID AND a prompt is needed (another agent,
-          // or a policy ask). Otherwise the single prompt comes after create.
+          // Pre-create prompt: only when Stage 1 already knows (host-recorded
+          // binding, never a provisional decision) the target is the caller's
+          // own projectID AND a prompt is needed (another agent, or a policy
+          // ask). Otherwise the single prompt comes after create.
           let preConsent: PolicyDecision | null = null;
-          if (stage1.decision !== "defer" && stage1.targetProjectID === senderProjectID && (crossAgent || stage1.decision === "ask")) {
+          if (
+            stage1.decision !== "defer" &&
+            stage1.provisional !== true &&
+            stage1.targetProjectID === senderProjectID &&
+            (crossAgent || stage1.decision === "ask")
+          ) {
             const decided = stage1;
             const ask = await boundedAsk(askTimeoutMs, () =>
               assertPermission(
@@ -1067,6 +1120,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
             auditPolicy("handoff", caller.id, sentPrompt, {
               stage: 1,
               effect: decided.decision,
+              ...policyEffects(decided),
               outcome: ask.outcome,
               senderProjectID,
               receiverProjectID: decided.targetProjectID,
@@ -1143,6 +1197,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           auditPolicy("handoff", caller.id, sentPrompt, {
             stage: 2,
             effect: stage2.decision,
+            ...policyEffects(stage2),
             targetSessionID: sessionId,
             senderProjectID,
             receiverProjectID: created.projectID,
@@ -1173,6 +1228,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
                 auditPolicy("handoff", caller.id, sentPrompt, {
                   stage: 2,
                   effect: stage2.decision,
+                  ...policyEffects(stage2),
                   outcome: "uncovered",
                   targetSessionID: sessionId,
                   senderProjectID,
@@ -1205,6 +1261,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
               auditPolicy("handoff", caller.id, sentPrompt, {
                 stage: 2,
                 effect: stage2.decision,
+                ...policyEffects(stage2),
                 outcome: ask.outcome,
                 targetSessionID: sessionId,
                 senderProjectID,
@@ -1516,6 +1573,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           const decision = resolveStage2ByProjectId({ sender, targetProjectID: target.projectID, targetDirectory });
           auditPolicy("notify", caller.id, sentText, {
             effect: decision.decision,
+            ...policyEffects(decision),
             targetSessionID: sessionId,
             senderProjectID: caller.scope.projectID,
             receiverProjectID: target.projectID,
@@ -1544,6 +1602,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           if (ask.outcome !== "approved") {
             auditPolicy("notify", caller.id, sentText, {
               effect: decision.decision,
+              ...policyEffects(decision),
               outcome: ask.outcome,
               targetSessionID: sessionId,
               senderProjectID: caller.scope.projectID,
@@ -1561,6 +1620,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           }
           auditPolicy("notify", caller.id, sentText, {
             effect: decision.decision,
+            ...policyEffects(decision),
             outcome: "approved",
             targetSessionID: sessionId,
             senderProjectID: caller.scope.projectID,
@@ -1750,7 +1810,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     });
   }
 
-  logInfo("plugin initialised", { directory: pluginDirectory, tools: tools.length });
+  logInfo("plugin initialised", { directory: pluginDirectory, tools: tools.length, pid: process.pid, build: buildStamp() });
 
   // Shutdown: stop new events, dispose the hook, then let queued writes finish. Never throws.
   return async () => {

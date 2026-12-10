@@ -61,8 +61,50 @@ version or date is set yet.
   `session_notify`, and `session_permissions`, default `false`.
 - **Environment:** `OPENCODE_DB` and `SESSION_MANAGER_ARCHIVE_INDEX` have no
   effect any more.
+- **Settings moved: `session-manager.jsonc` is no longer read** (global and
+  project). Settings are the `options` of this package's `plugins[]` entry in
+  `opencode.jsonc`, read from three files: global
+  `~/.config/opencode/opencode.jsonc`, `<project>/opencode.jsonc`,
+  `<project>/.opencode/opencode.jsonc` (`opencode.json` when no `.jsonc`).
+  No fallback and no warning: a leftover file is silently ignored, so its
+  grants AND its restrictions are lost until moved (an old `maxHops: 0` comes
+  back as the default 3). Migration: README "Migrating from
+  `session-manager.jsonc`".
+- **Project files can no longer grant.** `crossProject.*`, the
+  `handoff.send.*` / `handoff.receive.*` cells, `handoff.receive.allowList`
+  and `handoff.nonGitTargets` are honored from the global file only; a
+  project file may only tighten (ignored grants are warned with both paths).
+  A global grant applies to every project on the machine.
+- **`export.directory` must be relative and inside the project**, from every
+  tier including the global one. Absolute, UNC / device, drive-letter, `~`
+  and `..`-escaping values are ignored with a warning.
+- **Receiver-side policy for `session_handoff` and `session_notify`.** The
+  sender cell (`handoff.send.*`, defaults `allow` / `ask`) is composed with
+  the target project's receiver cell (`handoff.receive.*`, defaults `allow` /
+  `deny`): deny wins, else ask, else allow. By default a handoff or notify
+  into another project is refused (`receive.otherProjects: "deny"`), even
+  with `crossProject.tools.session_handoff` on. A handoff can now prompt on a
+  policy `ask`. Reference: `docs/handoff_permission_matrix.md`.
+- **`logLevel` and `logFile` are read from the global file too** (V1: project
+  file only). A project `logLevel` may only be less verbose; `logFile` must
+  lie under the default log directory or `<project>/.opencode`.
 
 ### Added (V2 port)
+
+- **Handoff policy keys:** `handoff.send.{sameProject,otherProjects}`,
+  `handoff.receive.{sameProject,otherProjects,allowList}`,
+  `handoff.askTimeoutMs` (default 300000; an unanswered prompt is denied, never
+  auto-allowed) and `handoff.nonGitTargets` (default `deny`). Two-stage
+  evaluation for `session_handoff` (Stage 1 before create, Stage 2 after create,
+  tighten-only), at most one merged prompt on the sender session.
+- **Directories without git** are accepted as their own project root for
+  `session_handoff` when the path, link and `.git` gates pass (not a filesystem
+  root, not the home directory); another project's non-git root also needs
+  `handoff.nonGitTargets`.
+- **Audit lines:** each handoff / notify policy decision appends a line of kind
+  `handoff` or `notify` to the sender session's permission store
+  (`promptDigest`, effects, `outcome`); the full prompt only at log level
+  `debug`.
 
 - **`session_notify(sessionId, text, projectId?)`**: sends a prompt to an
   existing session other than the caller. Asks the user through
@@ -96,10 +138,11 @@ version or date is set yet.
   calling-session and ancestor guards. Removes the session's
   `<sessionID>.jsonl` from the permission store after the host delete succeeds;
   removal failures do not fail the delete. Child sessions' files remain.
-- **Offline test suite** `tests/v2/**` with a fake V2 plugin context, 402 tests
-  in 11 files in total (`pnpm test:vitest`).
+- **Offline test suite** `tests/v2/**` and `tests/runtime/**` with a fake V2
+  plugin context: 1034 tests pass, 2 skipped, in 14 files
+  (`pnpm test:vitest`, at the time of the Epic L docs update).
 - **Logging to an own file:** `~/.local/share/opencode/log/session-manager.log`
-  (JSON lines), or the string `logFile` of the project config.
+  (JSON lines), or the bounded string `logFile` of the plugin options.
 
 ### Changed (V2 port)
 
@@ -133,9 +176,8 @@ version or date is set yet.
 - **Archive tools deferred (TODO(SM.archive)):** no archive route in 2.0.32
   (upstream PR #53759 open), no index-file fallback (TODO.md I6).
 - **No project list tool:** the plugin context has no project domain.
-- **Retired V1 files are still on disk**, excluded from build and tests,
-  because the unattended run could not delete them (TODO.md I3).
-  `docs/TOOL_SPEC.md` and `docs/FEATURES.md` still describe V1 (TODO.md I10).
+- The retired V1 source and test files were removed (TODO.md I3, commit
+  `595652f`). `docs/TOOL_SPEC.md` and `docs/FEATURES.md` still describe V1 (TODO.md I10).
   `opencode.jsonc` still has the V1 `permission` / `plugin` keys (I9) and
   `.opencode/package.json` a V1 dependency (I11).
 - **UNVERIFIED on a live V2 host** (ADR 0007 Notes 1-10, ADR 0008 Notes 1-10,

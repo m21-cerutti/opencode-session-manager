@@ -14,6 +14,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { CAN_CREATE_JUNCTION, CAN_CREATE_SYMLINK } from "../link-support";
+
 const lstatFailure = vi.hoisted(() => ({ path: null as string | null }));
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -40,15 +42,9 @@ describe("assertNoLinksBelow", () => {
     return dir;
   }
 
-  /** `symlinkSync`, or `false` when the host grants no link privilege (test skipped). */
-  function tryLink(target: string, path: string, type: "junction" | "file" | "dir"): boolean {
-    try {
-      symlinkSync(target, path, type);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM") return false;
-      throw error;
-    }
+  /** `symlinkSync`. The tests using it are `it.skipIf` on the matching link-privilege probe. */
+  function link(target: string, path: string, type: "junction" | "file" | "dir"): void {
+    symlinkSync(target, path, type);
   }
 
   afterEach(() => {
@@ -93,62 +89,62 @@ describe("assertNoLinksBelow", () => {
     expect(() => assertNoLinksBelow(root, join(root, "file"))).toThrow("is not a directory");
   });
 
-  it("refuses a junction to a folder outside the root", () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("refuses a junction to a folder outside the root", () => {
     const outside = makeTempDir("sm-links-outside-");
     const root = makeTempDir("sm-links-root-");
-    if (!tryLink(outside, join(root, "link"), "junction")) return;
+    link(outside, join(root, "link"), "junction");
 
     expect(() => assertNoLinksBelow(root, join(root, "link", "exports"))).toThrow("symlink/junction");
     expect(() => assertNoLinksBelow(root, join(root, "link"))).toThrow("symlink/junction");
   });
 
-  it("refuses a junction even when it stays inside the root", () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("refuses a junction even when it stays inside the root", () => {
     const root = makeTempDir("sm-links-root-");
     mkdirSync(join(root, "real"));
-    if (!tryLink(join(root, "real"), join(root, "link"), "junction")) return;
+    link(join(root, "real"), join(root, "link"), "junction");
 
     expect(() => assertNoLinksBelow(root, join(root, "link", "x"))).toThrow("symlink/junction");
   });
 
-  it("refuses a dangling junction", () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("refuses a dangling junction", () => {
     const missing = join(makeTempDir("sm-links-outside-"), "missing");
     const root = makeTempDir("sm-links-root-");
-    if (!tryLink(missing, join(root, "dangling"), "junction")) return;
+    link(missing, join(root, "dangling"), "junction");
 
     expect(() => assertNoLinksBelow(root, join(root, "dangling", "exports"))).toThrow("symlink/junction");
   });
 
-  it("refuses a deeper junction below real directories", () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("refuses a deeper junction below real directories", () => {
     const outside = makeTempDir("sm-links-outside-");
     const root = makeTempDir("sm-links-root-");
     mkdirSync(join(root, ".opencode"));
-    if (!tryLink(outside, join(root, ".opencode", "exports"), "junction")) return;
+    link(outside, join(root, ".opencode", "exports"), "junction");
 
     expect(() => assertNoLinksBelow(root, join(root, ".opencode", "exports"))).toThrow("symlink/junction");
   });
 
-  it("refuses a directory symlink (needs link privilege on Windows)", () => {
+  it.skipIf(!CAN_CREATE_SYMLINK)("refuses a directory symlink (needs link privilege on Windows)", () => {
     const outside = makeTempDir("sm-links-outside-");
     const root = makeTempDir("sm-links-root-");
-    if (!tryLink(outside, join(root, "dirlink"), "dir")) return;
+    link(outside, join(root, "dirlink"), "dir");
 
     expect(() => assertNoLinksBelow(root, join(root, "dirlink", "x"))).toThrow("symlink/junction");
   });
 
-  it("refuses a file symlink component (needs link privilege on Windows)", () => {
+  it.skipIf(!CAN_CREATE_SYMLINK)("refuses a file symlink component (needs link privilege on Windows)", () => {
     const outside = makeTempDir("sm-links-outside-");
     writeFileSync(join(outside, "target"), "x", "utf8");
     const root = makeTempDir("sm-links-root-");
-    if (!tryLink(join(outside, "target"), join(root, "filelink"), "file")) return;
+    link(join(outside, "target"), join(root, "filelink"), "file");
 
     expect(() => assertNoLinksBelow(root, join(root, "filelink"))).toThrow("symlink/junction");
   });
 
-  it("trusts a root that is itself reached through a link (root is canonicalised)", () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("trusts a root that is itself reached through a link (root is canonicalised)", () => {
     const realRoot = makeTempDir("sm-links-realroot-");
     const holder = makeTempDir("sm-links-holder-");
     const linkedRoot = join(holder, "root");
-    if (!tryLink(realRoot, linkedRoot, "junction")) return;
+    link(realRoot, linkedRoot, "junction");
     mkdirSync(join(realRoot, "exports"));
 
     expect(() => assertNoLinksBelow(linkedRoot, join(linkedRoot, "exports"), true)).not.toThrow();

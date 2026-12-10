@@ -12,16 +12,19 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetLogger } from "../../src/runtime/logger";
 import { resetSettingsCache } from "../../src/runtime/settings";
+import { CAN_CREATE_JUNCTION } from "../link-support";
 import { call, makeSession, opencodeConfig, setupPlugin } from "./fake-context";
 
 export const MESSAGES = [
@@ -143,6 +146,30 @@ describe("V2 read tools", () => {
     expect(JSON.parse(lines[lines.length - 1]).message).toBe("plugin initialised");
   });
 
+  it("the plugin-initialised log line carries this process's pid and a non-empty build stamp", async () => {
+    const logFile = join(root, ".opencode", "logs", "plugin.log");
+    writeLoggerSettings({ logFile });
+
+    await setup();
+
+    const entries = readFileSync(logFile, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as { message: string; extra?: Record<string, unknown> });
+    // Non-vacuous: the file holds this run's lines, and exactly one init line.
+    expect(entries.length).toBeGreaterThan(0);
+    const init = entries.filter((entry) => entry.message === "plugin initialised");
+    expect(init).toHaveLength(1);
+    const extra = init[0].extra ?? {};
+    expect(extra.pid).toBe(process.pid);
+    expect(typeof extra.build).toBe("string");
+    expect((extra.build as string).length).toBeGreaterThan(0);
+    // The build stamp is the mtime (ISO) of the running module file; vitest runs the source file.
+    const moduleFile = fileURLToPath(new URL("../../src/plugin/index.ts", import.meta.url));
+    expect(extra.build).toBe(statSync(moduleFile).mtime.toISOString());
+    expect(extra).toMatchObject({ directory: root, tools: EXPECTED_TOOLS.length });
+  });
+
   it("ignores a logFile outside the allowed directories, with a warning", async () => {
     const outside = join(root, "outside.log");
     writeLoggerSettings({ logFile: outside });
@@ -154,7 +181,7 @@ describe("V2 read tools", () => {
     expect(log).toContain("Ignoring logFile outside the allowed log directories");
   });
 
-  it("ignores a logFile that escapes .opencode through a junction, with a warning", async () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("ignores a logFile that escapes .opencode through a junction, with a warning", async () => {
     const outside = join(root, "outside-target");
     mkdirSync(outside, { recursive: true });
     mkdirSync(join(root, ".opencode"), { recursive: true });
@@ -188,15 +215,10 @@ describe("V2 read tools", () => {
 
   // QA B2 re-check Minor 3: a dangling junction inside .opencode must not
   // let the log append create its target outside the allowed roots.
-  it("ignores a logFile behind a dangling junction in .opencode, with a warning", async () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("ignores a logFile behind a dangling junction in .opencode, with a warning", async () => {
     const missing = join(root, "outside-missing");
     mkdirSync(join(root, ".opencode"), { recursive: true });
-    try {
-      symlinkSync(missing, join(root, ".opencode", "dangling"), "junction");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM") return; // no link privilege: skip
-      throw error;
-    }
+    symlinkSync(missing, join(root, ".opencode", "dangling"), "junction");
     writeLoggerSettings({ logFile: join(root, ".opencode", "dangling", "plugin.log") });
 
     await setup();
@@ -235,17 +257,16 @@ describe("V2 read tools", () => {
   /**
    * Hostile-repo layout: `<root>/.opencode` is itself a junction to a
    * directory outside the project (think `~/.config/opencode`) holding a
-   * global `AGENTS.md`. Returns the outside dir, or `null` when the host
-   * grants no link privilege (test skipped).
+   * global `AGENTS.md`. Returns the outside dir. Callers are
+   * `it.skipIf(!CAN_CREATE_JUNCTION)` tests, so a failure here is a real error.
    */
-  function junctionDotOpencodeOutside(): string | null {
+  function junctionDotOpencodeOutside(): string {
     const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-opencode-"));
     writeFileSync(join(outside, "AGENTS.md"), "# global agents\n", "utf8");
     try {
       symlinkSync(outside, join(root, ".opencode"), "junction");
     } catch (error) {
       rmSync(outside, { recursive: true, force: true });
-      if ((error as NodeJS.ErrnoException).code === "EPERM") return null; // no link privilege: skip
       throw error;
     }
     return outside;
@@ -255,9 +276,8 @@ describe("V2 read tools", () => {
   // must not become a trusted log root. A project-tier logFile from the
   // direct `<dir>/opencode.jsonc` targeting `.opencode/AGENTS.md` must be
   // ignored (default log path used) and nothing appended outside.
-  it("ignores a logFile under a junctioned .opencode (direct project file), with a warning", async () => {
+  it.skipIf(!CAN_CREATE_JUNCTION)("ignores a logFile under a junctioned .opencode (direct project file), with a warning", async () => {
     const outside = junctionDotOpencodeOutside();
-    if (outside === null) return;
     try {
       writeDirectProjectSettings({ logFile: ".opencode/AGENTS.md" });
 
@@ -554,22 +574,16 @@ describe("V2 read tools", () => {
 
     // QA B2 re-check Major 2: the DEFAULT .opencode/exports is re-checked at
     // write time; a committed symlink/junction must not redirect the write.
-    /** `symlinkSync(..., "junction")`, or `false` on EPERM (no link privilege: test skipped). */
-    function tryJunction(target: string, path: string): boolean {
-      try {
-        symlinkSync(target, path, "junction");
-        return true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EPERM") return false;
-        throw error;
-      }
+    /** `symlinkSync(..., "junction")`; the tests using it are `it.skipIf(!CAN_CREATE_JUNCTION)`. */
+    function junction(target: string, path: string): void {
+      symlinkSync(target, path, "junction");
     }
 
-    it("refuses to write through a junctioned default .opencode/exports", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses to write through a junctioned default .opencode/exports", async () => {
       const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-agents-"));
       try {
         mkdirSync(join(root, ".opencode"), { recursive: true });
-        if (!tryJunction(outside, join(root, ".opencode", "exports"))) return;
+        junction(outside, join(root, ".opencode", "exports"));
         const fake = await setup();
 
         const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
@@ -583,10 +597,10 @@ describe("V2 read tools", () => {
       }
     });
 
-    it("refuses to write through a junctioned .opencode parent of the default export dir", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses to write through a junctioned .opencode parent of the default export dir", async () => {
       const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-config-"));
       try {
-        if (!tryJunction(outside, join(root, ".opencode"))) return;
+        junction(outside, join(root, ".opencode"));
         const fake = await setup();
 
         const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
@@ -602,9 +616,9 @@ describe("V2 read tools", () => {
 
     // Fix round B2: a junction pointing INSIDE the project is refused too
     // (no symlinks/junctions at all below the project root).
-    it("refuses a default export through a junction that stays inside the project", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses a default export through a junction that stays inside the project", async () => {
       mkdirSync(join(root, "real-opencode"), { recursive: true });
-      if (!tryJunction(join(root, "real-opencode"), join(root, ".opencode"))) return;
+      junction(join(root, "real-opencode"), join(root, ".opencode"));
       const fake = await setup();
 
       const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
@@ -614,12 +628,12 @@ describe("V2 read tools", () => {
       expect(readdirSync(join(root, "real-opencode"))).toEqual([]);
     });
 
-    it("refuses to write through a dangling junctioned .opencode/exports", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses to write through a dangling junctioned .opencode/exports", async () => {
       const holder = mkdtempSync(join(tmpdir(), "sm-v2-dangling-"));
       const missing = join(holder, "missing");
       try {
         mkdirSync(join(root, ".opencode"), { recursive: true });
-        if (!tryJunction(missing, join(root, ".opencode", "exports"))) return;
+        junction(missing, join(root, ".opencode", "exports"));
         const fake = await setup();
 
         const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
@@ -635,11 +649,11 @@ describe("V2 read tools", () => {
 
     // Fix round B2 Major: a RELATIVE global export.directory is no longer
     // trusted; a committed junction on its way must not redirect the write.
-    it("refuses a relative GLOBAL export.directory that runs through a junction", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses a relative GLOBAL export.directory that runs through a junction", async () => {
       const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-global-"));
       try {
         writeGlobalSettings({ export: { directory: "shared/exports" } });
-        if (!tryJunction(outside, join(root, "shared"))) return;
+        junction(outside, join(root, "shared"));
         const fake = await setup();
 
         const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
@@ -655,11 +669,11 @@ describe("V2 read tools", () => {
 
     // K5 QA proposal: the same hostile layout through the PROJECT tiers (a
     // committed relative export.directory whose first component is a junction).
-    it("refuses a relative PROJECT (.opencode) export.directory that runs through a junction", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses a relative PROJECT (.opencode) export.directory that runs through a junction", async () => {
       const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-project-link-"));
       try {
         writeLoggerSettings({ export: { directory: "shared/exports" } });
-        if (!tryJunction(outside, join(root, "shared"))) return;
+        junction(outside, join(root, "shared"));
         const fake = await setup();
 
         const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
@@ -673,11 +687,11 @@ describe("V2 read tools", () => {
       }
     });
 
-    it("refuses a relative PROJECT (direct opencode.jsonc) export.directory that runs through a junction", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses a relative PROJECT (direct opencode.jsonc) export.directory that runs through a junction", async () => {
       const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-direct-link-"));
       try {
         writeDirectProjectSettings({ export: { directory: "shared/exports" } });
-        if (!tryJunction(outside, join(root, "shared"))) return;
+        junction(outside, join(root, "shared"));
         const fake = await setup();
 
         const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
@@ -717,9 +731,8 @@ describe("V2 read tools", () => {
     // explicit project export.directory under the junctioned `.opencode` is
     // lexically fine at load time and refused at write time (fix round B2:
     // the link check moved to the sink). Nothing lands outside the project.
-    it("refuses a default export through a junctioned .opencode when the direct project file sets logFile and export.directory", async () => {
+    it.skipIf(!CAN_CREATE_JUNCTION)("refuses a default export through a junctioned .opencode when the direct project file sets logFile and export.directory", async () => {
       const outside = junctionDotOpencodeOutside();
-      if (outside === null) return;
       try {
         writeDirectProjectSettings({ logFile: ".opencode/AGENTS.md", export: { directory: ".opencode/exports" } });
         const fake = await setup();

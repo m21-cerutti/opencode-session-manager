@@ -20,8 +20,23 @@
  * - sender cell: the SENDER's `handoff.send.sameProject|otherProjects`;
  * - receiver cell: the TARGET project's `handoff.receive.sameProject|
  *   otherProjects`, read from the HOST-RESOLVED project root (main worktree
- *   of the host-reported directory, `resolveProjectRoot`, the one root rule
- *   for both stages), never from the agent-supplied string. What is gated
+ *   of the host-reported directory, `resolvePolicyRoot` /
+ *   `explainProjectRoot`, the one root rule for both stages), never from
+ *   the agent-supplied string;
+ * - NON-GIT FALLBACK: when git finds NO repository and every gate below
+ *   passed AND no `.git` entry exists on the directory or an ancestor (a
+ *   hostile or broken `.git` still refuses), the canonical directory itself
+ *   is the root (kind `directory`; binding-cache key = that canonical
+ *   directory). Never for a filesystem root, the home directory
+ *   (`os.homedir()`, canonical, case-insensitive on Windows), a missing
+ *   path or a file. Applies to the target and to the sender's own root;
+ * - `handoff.nonGitTargets` (allow|ask|deny, default deny, grants only from
+ *   the GLOBAL file, project tiers tighten-only; settings.ts): applied ONLY
+ *   when the target root is a non-git fallback root AND the target is
+ *   another project; the receiver cell is then the stricter of the normal
+ *   receiver cell (allowList included) and nonGitTargets, composed with the
+ *   sender cell as usual. A handoff within the caller's own non-git
+ *   directory is same project and unaffected. What is gated
  *   before git or realpath runs (see "Known limitations" for what is not):
  *   the directory string (`isSafeLocalAbsolutePath`, settings.ts), every
  *   link on it and its ancestors (`pathLinksAreLocal`: lstat/readlink only,
@@ -41,9 +56,12 @@
  *   and the pin, so a list hit can never loosen a project's ask/deny.
  *
  * Two stages:
- * - Stage 1 (`resolveStage1ByDirectory`, before `session.create`): only a
- *   directory with a KNOWN binding (recorded from host values) gets a
- *   decision; an unknown directory returns `defer`, never anything looser.
+ * - Stage 1 (`resolveStage1ByDirectory`, before `session.create`): a
+ *   directory with a KNOWN binding (recorded from host values) gets the
+ *   decision for that projectID; an unknown directory gets a pessimistic
+ *   PROVISIONAL decision classified by canonical root (own root = same
+ *   project, else another project), so a receiver deny is thrown before
+ *   any session exists.
  * - Stage 2 (`resolveStage2ByProjectId`, after `session.create` with the
  *   real `created.projectID`): AUTHORITATIVE, always runs. Tighten-only
  *   versus Stage 1: the stricter decision wins, so a Stage 1 deny can never
@@ -55,8 +73,17 @@
  *   only a GLOBAL `receive.otherProjects: "deny"` with the sender absent
  *   from the GLOBAL allowList is a hard boundary. Project-tier receive rules
  *   are defence in depth.
- * - Settings are cached per directory for the process lifetime
- *   (settings.ts); the binding cache lives as long as the process too.
+ * - Settings are cached per directory and rebuilt when a tier file's
+ *   mtime/size/existence changes (settings.ts); a rewrite that preserves
+ *   both mtimeMs and size keeps the cached policy until restart. The
+ *   binding cache lives as long as the process.
+ * - KNOWN, ACCEPTED: the host project id of a non-git directory is
+ *   UNVERIFIED on 2.0.32 (it may be one shared id for every non-git
+ *   directory). Same project therefore still needs projectID equality AND
+ *   equal canonical roots; two different non-git directories are always
+ *   another project. Without git, a directory that merely looks like a
+ *   bare repository (git missing or failing) falls back to a `directory`
+ *   root (only `.git` entries are checked).
  * - KNOWN, ACCEPTED: repository-controlled paths that git itself
  *   dereferences while running `git worktree list --porcelain` are NOT
  *   gated, because closing them would mean not using git: `include.path` /
@@ -80,17 +107,25 @@
  *   drive-letter path although it reaches a network share.
  * - KNOWN, ACCEPTED (small residual): `loadSettings(<target root>)` reads
  *   `<root>/opencode.jsonc` and `<root>/.opencode/opencode.jsonc` (or the
- *   `.json` fallbacks) FOLLOWING links. The host reads the same files for
- *   that directory itself.
+ *   `.json` fallbacks) FOLLOWING links. It runs at Stage 2 AND, since the
+ *   provisional Stage 1, BEFORE `ctx.session.create` on a root resolved
+ *   from the AGENT-SUPPLIED directory (a git root or the non-git
+ *   fallback root): its stat (`tierFingerprint`) and read follow a
+ *   symlinked `<root>/opencode.jsonc` or `<root>/.opencode`, which may
+ *   point at a UNC path (an SMB connection on Windows). Only the root
+ *   itself passed the link scan, not those entries. The host reads the
+ *   same files for that directory itself.
  */
 
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { getMainWorktreePathHardened } from "./git";
 import {
   canonicalPath,
+  DEFAULT_HANDOFF_NON_GIT_TARGETS,
   DEFAULT_HANDOFF_RECEIVE,
   getHandoffProvenance,
   isSafeLocalAbsolutePath,
@@ -128,14 +163,135 @@ export function promptDigest(prompt: string): string {
 
 interface Binding {
   projectID: string;
-  /** Host-resolved project root (main worktree), original casing. */
+  /** Host-resolved project root (main worktree or non-git fallback), original casing. */
   root: string;
 }
 
-const bindings = new Map<string, Binding>();
+/** A binding plus the kind of its root (internal: `lookupBinding` returns the plain `Binding`). */
+interface BindingEntry extends Binding {
+  kind: RootKind;
+}
 
-/** Directory -> project root (main worktree), `null` when unresolvable. */
-export type RootResolver = (directory: string) => string | null;
+const bindings = new Map<string, BindingEntry>();
+
+/**
+ * Kind of a resolved project root: `git` = the main worktree of the
+ * directory's repository; `directory` = the NON-GIT FALLBACK (no repository
+ * found, every gate passed): the canonical directory itself.
+ */
+export type RootKind = "git" | "directory";
+
+/** A resolved project root and its kind. */
+export interface ProjectRoot {
+  root: string;
+  kind: RootKind;
+}
+
+/**
+ * Directory -> project root, `null` when unresolvable. A plain string is a
+ * `git` root (kept so injected test resolvers stay valid); the default
+ * resolver (`resolvePolicyRoot`) returns a `ProjectRoot`.
+ */
+export type RootResolver = (directory: string) => string | ProjectRoot | null;
+
+function toProjectRoot(value: string | ProjectRoot | null): ProjectRoot | null {
+  if (value === null) {
+    return null;
+  }
+  return typeof value === "string" ? { root: value, kind: "git" } : value;
+}
+
+/** `explainProjectRoot` result: the root, or the name of the gate that refused. */
+export type ProjectRootResolution = { ok: true; root: ProjectRoot } | { ok: false; gate: string };
+
+function refuseRoot(gate: string): ProjectRootResolution {
+  return { ok: false, gate };
+}
+
+/**
+ * The policy root rule with the NON-GIT FALLBACK, and the gate that refused
+ * when there is no root. Order (each step runs only when the earlier ones
+ * passed; none follows a link before the link scan accepted it):
+ * 1. lexical gate `isSafeLocalAbsolutePath` (no I/O, no git);
+ * 2. `gitDiscoveryPreflight` (links, `.git` gitfiles, `commondir`; a
+ *    missing path fails here, its realpath throws);
+ * 3. hardened git (`getMainWorktreePathHardened`); a returned main worktree
+ *    must pass the lexical gate and the link scan again: `git` root;
+ * 4. git found NO repository: when the pre-flight saw ANY `.git` entry on
+ *    the directory or an ancestor, refuse (git unavailable, timed out, or a
+ *    broken/untrusted repository: never fall back past a `.git`);
+ * 5. otherwise the canonical directory itself (`directory` root), unless it
+ *    is not an existing directory, its realpath fails the lexical gate or
+ *    the link scan (a mapped drive realpath'd to UNC), it is a filesystem
+ *    root, or it is the user's home directory (`os.homedir()`, canonical,
+ *    case-insensitive on Windows).
+ */
+export function explainProjectRoot(directory: string): ProjectRootResolution {
+  if (!isSafeLocalAbsolutePath(directory)) {
+    return refuseRoot("not a safe local absolute path (UNC, device, NT-namespace, relative or empty paths are refused)");
+  }
+  const preflight = runGitDiscoveryPreflight(directory);
+  if (!preflight.ok) {
+    return refuseRoot(
+      "the git discovery pre-flight failed (missing path, a non-local, dangling or looping link, or an unsafe .git entry or commondir pointer on the way)"
+    );
+  }
+  const main = getMainWorktreePathHardened(directory);
+  if (main !== null) {
+    if (!isSafeLocalAbsolutePath(main)) {
+      return refuseRoot("the repository's main worktree path is not a safe local absolute path");
+    }
+    const resolved = resolve(main);
+    if (!pathLinksAreLocal(resolved)) {
+      return refuseRoot("the repository's main worktree path has a non-local or broken link");
+    }
+    return { ok: true, root: { root: resolved, kind: "git" } };
+  }
+  if (preflight.sawDotGit) {
+    return refuseRoot(
+      "a .git entry exists on the way but git could not resolve the repository (git unavailable, timed out, or a broken or untrusted repository)"
+    );
+  }
+  return directoryFallbackRoot(directory);
+}
+
+/** Step 5 of `explainProjectRoot`: the non-git fallback root, or the refusing gate. */
+function directoryFallbackRoot(directory: string): ProjectRootResolution {
+  let real: string;
+  try {
+    real = realpathSync.native(directory);
+    if (!statSync(real).isDirectory()) {
+      return refuseRoot("not an existing directory");
+    }
+  } catch {
+    return refuseRoot("not an existing directory");
+  }
+  if (!isSafeLocalAbsolutePath(real) || !pathLinksAreLocal(real)) {
+    return refuseRoot("its canonical path is not a safe local absolute path");
+  }
+  if (dirname(real) === real) {
+    return refuseRoot("a filesystem root (no git repository)");
+  }
+  let home: string;
+  try {
+    home = canonicalPath(homedir());
+  } catch {
+    return refuseRoot("the home directory could not be determined (no git repository)");
+  }
+  if (canonicalPath(real) === home) {
+    return refuseRoot("the user's home directory (no git repository)");
+  }
+  return { ok: true, root: { root: real, kind: "directory" } };
+}
+
+/**
+ * Default `RootResolver` of the policy: `explainProjectRoot` without the
+ * reason (`git` root, non-git `directory` fallback root, or `null`).
+ */
+export function resolvePolicyRoot(directory: string): ProjectRoot | null {
+  const result = explainProjectRoot(directory);
+  return result.ok ? result.root : null;
+}
 
 /**
  * THE root rule, shared by the binding cache, Stage 1 and Stage 2: the
@@ -152,20 +308,17 @@ export type RootResolver = (directory: string) => string | null;
  * fsmonitor, no optional locks, no prompts, inherited GIT_DIR & co dropped;
  * normal discovery, so a repo subdirectory, the repo root and a linked
  * worktree all resolve to the same main worktree).
- * `null` (unresolvable: rejected path, not a git repo, git missing) means
- * no binding is ever recorded for it and the resolver takes the fail-closed
- * path (stricter of code default and GLOBAL receive policy, no allowList).
+ * `null` (unresolvable: rejected path, not a git repo, git missing).
+ * GIT ONLY: no non-git fallback. The policy itself (binding cache, Stage 1,
+ * Stage 2, `PolicySender.root`) uses `resolvePolicyRoot`, which adds the
+ * non-git `directory` fallback (`explainProjectRoot`); an unresolvable
+ * policy root means no binding is ever recorded and the resolver takes the
+ * fail-closed path (stricter of code default and GLOBAL receive policy, no
+ * allowList).
  */
 export function resolveProjectRoot(directory: string): string | null {
-  if (!isSafeLocalAbsolutePath(directory) || !gitDiscoveryPreflight(directory)) {
-    return null;
-  }
-  const main = getMainWorktreePathHardened(directory);
-  if (main === null || !isSafeLocalAbsolutePath(main)) {
-    return null;
-  }
-  const resolved = resolve(main);
-  return pathLinksAreLocal(resolved) ? resolved : null;
+  const result = explainProjectRoot(directory);
+  return result.ok && result.root.kind === "git" ? result.root.root : null;
 }
 
 /** Size cap for a `.git` gitfile or a `commondir` file read by the pre-flight. */
@@ -246,15 +399,25 @@ function commonDirIsLocal(gitDir: string): boolean {
  * Exported for tests.
  */
 export function gitDiscoveryPreflight(directory: string): boolean {
+  return runGitDiscoveryPreflight(directory).ok;
+}
+
+/**
+ * `gitDiscoveryPreflight` plus `sawDotGit`: `true` when ANY checked level
+ * had a `.git` entry (directory, gitfile, or anything else). The non-git
+ * fallback (`explainProjectRoot`) is only allowed when it is `false`.
+ */
+function runGitDiscoveryPreflight(directory: string): { ok: boolean; sawDotGit: boolean } {
   if (!pathLinksAreLocal(directory)) {
-    return false;
+    return { ok: false, sawDotGit: false };
   }
   const starts = [resolve(directory)];
   try {
     starts.push(realpathSync.native(directory));
   } catch {
-    return false;
+    return { ok: false, sawDotGit: false };
   }
+  let sawDotGit = false;
   const checked = new Set<string>();
   for (const start of starts) {
     let current = start;
@@ -262,8 +425,12 @@ export function gitDiscoveryPreflight(directory: string): boolean {
       const key = process.platform === "win32" ? current.toLowerCase() : current;
       if (!checked.has(key)) {
         checked.add(key);
-        if (!dotGitEntryIsLocal(current)) {
-          return false;
+        const entry = dotGitEntryState(current);
+        if (entry === "unsafe") {
+          return { ok: false, sawDotGit: true };
+        }
+        if (entry === "local") {
+          sawDotGit = true;
         }
       }
       const parent = dirname(current);
@@ -273,35 +440,39 @@ export function gitDiscoveryPreflight(directory: string): boolean {
       current = parent;
     }
   }
-  return true;
+  return { ok: true, sawDotGit };
 }
 
-/** `true` when `<dir>/.git` is absent, a plain directory, or a local gitfile. */
-function dotGitEntryIsLocal(dir: string): boolean {
+/**
+ * `absent` when `<dir>/.git` does not exist; `local` when it is a plain
+ * directory or a local gitfile (with a local `commondir`); `unsafe`
+ * otherwise (link, special file, uninspectable, non-local pointer).
+ */
+function dotGitEntryState(dir: string): "absent" | "local" | "unsafe" {
   const entry = join(dir, ".git");
   let stats;
   try {
     stats = lstatSync(entry);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR";
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "unsafe";
   }
   if (stats.isSymbolicLink()) {
-    return false;
+    return "unsafe";
   }
   if (stats.isDirectory()) {
-    return commonDirIsLocal(entry);
+    return commonDirIsLocal(entry) ? "local" : "unsafe";
   }
   if (!stats.isFile()) {
-    return false;
+    return "unsafe";
   }
   const gitDir = readGitPointer(entry, dir, "gitdir:");
-  return gitDir !== null && commonDirIsLocal(gitDir);
+  return gitDir !== null && commonDirIsLocal(gitDir) ? "local" : "unsafe";
 }
 
 /**
  * Canonical (realpath, case-folded on Windows) form of a root that already
- * passed `resolveProjectRoot` or the sender's host-resolved root; `null`
+ * passed `resolvePolicyRoot` or the sender's host-resolved root; `null`
  * when the string fails the lexical gate or the link scan
  * (`pathLinksAreLocal`, lstat/readlink only) before realpath runs.
  */
@@ -313,12 +484,13 @@ function canonicalRoot(root: string | null): string | null {
 }
 
 /**
- * Cache key for a directory: realpath of its project root, lower-cased on
- * Windows. `null` when the root is unresolvable (never bound, so Stage 1
- * always defers for it).
+ * Cache key for a directory: realpath of its project root (for a non-git
+ * fallback root: the canonical directory itself), lower-cased on Windows.
+ * `null` when the root is unresolvable (never bound, so Stage 1 always
+ * takes the provisional, fail-closed path for it).
  */
-export function bindingKey(directory: string, resolveRoot: RootResolver = resolveProjectRoot): string | null {
-  return canonicalRoot(resolveRoot(directory));
+export function bindingKey(directory: string, resolveRoot: RootResolver = resolvePolicyRoot): string | null {
+  return canonicalRoot(toProjectRoot(resolveRoot(directory))?.root ?? null);
 }
 
 /**
@@ -332,23 +504,28 @@ export function bindingKey(directory: string, resolveRoot: RootResolver = resolv
 export function recordBinding(
   directory: string,
   projectID: string,
-  resolveRoot: RootResolver = resolveProjectRoot
+  resolveRoot: RootResolver = resolvePolicyRoot
 ): void {
-  const root = resolveRoot(directory);
-  const key = canonicalRoot(root);
-  if (root === null || key === null || projectID.length === 0) {
+  const resolved = toProjectRoot(resolveRoot(directory));
+  const key = canonicalRoot(resolved?.root ?? null);
+  if (resolved === null || key === null || projectID.length === 0) {
     return;
   }
-  bindings.set(key, { projectID, root });
+  bindings.set(key, { projectID, root: resolved.root, kind: resolved.kind });
+}
+
+function lookupBindingEntry(directory: string, resolveRoot: RootResolver): Readonly<BindingEntry> | undefined {
+  const key = bindingKey(directory, resolveRoot);
+  return key === null ? undefined : bindings.get(key);
 }
 
 /** The bound projectID and root for `directory`, or `undefined`. */
 export function lookupBinding(
   directory: string,
-  resolveRoot: RootResolver = resolveProjectRoot
+  resolveRoot: RootResolver = resolvePolicyRoot
 ): Readonly<Binding> | undefined {
-  const key = bindingKey(directory, resolveRoot);
-  return key === null ? undefined : bindings.get(key);
+  const entry = lookupBindingEntry(directory, resolveRoot);
+  return entry === undefined ? undefined : { projectID: entry.projectID, root: entry.root };
 }
 
 /** Test helper: clear the binding cache. */
@@ -365,9 +542,10 @@ export interface PolicySender {
   projectID: string;
   /**
    * The sender's own project root from the SAME root rule on the HOST
-   * directory of the calling session: `resolveProjectRoot(caller.scope
-   * .directory)`. REQUIRED; `null` when unresolvable (not a git repo),
-   * which classifies every target as another project.
+   * directory of the calling session: `resolvePolicyRoot(caller.scope
+   * .directory)?.root` (a git root, or the non-git `directory` fallback
+   * root). REQUIRED; `null` when unresolvable (a refused gate), which
+   * classifies every target as another project.
    */
   root: string | null;
   /** `loadSettings(<sender project root>)`. */
@@ -376,7 +554,7 @@ export interface PolicySender {
 
 /** Injectable I/O, defaults to git + `loadSettings` (override in tests). */
 export interface PolicyDeps {
-  /** Directory -> project root, `null` when unresolvable (default `resolveProjectRoot`). */
+  /** Directory -> project root, `null` when unresolvable (default `resolvePolicyRoot`). */
   resolveRoot?: RootResolver;
   /** Receiver settings for a project root (default `loadSettings`). */
   loadReceiverSettings?: (root: string) => SessionManagerSettings;
@@ -401,15 +579,37 @@ export interface PolicyDecision {
    * unresolvable (fail-closed policy: project pins unknown, no substitution).
    */
   allowListIgnoredNoRoot: boolean;
+  /**
+   * `true` when the target is another project AND its root is a non-git
+   * `directory` fallback root: `receiverEffect` then includes
+   * `handoff.nonGitTargets` (stricter of the two).
+   */
+  nonGitTarget: boolean;
+  /** The receiver's effective `handoff.nonGitTargets` when `nonGitTarget`, else `null`. */
+  nonGitTargetsEffect: Effect | null;
   targetProjectID: string;
   /**
    * Root the receiver policy was read from; `null` = fail-closed policy
    * (stricter of code default and GLOBAL receive cell).
    */
   receiverRoot: string | null;
+  /**
+   * Stage 1 only: `true` when the target directory had NO host-recorded
+   * binding, so the projectID is unknown and the decision is provisional
+   * (classified by canonical root, `targetProjectID` is a placeholder).
+   * Never used for a pre-create prompt; Stage 2 stays authoritative.
+   */
+  provisional?: true;
 }
 
-/** Stage 1 pass-through for an unknown directory. */
+/** Placeholder `targetProjectID` of a provisional other-project Stage 1 decision. */
+export const UNBOUND_PROJECT_ID = "(unbound)";
+
+/**
+ * Stage 1 pass-through. No longer produced by `resolveStage1ByDirectory`
+ * (an unknown directory now gets a provisional decision); kept so a caller
+ * may still pass "no Stage 1 constraint" to Stage 2.
+ */
 export interface PolicyDefer {
   decision: "defer";
   stage: 1;
@@ -446,6 +646,10 @@ export interface Stage2Input extends PolicyDeps {
 interface ReceiverPolicy {
   /** Root the policy was read from; `null` = fail-closed policy. */
   root: string | null;
+  /** Kind of `root`; `null` with the fail-closed policy. */
+  kind: RootKind | null;
+  /** The receiver's effective `handoff.nonGitTargets` (applied only to a non-git other-project target). */
+  nonGitTargets: Effect;
   receive: HandoffSettings["receive"];
   /** The strictest ask/deny a project tier pinned `receive.otherProjects` to, or `null`. */
   pinnedOtherProjects: HandoffReceivePin;
@@ -468,6 +672,8 @@ function failClosedReceiverPolicy(deps: PolicyDeps): ReceiverPolicy {
   }
   return {
     root: null,
+    kind: null,
+    nonGitTargets: "deny",
     pinnedOtherProjects: null,
     receive: {
       sameProject: stricterEffect(DEFAULT_HANDOFF_RECEIVE.sameProject, global?.sameProject ?? "deny"),
@@ -477,12 +683,15 @@ function failClosedReceiverPolicy(deps: PolicyDeps): ReceiverPolicy {
   };
 }
 
-function receiverPolicyFor(root: string | null, deps: PolicyDeps): ReceiverPolicy {
+function receiverPolicyFor(root: ProjectRoot | null, deps: PolicyDeps): ReceiverPolicy {
   if (root !== null) {
     try {
-      const settings = (deps.loadReceiverSettings ?? loadSettings)(root);
+      const settings = (deps.loadReceiverSettings ?? loadSettings)(root.root);
       return {
-        root,
+        root: root.root,
+        kind: root.kind,
+        // A hand-built settings object (tests) may lack the key: code default.
+        nonGitTargets: settings.handoff.nonGitTargets ?? DEFAULT_HANDOFF_NON_GIT_TARGETS,
         receive: settings.handoff.receive,
         pinnedOtherProjects: getHandoffProvenance(settings).receivePinned.otherProjects,
       };
@@ -514,9 +723,11 @@ function decide(
   sender: PolicySender,
   targetProjectID: string,
   receiver: ReceiverPolicy,
-  stage: 1 | 2
+  stage: 1 | 2,
+  /** Provisional Stage 1 only: the classification by canonical root (projectID unknown). */
+  sameProjectByRoot?: boolean
 ): PolicyDecision {
-  const sameProject = isSameProject(sender, targetProjectID, receiver.root);
+  const sameProject = sameProjectByRoot ?? isSameProject(sender, targetProjectID, receiver.root);
   const send = sender.settings.handoff.send;
   const senderEffect = sameProject ? send.sameProject : send.otherProjects;
 
@@ -547,6 +758,14 @@ function decide(
     }
   }
 
+  // A non-git fallback root of ANOTHER project: the receiver cell is the
+  // stricter of the cell above (allowList included) and nonGitTargets.
+  // Same project (the caller's own directory) is unaffected.
+  const nonGitTarget = !sameProject && receiver.kind === "directory";
+  if (nonGitTarget) {
+    receiverEffect = stricterEffect(receiverEffect, receiver.nonGitTargets);
+  }
+
   return {
     decision: compose(senderEffect, receiverEffect),
     stage,
@@ -556,6 +775,8 @@ function decide(
     allowListHit,
     allowListBlockedByPin,
     allowListIgnoredNoRoot,
+    nonGitTarget,
+    nonGitTargetsEffect: nonGitTarget ? receiver.nonGitTargets : null,
     targetProjectID,
     receiverRoot: receiver.root,
   };
@@ -564,35 +785,69 @@ function decide(
 /**
  * Stage 1, before `session.create`. A directory with a host-recorded
  * binding gets the full decision for that projectID (receiver policy read
- * from the bound, host-resolved root); an unknown one returns `defer`.
- * Never looser than `defer`: Stage 2 still runs and decides.
+ * from the bound, host-resolved root).
+ *
+ * A directory WITHOUT a binding gets a PESSIMISTIC provisional decision
+ * (`provisional: true`), so a receiver deny is thrown before anything is
+ * created:
+ * - classification by canonical root: the target root (shared root rule)
+ *   canonically equal to the sender's own root = same project (presumed
+ *   `targetProjectID` = the sender's id); anything else, including an
+ *   unknown sender or target root, = another project
+ *   (`targetProjectID` = `UNBOUND_PROJECT_ID`);
+ * - receiver cell from `receiverPolicyFor(<target root>)`: the merged
+ *   settings of the target root (grants from the GLOBAL tier only, project
+ *   tiers tighten-only, pins apply, allowList substitution only without a
+ *   pin), or the fail-closed policy (stricter of code default and GLOBAL
+ *   cell, no allowList substitution) when the root is unresolvable or its
+ *   settings cannot be read; composed with the sender cell.
+ * Stage 2 still runs and is authoritative (tighten-only versus this one).
  */
 export function resolveStage1ByDirectory(input: Stage1Input): Stage1Result {
-  const binding = lookupBinding(input.targetDirectory, input.resolveRoot ?? resolveProjectRoot);
-  if (binding === undefined) {
-    return { decision: "defer", stage: 1, reason: "no host-recorded binding for the target directory" };
+  const resolveRoot = input.resolveRoot ?? resolvePolicyRoot;
+  const binding = lookupBindingEntry(input.targetDirectory, resolveRoot);
+  if (binding !== undefined) {
+    return decide(input.sender, binding.projectID, receiverPolicyFor({ root: binding.root, kind: binding.kind }, input), 1);
   }
-  return decide(input.sender, binding.projectID, receiverPolicyFor(binding.root, input), 1);
+
+  let targetRoot: ProjectRoot | null;
+  try {
+    targetRoot = toProjectRoot(resolveRoot(input.targetDirectory));
+  } catch {
+    targetRoot = null;
+  }
+  const receiver = receiverPolicyFor(targetRoot, input);
+  const senderKey = canonicalRoot(input.sender.root);
+  const sameProject = receiver.root !== null && senderKey !== null && senderKey === canonicalRoot(receiver.root);
+  const targetProjectID = sameProject ? input.sender.projectID : UNBOUND_PROJECT_ID;
+  return { ...decide(input.sender, targetProjectID, receiver, 1, sameProject), provisional: true };
 }
 
 /**
  * Stage 2, after `session.create`, with the real `created.projectID`.
  * AUTHORITATIVE: always run it. The receiver root comes from the shared
- * root rule (`resolveProjectRoot`) on the host-reported directory; when it
+ * root rule (`resolvePolicyRoot`, non-git fallback included, so
+ * `handoff.nonGitTargets` applies to a non-git other-project target here
+ * exactly as at Stage 1) on the host-reported directory; when it
  * cannot be resolved the fail-closed policy applies (stricter of code
  * default and GLOBAL receive cell). Tighten-only: the stricter of this
  * decision and the Stage 1 decision wins.
  */
 export function resolveStage2ByProjectId(input: Stage2Input): Stage2Result {
-  const root = (input.resolveRoot ?? resolveProjectRoot)(input.targetDirectory);
+  const root = toProjectRoot((input.resolveRoot ?? resolvePolicyRoot)(input.targetDirectory));
   const own = decide(input.sender, input.targetProjectID, receiverPolicyFor(root, input), 2);
 
   const stage1 = input.stage1;
   const stage1Decision = stage1 === undefined ? null : stage1.decision;
   const decision =
     stage1 === undefined || stage1.decision === "defer" ? own.decision : stricterEffect(own.decision, stage1.decision);
+  // A provisional Stage 1 had no projectID to compare: never a mismatch
+  // (its decision still tightens Stage 2 above).
   const bindingMismatch =
-    stage1 !== undefined && stage1.decision !== "defer" && stage1.targetProjectID !== input.targetProjectID;
+    stage1 !== undefined &&
+    stage1.decision !== "defer" &&
+    stage1.provisional !== true &&
+    stage1.targetProjectID !== input.targetProjectID;
 
   return { ...own, stage: 2, decision, stage1Decision, bindingMismatch };
 }

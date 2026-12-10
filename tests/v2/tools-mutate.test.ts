@@ -843,6 +843,248 @@ describe("V2 mutating and list tools", () => {
       });
     });
 
+    // Epic L / L3: both policy cells in every notify audit line, and the
+    // non-git target rule (handoff.nonGitTargets) before the mandatory assert.
+    describe("audit effects and non-git targets (Epic L)", () => {
+      const tempDirs: string[] = [];
+      const NOTIFY_CROSS = { crossProject: { enabled: true, tools: { session_notify: true } } };
+
+      afterEach(() => {
+        for (const dir of tempDirs.splice(0)) {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+
+      /** A plain directory OUTSIDE the git repository `root` (root itself is a repo here). */
+      function makeNonGitDirectory(): string {
+        const dir = mkdtempSync(join(tmpdir(), "sm-v2-notify-nongit-"));
+        tempDirs.push(dir);
+        return dir;
+      }
+
+      function setupWithNonGit(directory: string, extra: Partial<FakeOptions> = {}) {
+        return setup({
+          sessions: [
+            ...sessions(),
+            makeSession({ id: "ses_nongit", directory, projectID: "prj_nongit", title: "Non-git session" }),
+          ],
+          ...extra,
+        });
+      }
+
+      /** Open send/receive cells, so only `handoff.nonGitTargets` is left to decide. */
+      function nonGitGlobal(nonGitTargets?: string): void {
+        writeGlobalSettings({
+          ...NOTIFY_CROSS,
+          handoff: {
+            send: { otherProjects: "allow" },
+            receive: { otherProjects: "allow" },
+            ...(nonGitTargets !== undefined ? { nonGitTargets } : {}),
+          },
+        });
+      }
+
+      function writeTargetSettings(directory: string, settings: Record<string, unknown>): void {
+        mkdirSync(join(directory, ".opencode"), { recursive: true });
+        writeFileSync(join(directory, ".opencode", "opencode.jsonc"), opencodeConfig(settings), "utf8");
+      }
+
+      it("every audit line of an allowed same-project notify carries senderEffect and receiverEffect", async () => {
+        const fake = await setup();
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: "status?" });
+        expect(ok).toBe(true);
+
+        const lines = await auditLines();
+
+        // The policy line and the approved-outcome line.
+        expect(lines.length).toBeGreaterThanOrEqual(2);
+        for (const line of lines) {
+          expect(line.senderEffect).toBe("allow");
+          expect(line.receiverEffect).toBe("allow");
+        }
+      });
+
+      it("a sender ask is recorded as senderEffect ask (receiver allow)", async () => {
+        writeGlobalSettings({ handoff: { send: { sameProject: "ask" } } });
+        const fake = await setup();
+        await call(fake, "session_notify", { sessionId: "ses_target", text: "status?" });
+
+        const lines = await auditLines();
+
+        expect(lines.length).toBeGreaterThanOrEqual(2);
+        for (const line of lines) {
+          expect(line).toMatchObject({ effect: "ask", senderEffect: "ask", receiverEffect: "allow" });
+        }
+      });
+
+      it("a receiver-side deny line carries both effects (default send ask, receive deny)", async () => {
+        enableCrossProject("session_notify");
+        const fake = await setup({ assert: async () => {} });
+        await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        const lines = await auditLines();
+
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toMatchObject({ effect: "deny", senderEffect: "ask", receiverEffect: "deny" });
+      });
+
+      describe("a non-git target session", () => {
+        it("default nonGitTargets deny: refused BEFORE the mandatory assert, nothing is sent; the line has both effects", async () => {
+          nonGitGlobal();
+          const fake = await setupWithNonGit(makeNonGitDirectory(), { assert: async () => {} });
+
+          const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_nongit", text: SECRET_TEXT });
+
+          expect(ok).toBe(false);
+          expect(body.error).toContain("handoff.nonGitTargets");
+          expect(body.error).toContain("directory without a git repository");
+          expect(body.error).not.toContain(SECRET_TEXT);
+          expect(fake.asserts).toHaveLength(0);
+          expect(fake.prompts).toHaveLength(0);
+
+          const lines = await auditLines();
+          expect(lines).toHaveLength(1);
+          expect(lines[0]).toMatchObject({
+            kind: "notify",
+            effect: "deny",
+            senderEffect: "allow",
+            receiverEffect: "deny",
+            targetSessionID: "ses_nongit",
+            receiverProjectID: "prj_nongit",
+          });
+          expect(lines[0]).not.toHaveProperty("outcome");
+          expect(lines[0]).not.toHaveProperty("prompt");
+          expect(auditFileText()).not.toContain(SECRET_TEXT);
+        });
+
+        it("explicit nonGitTargets deny behaves the same", async () => {
+          nonGitGlobal("deny");
+          const fake = await setupWithNonGit(makeNonGitDirectory(), { assert: async () => {} });
+
+          const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_nongit", text: "x" });
+
+          expect(ok).toBe(false);
+          expect(body.error).toContain("handoff.nonGitTargets");
+          expect(fake.asserts).toHaveLength(0);
+        });
+
+        it("global ask: the existing assert runs exactly once, then the prompt is sent", async () => {
+          nonGitGlobal("ask");
+          const fake = await setupWithNonGit(makeNonGitDirectory());
+
+          const { ok } = await call(fake, "session_notify", { sessionId: "ses_nongit", text: "hello" });
+
+          expect(ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.asserts[0]).toMatchObject({ action: "session_notify", resources: ["ses_nongit"] });
+          expect(fake.prompts).toHaveLength(1);
+          const lines = await auditLines();
+          expect(lines.length).toBeGreaterThanOrEqual(2);
+          for (const line of lines) {
+            expect(line).toMatchObject({ effect: "ask", senderEffect: "allow", receiverEffect: "ask" });
+          }
+          expect(lines.some((line) => line.outcome === "approved")).toBe(true);
+        });
+
+        it("global ask: a rejected prompt sends nothing", async () => {
+          nonGitGlobal("ask");
+          const rejection = new Error("rejected by the human");
+          const fake = await setupWithNonGit(makeNonGitDirectory(), {
+            assert: () => {
+              throw rejection;
+            },
+          });
+
+          await expect(call(fake, "session_notify", { sessionId: "ses_nongit", text: "hello" })).rejects.toBe(rejection);
+
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.prompts).toHaveLength(0);
+        });
+
+        it("global allow: the notify assert is still mandatory (one prompt), the line says allow", async () => {
+          nonGitGlobal("allow");
+          const fake = await setupWithNonGit(makeNonGitDirectory());
+
+          const { ok } = await call(fake, "session_notify", { sessionId: "ses_nongit", text: "hello" });
+
+          expect(ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.prompts).toHaveLength(1);
+          const lines = await auditLines();
+          expect(lines.length).toBeGreaterThanOrEqual(2);
+          for (const line of lines) {
+            expect(line).toMatchObject({ effect: "allow", senderEffect: "allow", receiverEffect: "allow" });
+          }
+        });
+
+        it("a looser project value on the target is ignored (global ask stays ask)", async () => {
+          nonGitGlobal("ask");
+          const directory = makeNonGitDirectory();
+          writeTargetSettings(directory, { handoff: { nonGitTargets: "allow" } });
+          const fake = await setupWithNonGit(directory);
+
+          const { ok } = await call(fake, "session_notify", { sessionId: "ses_nongit", text: "hello" });
+
+          expect(ok).toBe(true);
+          const lines = await auditLines();
+          expect(lines.length).toBeGreaterThan(0);
+          expect(lines.every((line) => line.effect === "ask" && line.receiverEffect === "ask")).toBe(true);
+        });
+
+        it("a looser project value over the default deny is ignored: still refused before the assert", async () => {
+          nonGitGlobal();
+          const directory = makeNonGitDirectory();
+          writeTargetSettings(directory, { handoff: { nonGitTargets: "allow" } });
+          const fake = await setupWithNonGit(directory);
+
+          const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_nongit", text: "hello" });
+
+          expect(ok).toBe(false);
+          expect(body.error).toContain("handoff.nonGitTargets");
+          expect(fake.asserts).toHaveLength(0);
+          expect(fake.prompts).toHaveLength(0);
+        });
+
+        it("a stricter project value applies: global allow + project deny is refused before the assert", async () => {
+          nonGitGlobal("allow");
+          const directory = makeNonGitDirectory();
+          writeTargetSettings(directory, { handoff: { nonGitTargets: "deny" } });
+          const fake = await setupWithNonGit(directory);
+
+          const { ok } = await call(fake, "session_notify", { sessionId: "ses_nongit", text: "hello" });
+
+          expect(ok).toBe(false);
+          expect(fake.asserts).toHaveLength(0);
+          expect(fake.prompts).toHaveLength(0);
+        });
+
+        it("a config change takes effect in-process: ask -> deny on the next notify", async () => {
+          nonGitGlobal("ask");
+          const fake = await setupWithNonGit(makeNonGitDirectory());
+          expect((await call(fake, "session_notify", { sessionId: "ses_nongit", text: "one" })).ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+
+          nonGitGlobal("deny");
+
+          const second = await call(fake, "session_notify", { sessionId: "ses_nongit", text: "two" });
+          expect(second.ok).toBe(false);
+          expect(second.body.error).toContain("handoff.nonGitTargets");
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.prompts).toHaveLength(1);
+        });
+
+        it("does not apply to a target in a git repository (nonGitTargets deny, open cells: only the notify assert)", async () => {
+          nonGitGlobal("deny");
+          const fake = await setup();
+
+          const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "hello" });
+
+          expect(ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+        });
+      });
+    });
+
     describe("no logged entry above debug leaks the text on the deny paths", () => {
       it("warn level: receiver deny and timeout leave the text out of the plugin log", async () => {
         enableCrossProject("session_notify", { logLevel: "warn", handoff: { askTimeoutMs: 50 } });
@@ -865,6 +1107,8 @@ describe("V2 mutating and list tools", () => {
         const fake = await setup({ assert: async () => {} });
         await call(fake, "session_notify", { sessionId: "ses_other", text: SECRET_TEXT });
 
+        // Non-vacuous: the log must exist and hold this run's lines before "no text in it" means anything.
+        expect(pluginLog()).toContain("plugin initialised");
         expect(pluginLog()).not.toContain(SECRET_TEXT);
       });
     });

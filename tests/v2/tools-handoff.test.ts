@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, parse, resolve } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -752,7 +752,10 @@ describe("V2 session_handoff", () => {
         expect(ok).toBe(false);
         expect(body.error).toContain("the handoff policy denies it");
         expect(fake.asserts).toHaveLength(0);
-        expect(fake.removed).toHaveLength(1);
+        // Unbound target: the provisional Stage 1 decision (pin read from the
+        // target root) already denies, so nothing is created or removed.
+        expect(fake.created).toHaveLength(0);
+        expect(fake.removed).toHaveLength(0);
       });
 
       it("control: without the pin the allowList hit lets the same cross-project handoff through", async () => {
@@ -1064,7 +1067,771 @@ describe("V2 session_handoff", () => {
         const fake = await setup({ ...elsewhere(), assert: async () => {} });
         await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
 
+        // Non-vacuous: the log must exist and hold this run's lines before "no prompt in it" means anything.
+        expect(pluginLog()).toContain("plugin initialised");
         expect(pluginLog()).not.toContain(SECRET_PROMPT);
+      });
+    });
+  });
+
+  // ------------------------------------------------------------------------
+  // Epic L / L3: provisional Stage 1 for a target without a host-recorded
+  // binding, and non-git targets (handoff.nonGitTargets).
+  // ------------------------------------------------------------------------
+  describe("pre-create Stage 1 and non-git targets (Epic L)", () => {
+    const envLevelBackup = process.env.SESSION_MANAGER_LOG_LEVEL;
+    const SECRET_PROMPT = "SECRET_L3_PROMPT_MARKER_5d21";
+    const CROSS = { enabled: true, tools: { session_handoff: true } };
+    const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+    const PROVISIONAL_REASON = "no host-recorded binding: provisional pre-create decision";
+
+    beforeEach(() => {
+      delete process.env.SESSION_MANAGER_LOG_LEVEL;
+      resetBindingCache();
+    });
+
+    afterEach(() => {
+      if (envLevelBackup === undefined) delete process.env.SESSION_MANAGER_LOG_LEVEL;
+      else process.env.SESSION_MANAGER_LOG_LEVEL = envLevelBackup;
+      resetBindingCache();
+    });
+
+    /** A directory beside the project (outside it): a git repository or a plain directory. */
+    function makeTarget(name: string, kind: "git" | "plain"): string {
+      const dir = join(root, name);
+      mkdirSync(dir, { recursive: true });
+      if (kind === "git") initGitRepo(dir);
+      return dir;
+    }
+
+    /** The fake host gives `target` the project `id`; every other directory keeps the sender's project. */
+    function hostSays(target: string, id: string): Pick<FakeOptions, "projectForDirectory"> {
+      return {
+        projectForDirectory: (directory) =>
+          resolve(directory).toLowerCase() === resolve(target).toLowerCase() ? id : "prj_current",
+      };
+    }
+
+    /**
+     * Global settings with cross-project reach and open send/receive cells, so the only
+     * thing left to decide is `handoff.nonGitTargets` (`undefined` = not set, default deny).
+     */
+    function nonGitGlobal(nonGitTargets?: string, handoff: Record<string, unknown> = {}): void {
+      writeGlobalSettings({
+        crossProject: CROSS,
+        handoff: {
+          send: { otherProjects: "allow" },
+          receive: { otherProjects: "allow" },
+          ...(nonGitTargets !== undefined ? { nonGitTargets } : {}),
+          ...handoff,
+        },
+      });
+    }
+
+    /** `<dir>/.opencode/opencode.jsonc` with plugin options (a project tier of the RECEIVER). */
+    function writeTargetSettings(dir: string, settings: unknown): void {
+      mkdirSync(join(dir, ".opencode"), { recursive: true });
+      writeFileSync(join(dir, ".opencode", "opencode.jsonc"), opencodeConfig(settings), "utf8");
+    }
+
+    async function audit() {
+      const store = createPermissionStore();
+      await store.flush();
+      return (await store.read("ses_caller")).filter((line) => line.kind === "handoff");
+    }
+
+    function rawAudit(): string {
+      return readFileSync(createPermissionStore().filePath("ses_caller"), "utf8");
+    }
+
+    function pluginLog(): string {
+      try {
+        return readFileSync(join(root, "home", ".local", "share", "opencode", "log", "session-manager.log"), "utf8");
+      } catch {
+        return "";
+      }
+    }
+
+    // ----------------------------------------------------------------------
+    // (a) provisional Stage 1 deny of an unbound other-project git target
+    // ----------------------------------------------------------------------
+    describe("provisional Stage 1 deny of an unbound target", () => {
+      it("denies before create: no session, no remove, no prompt; the audit line has both effects and no prompt text", async () => {
+        writeGlobalSettings({ crossProject: CROSS });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT, directory: target });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("the handoff policy denies it");
+        expect(body.error).toContain("another project");
+        expect(body.error).toContain("nothing was created");
+        expect(body.error).not.toContain(SECRET_PROMPT);
+        expect(fake.created).toHaveLength(0);
+        expect(fake.removed).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+
+        const lines = await audit();
+        expect(lines.length).toBeGreaterThan(0);
+        const deny = lines.find((line) => line.stage === 1 && line.effect === "deny");
+        expect(deny).toBeDefined();
+        expect(deny).toMatchObject({
+          kind: "handoff",
+          sessionID: "ses_caller",
+          stage: 1,
+          effect: "deny",
+          senderEffect: "ask",
+          receiverEffect: "deny",
+          senderProjectID: "prj_current",
+          reason: PROVISIONAL_REASON,
+        });
+        // The receiver's project is unknown before create: no receiverProjectID is invented.
+        expect(deny).not.toHaveProperty("receiverProjectID");
+        expect(deny?.promptDigest).toMatch(/^[0-9a-f]{64}$/);
+        expect(deny).not.toHaveProperty("prompt");
+        expect(lines.filter((line) => line.stage === 2)).toHaveLength(0);
+
+        // No prompt text at info: not in the store file, not in the plugin log.
+        expect(rawAudit()).not.toContain(SECRET_PROMPT);
+        const log = pluginLog();
+        expect(log).toContain("denied by the handoff policy (stage 1)");
+        expect(log).not.toContain(SECRET_PROMPT);
+      });
+
+      it("the digest matches the text that was NOT sent, and the prompt is stored only at debug", async () => {
+        writeGlobalSettings({ crossProject: CROSS, logLevel: "debug" });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup({ assert: async () => {} });
+
+        await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT, directory: target });
+
+        const deny = (await audit()).find((line) => line.stage === 1 && line.effect === "deny");
+        expect(deny?.prompt).toContain(SECRET_PROMPT);
+        expect(deny?.prompt?.startsWith("[from session ses_caller] ")).toBe(true);
+        expect(deny?.promptDigest).toBe(sha256(deny?.prompt ?? ""));
+        expect(fake.created).toHaveLength(0);
+      });
+
+      it("a sender deny is a provisional Stage 1 deny too (sender cell deny, receiver cell allow)", async () => {
+        nonGitGlobal(undefined, { send: { otherProjects: "deny" } });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("nothing was created");
+        expect(fake.created).toHaveLength(0);
+        const deny = (await audit()).find((line) => line.stage === 1);
+        expect(deny).toMatchObject({ effect: "deny", senderEffect: "deny", receiverEffect: "allow" });
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // (b) a global allow never causes a Stage 1 deny
+    // ----------------------------------------------------------------------
+    describe("a global receive allow / allowList hit never causes a Stage 1 deny", () => {
+      it("receive.otherProjects allow, sender cell ask, same host id: created, exactly ONE prompt (the policy ask)", async () => {
+        writeGlobalSettings({ crossProject: CROSS, handoff: { receive: { otherProjects: "allow" } } });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.removed).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.asserts[0]).toMatchObject({
+          action: "session_handoff",
+          resources: [`prj_current -> prj_current:${body.sessionId}`],
+          metadata: { policy: { decision: "ask", sameProject: false, senderEffect: "ask", receiverEffect: "allow" } },
+        });
+        expect(fake.prompts).toHaveLength(1);
+
+        const lines = await audit();
+        expect(lines.some((line) => line.stage === 1 && line.effect === "deny")).toBe(false);
+        const stage2 = lines.find((line) => line.stage === 2 && line.outcome === "approved");
+        expect(stage2).toMatchObject({ effect: "ask", senderEffect: "ask", receiverEffect: "allow", receiverProjectID: "prj_current" });
+      });
+
+      it("receive.otherProjects allow AND send.otherProjects allow: created with ZERO prompts", async () => {
+        writeGlobalSettings({
+          crossProject: CROSS,
+          handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow" } },
+        });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(1);
+        expect((await audit()).some((line) => line.stage === 1 && line.effect === "deny")).toBe(false);
+      });
+
+      it("an allowList hit with the sender id (sender cell allow), host reports another project: one ADR 0004 prompt, no Stage 1 deny", async () => {
+        writeGlobalSettings({
+          crossProject: CROSS,
+          handoff: { send: { otherProjects: "allow" }, receive: { allowList: ["prj_current"] } },
+        });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup(hostSays(target, "prj_elsewhere"));
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.asserts[0]).toMatchObject({
+          resources: [`prj_current -> prj_elsewhere:${body.sessionId}`],
+          metadata: { crossProject: true, targetProjectID: "prj_elsewhere" },
+        });
+        expect((await audit()).some((line) => line.stage === 1 && line.effect === "deny")).toBe(false);
+      });
+
+      it("an allowList hit with the default sender cell (ask), same host id: exactly one prompt", async () => {
+        writeGlobalSettings({ crossProject: CROSS, handoff: { receive: { allowList: ["prj_current"] } } });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(1);
+      });
+
+      it("control: the same target without any grant IS denied at Stage 1", async () => {
+        writeGlobalSettings({ crossProject: CROSS });
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(false);
+        expect(fake.created).toHaveLength(0);
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // (c) bound target (recordBinding) with a project pin: Stage 2 path end to end
+    // ----------------------------------------------------------------------
+    describe("bound target with a project pin on receive.otherProjects", () => {
+      const GRANT_AND_TRUST = {
+        crossProject: CROSS,
+        handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "ask", allowList: ["prj_current"] } },
+      };
+
+      it("a project 'ask' pin blocks the allowList substitution through Stage 1 AND Stage 2: one prompt, mismatch recorded", async () => {
+        writeGlobalSettings(GRANT_AND_TRUST);
+        const target = makeTarget("pinned", "git");
+        writeTargetSettings(target, { handoff: { receive: { otherProjects: "ask" } } });
+        // The recorded binding differs from the id the host later reports for the created session.
+        recordBinding(target, "prj_stale");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.asserts[0].metadata.policy).toMatchObject({
+          decision: "ask",
+          allowListHit: true,
+          allowListBlockedByPin: true,
+          receiverEffect: "ask",
+          sameProject: false,
+        });
+        expect(fake.prompts).toHaveLength(1);
+
+        // Stage 2 writes the policy line first (with the mismatch reason), then the ask outcome line.
+        const lines = await audit();
+        expect(lines.find((line) => line.stage === 2 && line.outcome === undefined)).toMatchObject({
+          effect: "ask",
+          senderEffect: "allow",
+          receiverEffect: "ask",
+          reason: "stage 1 binding projectID differs from created.projectID",
+        });
+        expect(lines.find((line) => line.stage === 2 && line.outcome === "approved")).toMatchObject({
+          effect: "ask",
+          senderEffect: "allow",
+          receiverEffect: "ask",
+        });
+      });
+
+      it("control: without the pin the allowList hit lets the same bound handoff through with ZERO prompts", async () => {
+        writeGlobalSettings(GRANT_AND_TRUST);
+        const target = makeTarget("pinned", "git");
+        recordBinding(target, "prj_stale");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(0);
+      });
+
+      it("a project 'deny' pin on a bound target denies at Stage 1: nothing created, the audit line names the bound project", async () => {
+        writeGlobalSettings({
+          crossProject: CROSS,
+          handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow", allowList: ["prj_current"] } },
+        });
+        const target = makeTarget("pinned", "git");
+        writeTargetSettings(target, { handoff: { receive: { otherProjects: "deny" } } });
+        recordBinding(target, "prj_elsewhere");
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("nothing was created");
+        expect(fake.created).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(0);
+        const deny = (await audit()).find((line) => line.stage === 1 && line.effect === "deny");
+        expect(deny).toMatchObject({ senderEffect: "allow", receiverEffect: "deny", receiverProjectID: "prj_elsewhere" });
+        expect(deny).not.toHaveProperty("reason");
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // (d) non-git targets: handoff.nonGitTargets
+    // ----------------------------------------------------------------------
+    describe("handoff.nonGitTargets", () => {
+      it.each([
+        ["not set (default)", undefined],
+        ["explicit deny", "deny"],
+      ])("%s: denied before create; the error names handoff.nonGitTargets; stage 1 audit line has both effects", async (_label, value) => {
+        nonGitGlobal(value);
+        const target = makeTarget("nongit", "plain");
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT, directory: target });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("handoff.nonGitTargets");
+        expect(body.error).toContain("directory without a git repository");
+        expect(body.error).toContain("nothing was created");
+        expect(fake.created).toHaveLength(0);
+        expect(fake.removed).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+
+        const lines = await audit();
+        expect(lines.length).toBeGreaterThan(0);
+        expect(lines.find((line) => line.stage === 1)).toMatchObject({
+          kind: "handoff",
+          effect: "deny",
+          senderEffect: "allow",
+          receiverEffect: "deny",
+          reason: PROVISIONAL_REASON,
+        });
+        expect(rawAudit()).not.toContain(SECRET_PROMPT);
+      });
+
+      it("a sender deny still composes with an allow: nonGitTargets allow + send.otherProjects deny is denied at Stage 1", async () => {
+        nonGitGlobal("allow", { send: { otherProjects: "deny" } });
+        const target = makeTarget("nongit", "plain");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(false);
+        expect(fake.created).toHaveLength(0);
+        expect((await audit()).find((line) => line.stage === 1)).toMatchObject({ senderEffect: "deny", receiverEffect: "allow" });
+      });
+
+      describe("ask: exactly one prompt, then created", () => {
+        it("host gives the non-git directory the sender's project id: one policy prompt", async () => {
+          nonGitGlobal("ask");
+          const target = makeTarget("nongit", "plain");
+          const fake = await setup();
+
+          const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(true);
+          expect(fake.created).toHaveLength(1);
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.asserts[0]).toMatchObject({
+            resources: [`prj_current -> prj_current:${body.sessionId}`],
+            metadata: {
+              policy: { decision: "ask", sameProject: false, nonGitTarget: true, senderEffect: "allow", receiverEffect: "ask" },
+            },
+          });
+          expect(fake.prompts).toHaveLength(1);
+          expect((await audit()).find((line) => line.stage === 2 && line.outcome === "approved")).toMatchObject({
+            effect: "ask",
+            senderEffect: "allow",
+            receiverEffect: "ask",
+          });
+        });
+
+        it("host gives it another project id: still ONE prompt (the cross-project prompt carries the policy)", async () => {
+          nonGitGlobal("ask");
+          const target = makeTarget("nongit", "plain");
+          const fake = await setup(hostSays(target, "prj_nongit"));
+
+          const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.asserts[0]).toMatchObject({
+            resources: [`prj_current -> prj_nongit:${body.sessionId}`],
+            metadata: { crossProject: true, policy: { decision: "ask", nonGitTarget: true, receiverEffect: "ask" } },
+          });
+          expect(fake.prompts).toHaveLength(1);
+        });
+
+        it("a rejected prompt removes the created session and sends nothing", async () => {
+          nonGitGlobal("ask");
+          const target = makeTarget("nongit", "plain");
+          const rejection = new Error("rejected by the human");
+          const fake = await setup({
+            assert: () => {
+              throw rejection;
+            },
+          });
+
+          await expect(call(fake, "session_handoff", { title: "t", prompt: "p", directory: target })).rejects.toBe(rejection);
+
+          expect(fake.created).toHaveLength(1);
+          expect(fake.removed).toHaveLength(1);
+          expect(fake.prompts).toHaveLength(0);
+        });
+      });
+
+      describe("allow with allow cells: proceeds", () => {
+        it("host gives the sender's project id: no prompt at all", async () => {
+          nonGitGlobal("allow");
+          const target = makeTarget("nongit", "plain");
+          const fake = await setup();
+
+          const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(true);
+          expect(fake.created).toHaveLength(1);
+          expect(fake.asserts).toHaveLength(0);
+          expect(fake.prompts).toHaveLength(1);
+          expect(fake.created[0].location).toEqual({ directory: resolve(target) });
+        });
+
+        it("host gives it another project id: the ADR 0004 cross-project prompt still applies (one prompt)", async () => {
+          nonGitGlobal("allow");
+          const target = makeTarget("nongit", "plain");
+          const fake = await setup(hostSays(target, "prj_nongit"));
+
+          const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.asserts[0].metadata).toMatchObject({
+            crossProject: true,
+            policy: { decision: "allow", nonGitTarget: true, receiverEffect: "allow" },
+          });
+          expect(body.projectId).toBe("prj_nongit");
+          expect(fake.prompts).toHaveLength(1);
+        });
+      });
+
+      describe("project tier of the receiving (non-git) directory", () => {
+        it("a looser project value is ignored: global ask stays ask (one prompt)", async () => {
+          nonGitGlobal("ask");
+          const target = makeTarget("nongit", "plain");
+          writeTargetSettings(target, { handoff: { nonGitTargets: "allow" } });
+          const fake = await setup();
+
+          const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+          expect(fake.asserts[0].metadata.policy).toMatchObject({ receiverEffect: "ask" });
+        });
+
+        it("a looser project value over the default deny is ignored: still denied", async () => {
+          nonGitGlobal();
+          const target = makeTarget("nongit", "plain");
+          writeTargetSettings(target, { handoff: { nonGitTargets: "allow" } });
+          const fake = await setup();
+
+          const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(false);
+          expect(body.error).toContain("handoff.nonGitTargets");
+          expect(fake.created).toHaveLength(0);
+        });
+
+        it("a stricter project value applies: global allow + project deny is denied", async () => {
+          nonGitGlobal("allow");
+          const target = makeTarget("nongit", "plain");
+          writeTargetSettings(target, { handoff: { nonGitTargets: "deny" } });
+          const fake = await setup();
+
+          const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(false);
+          expect(body.error).toContain("handoff.nonGitTargets");
+          expect(fake.created).toHaveLength(0);
+          expect(fake.asserts).toHaveLength(0);
+        });
+
+        it("a stricter project value applies: global allow + project ask asks once", async () => {
+          nonGitGlobal("allow");
+          const target = makeTarget("nongit", "plain");
+          writeTargetSettings(target, { handoff: { nonGitTargets: "ask" } });
+          const fake = await setup();
+
+          const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+          expect(ok).toBe(true);
+          expect(fake.asserts).toHaveLength(1);
+        });
+      });
+
+      it("does not apply to another project whose root is a git repository", async () => {
+        nonGitGlobal("deny");
+        const target = makeTarget("gitrepo", "git");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(0);
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // (e) refused directories keep refusing, naming the gate; nothing created
+    // ----------------------------------------------------------------------
+    describe("refused directories", () => {
+      beforeEach(() => {
+        // Reach is granted, so every refusal below comes from the directory gates, not the reach gate.
+        nonGitGlobal("allow");
+      });
+
+      async function refused(directory: string) {
+        const fake = await setup({ assert: async () => {} });
+        const result = await call(fake, "session_handoff", { title: "t", prompt: "p", directory });
+        expect(result.ok).toBe(false);
+        expect(fake.created).toHaveLength(0);
+        expect(fake.removed).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+        return result.body.error as string;
+      }
+
+      it("a filesystem root", async () => {
+        expect(await refused(parse(root).root)).toContain("is a filesystem root");
+      });
+
+      it("the user's home directory (no git repository): the error names the home-directory gate", async () => {
+        const error = await refused(join(root, "home"));
+
+        expect(error).toContain("no safe project root could be resolved");
+        expect(error).toContain("home directory");
+      });
+
+      it("a missing path", async () => {
+        expect(await refused(join(root, "does-not-exist"))).toContain("not found on disk");
+      });
+
+      it("a file", async () => {
+        const file = join(root, "afile.txt");
+        writeFileSync(file, "x", "utf8");
+
+        expect(await refused(file)).toContain("not found on disk");
+      });
+
+      it("a hostile .git gitfile (UNC gitdir) outside the project: the pre-flight gate", async () => {
+        const hostile = makeTarget("hostile-out", "plain");
+        writeFileSync(join(hostile, ".git"), "gitdir: \\\\host\\share\\x\n", "utf8");
+
+        const error = await refused(hostile);
+
+        expect(error).toContain("no safe project root could be resolved");
+        expect(error).toContain("pre-flight");
+      });
+
+      it("an empty .git directory (a broken repository) never falls back to a non-git target, even with nonGitTargets allow", async () => {
+        const broken = makeTarget("broken-out", "plain");
+        mkdirSync(join(broken, ".git"));
+
+        const error = await refused(broken);
+
+        expect(error).toContain("no safe project root could be resolved");
+        expect(error).toContain(".git entry exists");
+      });
+
+      it("a plain subdirectory below a broken .git ancestor", async () => {
+        const broken = makeTarget("broken-parent", "plain");
+        mkdirSync(join(broken, ".git"));
+        const child = join(broken, "child");
+        mkdirSync(child);
+
+        expect(await refused(child)).toContain(".git entry exists");
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // (f) a handoff within the caller's OWN non-git directory
+    // ----------------------------------------------------------------------
+    describe("the caller's own non-git directory", () => {
+      let own: string;
+
+      beforeEach(() => {
+        own = join(root, "own-nongit");
+        mkdirSync(own, { recursive: true });
+      });
+
+      function setupOwn() {
+        return setupPlugin({
+          directory: own,
+          sessions: [makeSession({ id: "ses_caller", directory: own })],
+          messages: { ses_caller: [] },
+        });
+      }
+
+      it("works with the defaults and zero prompts (default target = the caller's directory)", async () => {
+        const fake = await setupOwn();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.created[0].location).toEqual({ directory: resolve(own) });
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(1);
+      });
+
+      it("works with the caller's directory given explicitly, zero prompts", async () => {
+        const fake = await setupOwn();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: own });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(0);
+      });
+
+      it("is unaffected by a global nonGitTargets deny", async () => {
+        writeGlobalSettings({ handoff: { nonGitTargets: "deny" } });
+        const fake = await setupOwn();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(0);
+      });
+
+      it("a SUBDIRECTORY of it is another project: denied by the defaults before create", async () => {
+        const sub = join(own, "sub");
+        mkdirSync(sub);
+        const fake = await setupOwn();
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: sub });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("handoff.nonGitTargets");
+        expect(body.error).toContain("nothing was created");
+        expect(fake.created).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(0);
+      });
+
+      it("control: the same subdirectory proceeds once nonGitTargets and the cells allow it", async () => {
+        writeGlobalSettings({
+          handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: "allow" }, nonGitTargets: "allow" },
+        });
+        const sub = join(own, "sub");
+        mkdirSync(sub);
+        const fake = await setupOwn();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: sub });
+
+        expect(ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // (g) in-process config change, no resetSettingsCache
+    // ----------------------------------------------------------------------
+    describe("a config change takes effect in-process (no resetSettingsCache)", () => {
+      const cells = (receiveOtherProjects: string) => ({
+        crossProject: CROSS,
+        handoff: { send: { otherProjects: "allow" }, receive: { otherProjects: receiveOtherProjects } },
+      });
+
+      it("global receive.otherProjects ask -> deny: the next handoff is denied", async () => {
+        writeGlobalSettings(cells("ask"));
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const first = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(first.ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.created).toHaveLength(1);
+
+        writeGlobalSettings(cells("deny"));
+
+        const second = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(second.ok).toBe(false);
+        expect(second.body.error).toContain("the handoff policy denies it");
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(1);
+      });
+
+      it("global receive.otherProjects deny -> allow: the next handoff goes through", async () => {
+        writeGlobalSettings(cells("deny"));
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const first = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(first.ok).toBe(false);
+        expect(fake.created).toHaveLength(0);
+
+        writeGlobalSettings(cells("allow"));
+
+        const second = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(second.ok).toBe(true);
+        expect(fake.created).toHaveLength(1);
+      });
+
+      it("a tightening in the target's project tier is seen by the next handoff", async () => {
+        writeGlobalSettings(cells("allow"));
+        const target = makeTarget("elsewhere", "git");
+        const fake = await setup();
+
+        const first = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(first.ok).toBe(true);
+
+        writeTargetSettings(target, { handoff: { receive: { otherProjects: "deny" } } });
+
+        const second = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(second.ok).toBe(false);
+        expect(second.body.error).toContain("the handoff policy denies it");
+        expect(fake.created).toHaveLength(1);
+      });
+
+      it("global nonGitTargets ask -> deny: the next non-git handoff is denied", async () => {
+        nonGitGlobal("ask");
+        const target = makeTarget("nongit", "plain");
+        const fake = await setup();
+
+        const first = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(first.ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+
+        nonGitGlobal("deny");
+
+        const second = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: target });
+        expect(second.ok).toBe(false);
+        expect(second.body.error).toContain("handoff.nonGitTargets");
+        expect(fake.created).toHaveLength(1);
+        expect(fake.asserts).toHaveLength(1);
       });
     });
   });
