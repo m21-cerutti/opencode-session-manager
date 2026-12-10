@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resetLogger } from "../../src/runtime/logger";
 import { createPermissionStore, permissionsDirectory } from "../../src/runtime/permissions";
 import { resetSettingsCache } from "../../src/runtime/settings";
-import { call, makeSession, setupPlugin } from "./fake-context";
+import { call, makeSession, opencodeConfig, setupPlugin } from "./fake-context";
 
 const TRANSCRIPT = [
   { id: "m1", type: "user", time: { created: 1_000 }, text: "read it" },
@@ -254,8 +254,8 @@ describe("session_permissions tool", () => {
     const dir = join(home, ".config", "opencode");
     await mkdir(dir, { recursive: true });
     await writeFile(
-      join(dir, "session-manager.jsonc"),
-      JSON.stringify({ crossProject: { enabled: true, tools: { session_permissions: true } } }),
+      join(dir, "opencode.jsonc"),
+      opencodeConfig({ crossProject: { enabled: true, tools: { session_permissions: true } } }),
       "utf8"
     );
     const fake = await setup();

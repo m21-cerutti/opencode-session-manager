@@ -147,17 +147,43 @@ describe("logger", () => {
   });
 
   describe("configuration", () => {
-    it("reads logLevel and logFile from .opencode/session-manager.jsonc", () => {
-      const dir = makeTempDir();
+    // The global `~/.config/opencode/opencode.jsonc` is read too: point the
+    // home directory at a throwaway dir so the real machine config never leaks in.
+    const homeBackup = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    let home: string;
+
+    beforeEach(() => {
+      home = makeTempDir();
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+    });
+
+    afterEach(() => {
+      process.env.HOME = homeBackup.HOME;
+      process.env.USERPROFILE = homeBackup.USERPROFILE;
+    });
+
+    /** `opencode.jsonc` text with `options` as this plugin's `plugins[].options`. */
+    function pluginConfig(options: string): string {
+      return `{
+        // comments are allowed
+        "plugins": [{ "package": "opencode-session-manager", "options": ${options} }]
+      }`;
+    }
+
+    function writeProjectConfig(dir: string, content: string): void {
       mkdirSync(join(dir, ".opencode"), { recursive: true });
-      writeFileSync(
-        join(dir, ".opencode", "session-manager.jsonc"),
-        `{
-          // comments are allowed
+      writeFileSync(join(dir, ".opencode", "opencode.jsonc"), content, "utf8");
+    }
+
+    it("reads logLevel and logFile from .opencode/opencode.jsonc plugin options", () => {
+      const dir = makeTempDir();
+      writeProjectConfig(
+        dir,
+        pluginConfig(`{
           "logLevel": "debug",
           "logFile": true
-        }`,
-        "utf8"
+        }`)
       );
 
       expect(readLoggerConfig(dir)).toEqual({ logLevel: "debug", logFile: true });
@@ -166,23 +192,36 @@ describe("logger", () => {
       expect(getLogLevel()).toBe("debug");
     });
 
+    it("reads logLevel and logFile from the GLOBAL opencode.jsonc too", () => {
+      const globalDir = join(home, ".config", "opencode");
+      mkdirSync(globalDir, { recursive: true });
+      writeFileSync(join(globalDir, "opencode.jsonc"), pluginConfig(`{ "logLevel": "warn" }`), "utf8");
+      const dir = makeTempDir();
+
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "warn" });
+      configureLogger({ directory: dir });
+      expect(getLogLevel()).toBe("warn");
+    });
+
     it("returns nothing for a missing or malformed config file", () => {
       const dir = makeTempDir();
       expect(readLoggerConfig(dir)).toEqual({});
 
+      writeProjectConfig(dir, `{ "plugins": [{ "package": "opencode-session-manager", "options": { "logLevel": "debug" } }`);
+      expect(readLoggerConfig(dir)).toEqual({});
+    });
+
+    it("ignores the legacy session-manager.jsonc", () => {
+      const dir = makeTempDir();
       mkdirSync(join(dir, ".opencode"), { recursive: true });
-      writeFileSync(join(dir, ".opencode", "session-manager.jsonc"), "{ not json", "utf8");
+      writeFileSync(join(dir, ".opencode", "session-manager.jsonc"), `{ "logLevel": "debug" }`, "utf8");
+
       expect(readLoggerConfig(dir)).toEqual({});
     });
 
     it("ignores an unknown level in the config file", () => {
       const dir = makeTempDir();
-      mkdirSync(join(dir, ".opencode"), { recursive: true });
-      writeFileSync(
-        join(dir, ".opencode", "session-manager.jsonc"),
-        `{ "logLevel": "verbose" }`,
-        "utf8"
-      );
+      writeProjectConfig(dir, pluginConfig(`{ "logLevel": "verbose" }`));
 
       expect(readLoggerConfig(dir)).toEqual({});
       configureLogger({ directory: dir });
@@ -191,17 +230,21 @@ describe("logger", () => {
 
     it("lets the env override beat the config file", () => {
       const dir = makeTempDir();
-      mkdirSync(join(dir, ".opencode"), { recursive: true });
-      writeFileSync(
-        join(dir, ".opencode", "session-manager.jsonc"),
-        `{ "logLevel": "error" }`,
-        "utf8"
-      );
+      writeProjectConfig(dir, pluginConfig(`{ "logLevel": "error" }`));
 
       process.env.SESSION_MANAGER_LOG_LEVEL = "debug";
       configureLogger({ directory: dir, level: "warn" });
 
       expect(getLogLevel()).toBe("debug");
+    });
+
+    it("lets an explicit level option beat the config file", () => {
+      const dir = makeTempDir();
+      writeProjectConfig(dir, pluginConfig(`{ "logLevel": "error" }`));
+
+      configureLogger({ directory: dir, level: "warn" });
+
+      expect(getLogLevel()).toBe("warn");
     });
 
     it("attaches a sink after configuration", () => {

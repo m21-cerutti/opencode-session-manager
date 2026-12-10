@@ -113,6 +113,9 @@ version or date is set yet.
   model is kept.
 - **Tools register through `ctx.tool.transform` + `editor.add`** with plain JSON
   Schema input and `codemode: false`.
+- `session_handoff`: the "cannot be used for a handoff" error now adds
+  "Subagents only run inside a parent session: hand off to a primary agent
+  instead." when the target agent has `mode: "subagent"` (not for hidden agents).
 - `tsup` keeps `@opencode/*` and `effect` external (the host provides them).
 - `scripts/setup-dev.ts` wires the V2 dev build (junction + `plugins/`
   re-export); see the README.

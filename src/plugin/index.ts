@@ -69,7 +69,15 @@ import {
   type RecorderContext,
 } from "../runtime/permissions";
 import { checkProjectAccess, sessionNotAccessibleMessage, type CallerScope } from "../runtime/scope";
-import { isCrossProjectAllowed, loadSettings, resolveExportDirectory } from "../runtime/settings";
+import {
+  assertNoLinksBelow,
+  isCrossProjectAllowed,
+  isProjectSubdirectoryTrusted,
+  isWithinDirectory,
+  isWithinProjectSubdirectory,
+  loadSettings,
+  resolveExportDirectory,
+} from "../runtime/settings";
 import {
   ENTRY_KINDS,
   exportJson,
@@ -279,7 +287,7 @@ const PROJECT_ID_PROPERTY = {
   type: "string",
   description:
     "Project ID to scope to (defaults to the calling session's project). Another project needs " +
-    "crossProject.enabled plus the tool's crossProject.tools flag in the global ~/.config/opencode/session-manager.jsonc. " +
+    "crossProject.enabled plus the tool's crossProject.tools flag in the global ~/.config/opencode/opencode.jsonc plugins[].options. " +
     "Sessions outside the resolved project are always dropped from the result.",
 } as const;
 
@@ -294,12 +302,23 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
   // file must not make the plugin append to arbitrary paths.
   const loggerConfig = readLoggerConfig(pluginDirectory);
   const defaultPath = defaultLogFilePath();
+  const projectLogRoot = join(pluginDirectory, ".opencode");
   let logPath = defaultPath;
   let rejectedLogFile: string | null = null;
+  let projectLogRootTrusted = true;
   if (typeof loggerConfig.logFile === "string" && loggerConfig.logFile.length > 0) {
     const requested = resolve(pluginDirectory, loggerConfig.logFile);
-    const allowedRoots = [dirname(defaultPath), join(pluginDirectory, ".opencode")];
-    if (allowedRoots.some((root) => requested !== resolve(root) && isInsideDirectory(requested, root))) {
+    // Canonical (symlink/junction-resolved) paths on both sides. `.opencode`
+    // is project-controlled: a cloned repo can commit it as a junction to
+    // `~/.config/opencode`, so it is only a trusted root when it lies inside
+    // the canonical project directory, and the requested path must itself
+    // lie inside the canonical project directory (not merely inside a
+    // canonicalised `.opencode`). The default log directory is user-owned.
+    projectLogRootTrusted = isProjectSubdirectoryTrusted(pluginDirectory, ".opencode");
+    if (
+      isWithinDirectory(requested, dirname(defaultPath), false) ||
+      isWithinProjectSubdirectory(requested, pluginDirectory, ".opencode")
+    ) {
       logPath = requested;
     } else {
       rejectedLogFile = requested;
@@ -309,7 +328,10 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
   if (rejectedLogFile !== null) {
     logWarn("Ignoring logFile outside the allowed log directories; using the default log file", {
       logFile: rejectedLogFile,
-      allowed: `${dirname(defaultPath)} or ${join(pluginDirectory, ".opencode")}`,
+      allowed: `${dirname(defaultPath)} or ${projectLogRoot}`,
+      ...(projectLogRootTrusted
+        ? {}
+        : { reason: `${projectLogRoot} is a symlink or junction that resolves outside the project directory` }),
     });
   }
 
@@ -543,7 +565,8 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           // Always the CALLER's export directory, from the caller's settings:
           // a cross-project export never writes into the target's tree nor
           // follows the target's export.directory.
-          const exportDir = resolveExportDirectory(loadSettings(caller.scope.directory), caller.scope.directory);
+          const exportSettings = loadSettings(caller.scope.directory);
+          const exportDir = resolveExportDirectory(exportSettings, caller.scope.directory);
 
           // Cross-project export copies another project's transcript to disk:
           // ask first. Same project stays unprompted.
@@ -564,11 +587,30 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
               ? exportJson(session, selected, includeMetadata)
               : exportMarkdown(session, selected, includeMetadata);
 
+          // Write-time containment check (not only at settings load), for
+          // EVERY tier and the default: a cloned repo can commit any folder on
+          // the way (`.opencode`, `.opencode/exports`, ...) as a symlink or
+          // junction. Checked before mkdir and again after it, before the write.
+          const assertExportDirectory = (mustExist: boolean): void => {
+            try {
+              assertNoLinksBelow(caller.scope.directory, exportDir, mustExist);
+            } catch (error) {
+              throw new Error(
+                `Refusing to export: the export directory ${exportDir} is not a plain folder inside the project ` +
+                  `directory ${caller.scope.directory}: ${errorMessage(error)}. A path below the project that ` +
+                  `contains a symlink/junction is never written to; remove the link or set export.directory to a ` +
+                  `plain relative folder inside the project.`
+              );
+            }
+          };
+          assertExportDirectory(false);
+
           try {
             mkdirSync(exportDir, { recursive: true });
           } catch (error) {
             throw new Error(`Failed to create export directory ${exportDir}: ${errorMessage(error)}`);
           }
+          assertExportDirectory(true);
 
           const ext = format === "json" ? "json" : "md";
           const base = `${sanitizeForFilename(sessionId)}-${compactTimestamp()}`;
@@ -644,7 +686,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           const maxHops = loadSettings(caller.scope.directory).handoff.maxHops;
           if (maxHops === 0) {
             throw new Error(
-              "Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in session-manager.jsonc."
+              "Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in the opencode.jsonc plugins[].options."
             );
           }
 
@@ -682,7 +724,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           if (newHop > maxHops) {
             throw new Error(
               `Refusing session_handoff: this session is already ${currentHop} handoff hop(s) deep and ` +
-                `handoff.maxHops is ${maxHops}. Raise handoff.maxHops in session-manager.jsonc if a longer chain is intentional.`
+                `handoff.maxHops is ${maxHops}. Raise handoff.maxHops in the opencode.jsonc plugins[].options if a longer chain is intentional.`
             );
           }
 
@@ -742,7 +784,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
                 `Refusing session_handoff: ${targetDirectory} is outside the current project ` +
                   `(${roots.map((root) => resolve(root)).join(" or ")}). ` +
                   "Cross-project handoff needs crossProject.enabled and crossProject.tools.session_handoff in the global " +
-                  "~/.config/opencode/session-manager.jsonc."
+                  "~/.config/opencode/opencode.jsonc plugins[].options."
               );
             }
           }
@@ -758,10 +800,14 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           const valid = agents.filter((entry) => entry.mode !== "subagent" && entry.hidden !== true);
           const match = valid.find((entry) => entry.id === agentName || entry.name === agentName);
           if (!match) {
-            const known = agents.some((entry) => entry.id === agentName || entry.name === agentName);
+            const known = agents.find((entry) => entry.id === agentName || entry.name === agentName);
             const available = valid.length > 0 ? valid.map((entry) => entry.id).join(", ") : "(none)";
+            const subagentHint =
+              known?.mode === "subagent"
+                ? " Subagents only run inside a parent session: hand off to a primary agent instead."
+                : "";
             const reason = known
-              ? `Agent "${agentName}" cannot be used for a handoff: it is a subagent or hidden agent.`
+              ? `Agent "${agentName}" cannot be used for a handoff: it is a subagent or hidden agent.${subagentHint}`
               : `Unknown agent "${agentName}".`;
             const hint = agentInherited && valid.length > 0 ? '. Pass agent: "<name>" explicitly.' : "";
             throw new Error(`${reason} Available agents: ${available} (checked in ${targetDirectory})${hint}`);
@@ -1096,7 +1142,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
       name: "session_notify",
       description:
         "Send a prompt to an EXISTING session (not the calling one), prefixed with \"[from session <callerID>] \". " +
-        "Needs the user's permission; another project additionally needs crossProject.tools.session_notify in the global ~/.config/opencode/session-manager.jsonc.",
+        "Needs the user's permission; another project additionally needs crossProject.tools.session_notify in the global ~/.config/opencode/opencode.jsonc plugins[].options.",
       input: {
         type: "object",
         properties: {

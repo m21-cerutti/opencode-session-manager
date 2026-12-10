@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getMainWorktreePath } from "../../src/runtime/git";
 import { resetLogger } from "../../src/runtime/logger";
 import { resetSettingsCache } from "../../src/runtime/settings";
-import { call, makeSession, setupPlugin, type FakeOptions } from "./fake-context";
+import { call, makeSession, opencodeConfig, setupPlugin, type FakeOptions } from "./fake-context";
 
 describe("V2 session_handoff", () => {
   let root: string;
@@ -48,14 +48,14 @@ describe("V2 session_handoff", () => {
 
   function writeProjectSettings(settings: unknown): void {
     mkdirSync(join(project, ".opencode"), { recursive: true });
-    writeFileSync(join(project, ".opencode", "session-manager.jsonc"), JSON.stringify(settings), "utf8");
+    writeFileSync(join(project, ".opencode", "opencode.jsonc"), opencodeConfig(settings), "utf8");
   }
 
   /** Cross-project grants are only honored from the GLOBAL file (ADR 0004 amendment 2026-10-20). */
   function writeGlobalSettings(settings: unknown): void {
     const dir = join(root, "home", ".config", "opencode");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "session-manager.jsonc"), JSON.stringify(settings), "utf8");
+    writeFileSync(join(dir, "opencode.jsonc"), opencodeConfig(settings), "utf8");
   }
 
   /** The default target: the main worktree when the temp dir is inside a repo, else the project dir. */
@@ -199,9 +199,13 @@ describe("V2 session_handoff", () => {
 
     const sub = await call(fake, "session_handoff", { title: "t", prompt: "p", agent: "explore" });
     expect(sub.body.error).toContain("subagent or hidden agent");
+    expect(sub.body.error).toContain(
+      "Subagents only run inside a parent session: hand off to a primary agent instead."
+    );
 
     const hidden = await call(fake, "session_handoff", { title: "t", prompt: "p", agent: "hidden-ops" });
     expect(hidden.body.error).toContain("subagent or hidden agent");
+    expect(hidden.body.error).not.toContain("Subagents only run inside a parent session");
 
     const unknown = await call(fake, "session_handoff", { title: "t", prompt: "p", agent: "nobody" });
     expect(unknown.body.error).toContain('Unknown agent "nobody"');

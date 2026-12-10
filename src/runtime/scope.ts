@@ -7,7 +7,8 @@
  * on the tool context's `sessionID`. A target session is in scope when its
  * `projectID` equals the caller's; any other project needs
  * `crossProject.enabled` plus the tool's `crossProject.tools.<tool>` flag in
- * the GLOBAL `session-manager.jsonc` (ADR-0004 model, amended 2026-10-20).
+ * the GLOBAL `opencode.jsonc` plugin options (ADR-0004 model, amended
+ * 2026-10-20; file location per ADR 0010).
  *
  * Fail closed: when the caller session cannot be read, nothing is in scope.
  */

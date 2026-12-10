@@ -11,6 +11,14 @@
 
 import plugin from "../../src/plugin/index";
 
+/**
+ * An `opencode.jsonc` body carrying `options` as this plugin's
+ * `plugins[].options` entry (ADR 0010).
+ */
+export function opencodeConfig(options: unknown): string {
+  return JSON.stringify({ plugins: [{ package: "opencode-session-manager", options }] });
+}
+
 export interface RegisteredTool {
   name: string;
   description: string;

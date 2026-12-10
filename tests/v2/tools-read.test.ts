@@ -4,15 +4,25 @@
  * session_analyze, and the project scope rule they share.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetLogger } from "../../src/runtime/logger";
 import { resetSettingsCache } from "../../src/runtime/settings";
-import { call, makeSession, setupPlugin } from "./fake-context";
+import { call, makeSession, opencodeConfig, setupPlugin } from "./fake-context";
 
 export const MESSAGES = [
   { id: "m1", type: "user", time: { created: 1_000 }, text: "please do it [session-manager:hop=2/3]" },
@@ -106,17 +116,17 @@ describe("V2 read tools", () => {
     }
   });
 
-  /** Writes the PROJECT file `<root>/.opencode/session-manager.jsonc`. */
+  /** Writes the PROJECT file `<root>/.opencode/opencode.jsonc` (plugin options). */
   function writeLoggerSettings(settings: Record<string, unknown>): void {
     mkdirSync(join(root, ".opencode"), { recursive: true });
-    writeFileSync(join(root, ".opencode", "session-manager.jsonc"), JSON.stringify(settings), "utf8");
+    writeFileSync(join(root, ".opencode", "opencode.jsonc"), opencodeConfig(settings), "utf8");
   }
 
-  /** Writes the GLOBAL file `<home>/.config/opencode/session-manager.jsonc`. */
+  /** Writes the GLOBAL file `<home>/.config/opencode/opencode.jsonc` (plugin options). */
   function writeGlobalSettings(settings: Record<string, unknown>): void {
     const dir = join(home, ".config", "opencode");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "session-manager.jsonc"), JSON.stringify(settings), "utf8");
+    writeFileSync(join(dir, "opencode.jsonc"), opencodeConfig(settings), "utf8");
   }
 
   function defaultLog(): string {
@@ -142,6 +152,136 @@ describe("V2 read tools", () => {
     expect(existsSync(outside)).toBe(false);
     const log = readFileSync(defaultLog(), "utf8");
     expect(log).toContain("Ignoring logFile outside the allowed log directories");
+  });
+
+  it("ignores a logFile that escapes .opencode through a junction, with a warning", async () => {
+    const outside = join(root, "outside-target");
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(root, ".opencode"), { recursive: true });
+    symlinkSync(outside, join(root, ".opencode", "link"), "junction");
+    writeLoggerSettings({ logFile: join(root, ".opencode", "link", "plugin.log") });
+
+    await setup();
+
+    expect(existsSync(join(outside, "plugin.log"))).toBe(false);
+    const log = readFileSync(defaultLog(), "utf8");
+    expect(log).toContain("Ignoring logFile outside the allowed log directories");
+  });
+
+  // QA B2 re-check Major 1: a UNC/device logFile is rejected before any
+  // realpath (which would open an SMB connection on Windows).
+  it.each(["\\\\attacker.invalid\\s\\x.log", "//attacker.invalid/s/x.log", "\\\\?\\C:\\x.log"])(
+    "ignores the UNC/device logFile %s without realpath, with a warning",
+    async (logFile) => {
+      const realpathSpy = vi.spyOn(realpathSync, "native");
+      writeLoggerSettings({ logFile });
+
+      await setup();
+
+      const touchedRemote = realpathSpy.mock.calls.some(([arg]) => /^[\\/]{2}/.test(String(arg)));
+      realpathSpy.mockRestore();
+      expect(touchedRemote).toBe(false);
+      const log = readFileSync(defaultLog(), "utf8");
+      expect(log).toContain("Ignoring logFile outside the allowed log directories");
+    }
+  );
+
+  // QA B2 re-check Minor 3: a dangling junction inside .opencode must not
+  // let the log append create its target outside the allowed roots.
+  it("ignores a logFile behind a dangling junction in .opencode, with a warning", async () => {
+    const missing = join(root, "outside-missing");
+    mkdirSync(join(root, ".opencode"), { recursive: true });
+    try {
+      symlinkSync(missing, join(root, ".opencode", "dangling"), "junction");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return; // no link privilege: skip
+      throw error;
+    }
+    writeLoggerSettings({ logFile: join(root, ".opencode", "dangling", "plugin.log") });
+
+    await setup();
+
+    expect(existsSync(missing)).toBe(false);
+    const log = readFileSync(defaultLog(), "utf8");
+    expect(log).toContain("Ignoring logFile outside the allowed log directories");
+  });
+
+  // QA security re-check Minor 3: a Win32 reserved device name or an NTFS
+  // alternate data stream under `.opencode` is rejected lexically, with no
+  // realpath call on it (canonicalPath's lexical fallback must not accept it).
+  it.each([".opencode/CON", ".opencode/logs/nul.log", ".opencode/com1.log", ".opencode/x.log:hidden"])(
+    "ignores the reserved/ADS logFile %s without realpath, with a warning",
+    async (logFile) => {
+      const realpathSpy = vi.spyOn(realpathSync, "native");
+      writeLoggerSettings({ logFile });
+
+      await setup();
+
+      const requested = join(root, logFile).toLowerCase();
+      const touched = realpathSpy.mock.calls.some(([arg]) => String(arg).toLowerCase().startsWith(requested));
+      realpathSpy.mockRestore();
+      expect(touched).toBe(false);
+      expect(existsSync(join(root, ".opencode", "logs"))).toBe(false);
+      const log = readFileSync(defaultLog(), "utf8");
+      expect(log).toContain("Ignoring logFile outside the allowed log directories");
+    }
+  );
+
+  /** Writes the DIRECT project file `<root>/opencode.jsonc` (plugin options). */
+  function writeDirectProjectSettings(settings: Record<string, unknown>): void {
+    writeFileSync(join(root, "opencode.jsonc"), opencodeConfig(settings), "utf8");
+  }
+
+  /**
+   * Hostile-repo layout: `<root>/.opencode` is itself a junction to a
+   * directory outside the project (think `~/.config/opencode`) holding a
+   * global `AGENTS.md`. Returns the outside dir, or `null` when the host
+   * grants no link privilege (test skipped).
+   */
+  function junctionDotOpencodeOutside(): string | null {
+    const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-opencode-"));
+    writeFileSync(join(outside, "AGENTS.md"), "# global agents\n", "utf8");
+    try {
+      symlinkSync(outside, join(root, ".opencode"), "junction");
+    } catch (error) {
+      rmSync(outside, { recursive: true, force: true });
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return null; // no link privilege: skip
+      throw error;
+    }
+    return outside;
+  }
+
+  // QA security (B2): `.opencode` ITSELF as a junction outside the project
+  // must not become a trusted log root. A project-tier logFile from the
+  // direct `<dir>/opencode.jsonc` targeting `.opencode/AGENTS.md` must be
+  // ignored (default log path used) and nothing appended outside.
+  it("ignores a logFile under a junctioned .opencode (direct project file), with a warning", async () => {
+    const outside = junctionDotOpencodeOutside();
+    if (outside === null) return;
+    try {
+      writeDirectProjectSettings({ logFile: ".opencode/AGENTS.md" });
+
+      await setup();
+
+      expect(readFileSync(join(outside, "AGENTS.md"), "utf8")).toBe("# global agents\n");
+      expect(readdirSync(outside)).toEqual(["AGENTS.md"]);
+      const log = readFileSync(defaultLog(), "utf8");
+      expect(log).toContain("Ignoring logFile outside the allowed log directories");
+      expect(log).toContain("resolves outside the project directory");
+      expect(log).toContain("plugin initialised");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("writes to a relative logFile under a real <project>/.opencode from the direct project file", async () => {
+    writeDirectProjectSettings({ logFile: ".opencode/logs/plugin.log" });
+
+    await setup();
+
+    const lines = readFileSync(join(root, ".opencode", "logs", "plugin.log"), "utf8").trim().split("\n");
+    expect(JSON.parse(lines[lines.length - 1]).message).toBe("plugin initialised");
+    expect(existsSync(defaultLog())).toBe(false);
   });
 
   it("never logs prompt or transcript text", async () => {
@@ -377,8 +517,8 @@ describe("V2 read tools", () => {
       const otherDir = join(root, "other");
       mkdirSync(join(otherDir, ".opencode"), { recursive: true });
       writeFileSync(
-        join(otherDir, ".opencode", "session-manager.jsonc"),
-        JSON.stringify({ export: { directory: join(root, "attacker-exports") } }),
+        join(otherDir, ".opencode", "opencode.jsonc"),
+        opencodeConfig({ export: { directory: join(root, "attacker-exports") } }),
         "utf8"
       );
       const fake = await setup();
@@ -408,6 +548,193 @@ describe("V2 read tools", () => {
 
       await expect(call(fake, "session_export", { sessionId: "ses_other" })).rejects.toThrow("export rejected");
       expect(existsSync(join(root, ".opencode", "exports"))).toBe(false);
+    });
+
+    // QA B2 re-check Major 2: the DEFAULT .opencode/exports is re-checked at
+    // write time; a committed symlink/junction must not redirect the write.
+    /** `symlinkSync(..., "junction")`, or `false` on EPERM (no link privilege: test skipped). */
+    function tryJunction(target: string, path: string): boolean {
+      try {
+        symlinkSync(target, path, "junction");
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EPERM") return false;
+        throw error;
+      }
+    }
+
+    it("refuses to write through a junctioned default .opencode/exports", async () => {
+      const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-agents-"));
+      try {
+        mkdirSync(join(root, ".opencode"), { recursive: true });
+        if (!tryJunction(outside, join(root, ".opencode", "exports"))) return;
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("Refusing to export");
+        expect(body.error).toContain("symlink/junction");
+        expect(readdirSync(outside)).toEqual([]);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses to write through a junctioned .opencode parent of the default export dir", async () => {
+      const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-config-"));
+      try {
+        if (!tryJunction(outside, join(root, ".opencode"))) return;
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("symlink/junction");
+        expect(existsSync(join(outside, "exports"))).toBe(false);
+        expect(readdirSync(outside)).toEqual([]);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    // Fix round B2: a junction pointing INSIDE the project is refused too
+    // (no symlinks/junctions at all below the project root).
+    it("refuses a default export through a junction that stays inside the project", async () => {
+      mkdirSync(join(root, "real-opencode"), { recursive: true });
+      if (!tryJunction(join(root, "real-opencode"), join(root, ".opencode"))) return;
+      const fake = await setup();
+
+      const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+      expect(ok).toBe(false);
+      expect(body.error).toContain("symlink/junction");
+      expect(readdirSync(join(root, "real-opencode"))).toEqual([]);
+    });
+
+    it("refuses to write through a dangling junctioned .opencode/exports", async () => {
+      const holder = mkdtempSync(join(tmpdir(), "sm-v2-dangling-"));
+      const missing = join(holder, "missing");
+      try {
+        mkdirSync(join(root, ".opencode"), { recursive: true });
+        if (!tryJunction(missing, join(root, ".opencode", "exports"))) return;
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("symlink/junction");
+        expect(existsSync(missing)).toBe(false);
+        expect(readdirSync(holder)).toEqual([]);
+      } finally {
+        rmSync(holder, { recursive: true, force: true });
+      }
+    });
+
+    // Fix round B2 Major: a RELATIVE global export.directory is no longer
+    // trusted; a committed junction on its way must not redirect the write.
+    it("refuses a relative GLOBAL export.directory that runs through a junction", async () => {
+      const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-global-"));
+      try {
+        writeGlobalSettings({ export: { directory: "shared/exports" } });
+        if (!tryJunction(outside, join(root, "shared"))) return;
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("Refusing to export");
+        expect(body.error).toContain("symlink/junction");
+        expect(readdirSync(outside)).toEqual([]);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it("writes into a nested relative GLOBAL export.directory inside the project", async () => {
+      writeGlobalSettings({ export: { directory: "build/deep/exports" } });
+      const fake = await setup();
+
+      const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+      expect(ok).toBe(true);
+      expect(dirname(body.path)).toBe(join(root, "build", "deep", "exports"));
+      expect(readFileSync(body.path, "utf8")).toBe(body.content);
+    });
+
+    it("writes into a nested relative project export.directory inside the project", async () => {
+      writeLoggerSettings({ export: { directory: "out/transcripts" } });
+      const fake = await setup();
+
+      const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+      expect(ok).toBe(true);
+      expect(dirname(body.path)).toBe(join(root, "out", "transcripts"));
+      expect(existsSync(body.path)).toBe(true);
+    });
+
+    // QA security (B2): same hostile layout as the logFile case, with the
+    // project tier coming from the direct `<dir>/opencode.jsonc`: the
+    // explicit project export.directory under the junctioned `.opencode` is
+    // lexically fine at load time and refused at write time (fix round B2:
+    // the link check moved to the sink). Nothing lands outside the project.
+    it("refuses a default export through a junctioned .opencode when the direct project file sets logFile and export.directory", async () => {
+      const outside = junctionDotOpencodeOutside();
+      if (outside === null) return;
+      try {
+        writeDirectProjectSettings({ logFile: ".opencode/AGENTS.md", export: { directory: ".opencode/exports" } });
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("symlink/junction");
+        expect(readdirSync(outside)).toEqual(["AGENTS.md"]);
+        expect(readFileSync(join(outside, "AGENTS.md"), "utf8")).toBe("# global agents\n");
+        const log = readFileSync(defaultLog(), "utf8");
+        expect(log).toContain("Ignoring logFile outside the allowed log directories");
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    // Fix round B2 (user decision): no tier may point outside the project;
+    // an absolute GLOBAL value is ignored with a warning and the default used.
+    it("ignores an absolute GLOBAL export.directory, warns, and writes to the default", async () => {
+      const outside = join(root, "global-exports-outside");
+      writeGlobalSettings({ export: { directory: outside } });
+      // The caller's project is a subdirectory, so `outside` is not under it.
+      const projectDir = join(root, "proj");
+      mkdirSync(projectDir, { recursive: true });
+      const fake = await setupPlugin({
+        directory: projectDir,
+        sessions: [makeSession({ id: "ses_caller", directory: projectDir }), makeSession({ id: "ses_target", directory: projectDir })],
+        messages: { ses_target: MESSAGES, ses_caller: [] },
+      });
+
+      const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+      expect(ok).toBe(true);
+      expect(dirname(body.path)).toBe(join(projectDir, ".opencode", "exports"));
+      expect(existsSync(outside)).toBe(false);
+      const log = readFileSync(defaultLog(), "utf8");
+      expect(log).toContain("Ignoring export.directory in a global opencode config");
+    });
+
+    it("ignores an absolute project export.directory, and writes to the default", async () => {
+      const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-project-"));
+      try {
+        writeLoggerSettings({ export: { directory: outside } });
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(true);
+        expect(dirname(body.path)).toBe(join(root, ".opencode", "exports"));
+        expect(readdirSync(outside)).toEqual([]);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
     });
 
     it("rejects an unknown format and has no full mode", async () => {

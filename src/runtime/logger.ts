@@ -18,11 +18,13 @@
  * truncated to MAX_VALUE_LENGTH characters.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import { parse as parseJsonc } from "jsonc-parser";
+// Circular with settings.ts (it imports logWarn): safe, both sides only use
+// the other's functions at call time, never at module evaluation.
+import { loadLoggerSettings } from "./settings";
 
 export const SERVICE = "session-manager";
 export const MAX_VALUE_LENGTH = 200;
@@ -49,7 +51,6 @@ const LEVEL_RANK: Record<LogLevel, number> = {
 };
 
 const DEFAULT_LEVEL: LogLevel = "info";
-const CONFIG_FILENAME = "session-manager.jsonc";
 const ENV_LEVEL = "SESSION_MANAGER_LOG_LEVEL";
 
 export interface LoggerOptions {
@@ -57,7 +58,7 @@ export interface LoggerOptions {
   level?: LogLevel;
   /** `true` enables the default path; a string sets an explicit path. */
   logFile?: string | boolean;
-  /** Project directory used to locate `.opencode/session-manager.jsonc`. */
+  /** Project directory whose `opencode.jsonc` files supply `logLevel`/`logFile`. */
   directory?: string;
 }
 
@@ -98,44 +99,22 @@ export function createFileSink(path: string): LogSink {
 }
 
 /**
- * Read `<directory>/.opencode/session-manager.jsonc`.
- * A missing or malformed file is not an error — it just yields no settings.
+ * `logLevel` and `logFile` from the plugin options in `opencode.jsonc`
+ * (global + project, see settings.ts `loadLoggerSettings`, the single config
+ * loader). A missing or malformed file is not an error — it just yields no
+ * settings.
  */
 export function readLoggerConfig(directory: string): {
   logLevel?: LogLevel;
   logFile?: string | boolean;
 } {
-  const path = join(directory, ".opencode", CONFIG_FILENAME);
-  if (!existsSync(path)) {
-    return {};
-  }
-
-  try {
-    const parsed = parseJsonc(readFileSync(path, "utf8")) as
-      | { logLevel?: unknown; logFile?: unknown }
-      | undefined;
-
-    if (!parsed || typeof parsed !== "object") {
-      return {};
-    }
-
-    const result: { logLevel?: LogLevel; logFile?: string | boolean } = {};
-    if (isLogLevel(parsed.logLevel)) {
-      result.logLevel = parsed.logLevel;
-    }
-    if (typeof parsed.logFile === "string" || typeof parsed.logFile === "boolean") {
-      result.logFile = parsed.logFile;
-    }
-    return result;
-  } catch {
-    return {};
-  }
+  return loadLoggerSettings(directory);
 }
 
 /**
  * Configure the logger. Level precedence, strongest first:
  * `SESSION_MANAGER_LOG_LEVEL` env > explicit `level` option >
- * `.opencode/session-manager.jsonc` > "info".
+ * `opencode.jsonc` plugin options (project over global) > "info".
  */
 export function configureLogger(options: LoggerOptions = {}): LoggerState {
   const fromFile = options.directory ? readLoggerConfig(options.directory) : {};

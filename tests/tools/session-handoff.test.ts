@@ -139,6 +139,9 @@ const UNRESOLVED_MODEL_MESSAGE =
   "this session's history (or its provider/model fields were missing). Pass model: " +
   '"provider/model" explicitly (e.g. "anthropic/claude-opus-5").';
 
+/** Sentence added to the "cannot be used" error when the target is a subagent (not a hidden agent). */
+const SUBAGENT_HINT = "Subagents only run inside a parent session: hand off to a primary agent instead.";
+
 /** The old, deleted template's fingerprints. None may survive anywhere. */
 const REMOVED_TEMPLATE_TEXT = [
   "Continuing work on",
@@ -1030,7 +1033,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
         expect(output.error).toBe(
           'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
-            `Available agents: ${MIXED_AVAILABLE}`
+            `${SUBAGENT_HINT} Available agents: ${MIXED_AVAILABLE}`
         );
         expectNothingCreated();
       });
@@ -1054,7 +1057,7 @@ describe("session_handoff (unscoped fixture)", () => {
 
         expect(output.error).toBe(
           'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
-            `Available agents: ${MIXED_AVAILABLE}. Pass agent: "<name>" explicitly.`
+            `${SUBAGENT_HINT} Available agents: ${MIXED_AVAILABLE}. Pass agent: "<name>" explicitly.`
         );
         expectNothingCreated();
       });
@@ -1078,7 +1081,7 @@ describe("session_handoff (unscoped fixture)", () => {
         const inheritedSubagent = await runAs("helper", { title: "t", prompt: "p" });
         expect(inheritedSubagent.error).toBe(
           'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
-            "Available agents: (none)"
+            `${SUBAGENT_HINT} Available agents: (none)`
         );
         expectNothingCreated();
       });
@@ -1903,7 +1906,7 @@ describe("session_handoff scoping (cross-project enabled)", () => {
 
     expect(output.error).toBe(
       'Agent "helper" cannot be used for a handoff: it is a subagent or hidden agent. ' +
-        `Available agents: reviewer (checked against the agents of ${PROJECT_PATHS.other})`
+        `${SUBAGENT_HINT} Available agents: reviewer (checked against the agents of ${PROJECT_PATHS.other})`
     );
     expect(fixture.created).toEqual([]);
   });

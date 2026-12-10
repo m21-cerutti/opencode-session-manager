@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetLogger, setLogSink, type LogEntry } from "../../src/runtime/logger";
 import { permissionsDirectory } from "../../src/runtime/permissions";
 import { resetSettingsCache } from "../../src/runtime/settings";
-import { call, makeSession, setupPlugin, type FakeOptions } from "./fake-context";
+import { call, makeSession, opencodeConfig, setupPlugin, type FakeOptions } from "./fake-context";
 
 /**
  * Pass-through wrapper of the plugin's permission store: by default `remove` is the
@@ -84,15 +84,15 @@ describe("V2 mutating and list tools", () => {
     const dir = join(root, "home", ".config", "opencode");
     mkdirSync(dir, { recursive: true });
     writeFileSync(
-      join(dir, "session-manager.jsonc"),
-      JSON.stringify({ crossProject: { enabled: true, tools: { [tool]: true } } }),
+      join(dir, "opencode.jsonc"),
+      opencodeConfig({ crossProject: { enabled: true, tools: { [tool]: true } } }),
       "utf8"
     );
   }
 
   function writeProjectSettings(settings: unknown): void {
     mkdirSync(join(root, ".opencode"), { recursive: true });
-    writeFileSync(join(root, ".opencode", "session-manager.jsonc"), JSON.stringify(settings), "utf8");
+    writeFileSync(join(root, ".opencode", "opencode.jsonc"), opencodeConfig(settings), "utf8");
   }
 
   describe("session_delete", () => {
