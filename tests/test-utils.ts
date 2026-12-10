@@ -46,20 +46,6 @@ export function createMockToolContext(overrides = {}): any {
 }
 
 /**
- * Mock PluginInput for testing
- */
-export function createMockPluginInput(overrides = {}): any {
-  return {
-    directory: process.cwd(),
-    worktree: process.cwd(),
-    project: {
-      directory: process.cwd(),
-    },
-    ...overrides,
-  };
-}
-
-/**
  * Assert that a tool output is valid JSON
  */
 export function assertValidJSON(output: string): Record<string, any> {

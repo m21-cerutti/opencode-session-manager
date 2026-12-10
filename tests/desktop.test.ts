@@ -9,7 +9,6 @@ import { pathToFileURL } from 'node:url';
 import { describe, it, expect } from 'vitest';
 import {
   detectRuntime,
-  createMockPluginInput,
   createMockToolContext,
   assertValidJSON,
 } from './test-utils';
@@ -114,33 +113,6 @@ describe('Desktop (Node/Electron runtime)', () => {
         // Running on Node (expected for Desktop)
         expect(bunExists).toBe(false);
       }
-    });
-  });
-
-  describe('path handling', () => {
-    it('should support Windows paths', () => {
-      const input = createMockPluginInput({
-        directory: 'C:\\Projects\\test',
-      });
-
-      expect(input.directory).toContain('C:\\');
-    });
-
-    it('should support Unix paths', () => {
-      const input = createMockPluginInput({
-        directory: '/home/user/projects/test',
-      });
-
-      expect(input.directory).toContain('/');
-    });
-
-    it('should handle current working directory', () => {
-      const input = createMockPluginInput({
-        directory: process.cwd(),
-      });
-
-      expect(input.directory).toBeDefined();
-      expect(typeof input.directory).toBe('string');
     });
   });
 });

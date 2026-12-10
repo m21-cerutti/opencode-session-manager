@@ -16,18 +16,9 @@
     "sourceMap": true
   },
   "include": ["src/**/*"],
-  // TODO(SM.cleanup): V1 SQLite runtime, retired by the V2 port. The files
-  // must be deleted (the nightly run could not delete files); then drop
-  // these entries.
   "exclude": [
     "node_modules",
     "dist",
-    "**/*.test.ts",
-    "src/runtime/archive.ts",
-    "src/runtime/config.ts",
-    "src/runtime/db.ts",
-    "src/runtime/search-filter.ts",
-    "src/runtime/sqlite.ts",
-    "src/runtime/types.ts"
+    "**/*.test.ts"
   ]
 }

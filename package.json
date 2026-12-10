@@ -23,7 +23,7 @@
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "check:bun": "rg -n \"Bun\\.|bun:\" src/ -g \"!**/runtime/sqlite.ts\" -g \"!**/runtime/bun-sqlite.d.ts\"",
+    "check:bun": "rg -n \"Bun\\.|bun:\" src/",
     "check:desktop-syntax": "rg -U -n \"constructor\\s*\\([^)]*\\b(private|public|protected|readonly)\\s+\\w+\" src/ | rg -v \"^\\S+:\\d+:\\s*//\"",
     "test": "pnpm test:desktop && pnpm test:vitest",
     "test:vitest": "vitest run",
