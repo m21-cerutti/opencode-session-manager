@@ -259,6 +259,38 @@ function optionalOrder(args: Args): "asc" | "desc" {
   return value;
 }
 
+type ArchivedMode = "exclude" | "only" | "include";
+
+const ARCHIVED_PROPERTY = {
+  type: "string",
+  enum: ["exclude", "only", "include"],
+  description: "Archived sessions: exclude (default), only, or include (both)",
+} as const;
+
+function optionalArchived(args: Args): ArchivedMode {
+  const value = args.archived ?? "exclude";
+  if (value !== "exclude" && value !== "only" && value !== "include") {
+    throw new Error('Invalid "archived": expected "exclude", "only" or "include"');
+  }
+  return value;
+}
+
+/** Host `archived` filter for the first page (cursor pages carry their own filters). */
+function archivedForHost(mode: ArchivedMode, cursor: string | undefined): { archived?: boolean } {
+  if (cursor || mode === "include") return {};
+  return { archived: mode === "only" };
+}
+
+/** Client post-filter on every page: the session's `archived` flag is the guarantee. */
+function keepArchived(
+  data: SessionInfo[],
+  mode: ArchivedMode
+): { kept: SessionInfo[]; archivedFilteredOut: number } {
+  if (mode === "include") return { kept: data, archivedFilteredOut: 0 };
+  const kept = data.filter((session) => (typeof session.time?.archived === "number") === (mode === "only"));
+  return { kept, archivedFilteredOut: data.length - kept.length };
+}
+
 /** `"provider/model"` (split on the first "/"), both halves non-empty. */
 function parseProviderModel(value: string): { providerID: string; id: string } | null {
   const slash = value.indexOf("/");
@@ -1451,7 +1483,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
       name: "session_delete",
       description:
         "Delete a session PERMANENTLY, with all its child sessions. Needs force:true and the user's permission; " +
-        "never deletes the calling session or one of its parents.",
+        "never deletes the calling session, one of its parents, or an archived session (unarchive it first).",
       input: {
         type: "object",
         properties: {
@@ -1495,6 +1527,9 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           }
 
           const session = await loadScopedSession("session_delete", caller, target);
+          if (typeof session.time?.archived === "number") {
+            throw new Error(`Refusing to delete ${target}: it is archived. Unarchive it first with session_unarchive`);
+          }
 
           // TODO(SM.gap): the child count needs ctx.session.list. Without it the
           // recursive scope of the delete is unknown, so refuse (fail closed).
@@ -1569,7 +1604,9 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     {
       name: "session_list",
       description:
-        "List sessions of the current project, newest first by default. Needs a host with ctx.session.list " +
+        "List sessions of the current project, newest first by default. Archived sessions are hidden unless " +
+        "archived is \"only\" or \"include\" (a page can be short or empty after the filter: follow nextCursor). " +
+        "Needs a host with ctx.session.list " +
         "(not in OpenCode 2.0.32: the tool then reports the gap).",
       input: {
         type: "object",
@@ -1578,6 +1615,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           order: { type: "string", enum: ["asc", "desc"], description: "Sort order (default desc)" },
           cursor: { type: "string", description: "Cursor from a previous page's nextCursor" },
           parentId: { type: "string", description: "Only the child sessions of this session" },
+          archived: ARCHIVED_PROPERTY,
           projectId: PROJECT_ID_PROPERTY,
         },
         additionalProperties: false,
@@ -1588,6 +1626,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           const order = optionalOrder(args);
           const cursor = optionalString(args, "cursor");
           const parentID = optionalString(args, "parentId");
+          const archived = optionalArchived(args);
           const caller = await loadCaller(toolCtx, "session_list");
           const project = resolveListProject("session_list", caller, args);
           const list = requireList();
@@ -1595,15 +1634,19 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
             limit,
             order,
             project,
+            ...archivedForHost(archived, cursor),
             ...(cursor ? { cursor } : {}),
             ...(parentID ? { parentID } : {}),
           });
-          const { kept, filteredOut } = keepProject(page?.data, project);
+          const scoped = keepProject(page?.data, project);
+          const { kept, archivedFilteredOut } = keepArchived(scoped.kept, archived);
+          const filteredOut = scoped.filteredOut;
           return success({
             projectId: project,
             sessions: kept.map(summarizeSession),
             count: kept.length,
             ...(filteredOut > 0 ? { filteredOut } : {}),
+            ...(archivedFilteredOut > 0 ? { archivedFilteredOut } : {}),
             nextCursor: page?.cursor?.next ?? null,
           });
         } catch (error) {
@@ -1616,12 +1659,14 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
       name: "session_search",
       description:
         "Search sessions of the current project by TITLE (substring match; message content is not searched). " +
+        "Archived sessions are hidden unless archived is \"only\" or \"include\". " +
         "Needs a host with ctx.session.list (not in OpenCode 2.0.32: the tool then reports the gap).",
       input: {
         type: "object",
         properties: {
           query: { type: "string", description: "Text to find in session titles" },
           limit: { type: "integer", minimum: 1, description: "Maximum results (default 50)" },
+          archived: ARCHIVED_PROPERTY,
           projectId: PROJECT_ID_PROPERTY,
         },
         required: ["query"],
@@ -1631,11 +1676,14 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
         try {
           const query = requireString(args, "query");
           const limit = optionalInt(args, "limit", 1, 50) as number;
+          const archived = optionalArchived(args);
           const caller = await loadCaller(toolCtx, "session_search");
           const project = resolveListProject("session_search", caller, args);
           const list = requireList();
-          const page = await list({ search: query, limit, project });
-          const { kept, filteredOut } = keepProject(page?.data, project);
+          const page = await list({ search: query, limit, project, ...archivedForHost(archived, undefined) });
+          const scoped = keepProject(page?.data, project);
+          const { kept, archivedFilteredOut } = keepArchived(scoped.kept, archived);
+          const filteredOut = scoped.filteredOut;
           return success({
             query,
             searched: "title",
@@ -1643,6 +1691,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
             sessions: kept.map(summarizeSession),
             count: kept.length,
             ...(filteredOut > 0 ? { filteredOut } : {}),
+            ...(archivedFilteredOut > 0 ? { archivedFilteredOut } : {}),
           });
         } catch (error) {
           return failure(error, { sessions: [] });

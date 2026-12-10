@@ -38,6 +38,8 @@ export interface SessionListInput {
   readonly order?: "asc" | "desc";
   readonly search?: string;
   readonly parentID?: string | null;
+  /** `@opencode/client` 2.5.1 `SessionListInput.archived`: boolean (true = archived only, false = unarchived only, omitted = both). */
+  readonly archived?: boolean;
   readonly directory?: string;
   readonly project?: string;
   readonly subpath?: string;

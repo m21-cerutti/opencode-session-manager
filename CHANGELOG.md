@@ -47,8 +47,9 @@ version or date is set yet.
   in session metadata (`metadata["session-manager"].hop`) and the text marker
   `[session-manager:hop=N/MAX]` is still appended and still read.
 - **`session_list` and `session_search` are title-only.** The date windows,
-  regex, fuzzy, content search, archived filter, `sortBy` and `offset` of the V1
-  tools are gone. `session_list` pages with `cursor` / `nextCursor`.
+  regex, fuzzy, content search, `sortBy` and `offset` of the V1 tools are gone.
+  `session_list` pages with `cursor` / `nextCursor`. The `archived` filter
+  returns as an `exclude` / `only` / `include` parameter (see Added below).
 - **`session_read_transcript` and `session_export` cover the context window
   only** (the messages since the latest compaction) and report `scope:
   "context"` and `compacted`. There is no `full` mode.
@@ -142,6 +143,16 @@ version or date is set yet.
   keys `crossProject.tools.session_archive` and `session_unarchive` default to
   `false`. The meaning of `time.busy` / `time.idle` is UNVERIFIED on a live
   host. Design: [ADR 0010](docs/adr/0010_plugin_pin_2_5_1_and_native_archive.md).
+- **`archived` parameter on `session_list` and `session_search`**: `exclude`
+  (default), `only` or `include`; any other value is refused with an error that
+  names all three. `exclude` maps to the host filter `archived: false`, `only` to
+  `archived: true`, `include` sends no filter. The host filter is sent on the
+  first page only (the host cursor carries its own filters); every page is also
+  post-filtered on the session's `time.archived`. Client drops are counted in
+  `archivedFilteredOut`, present only when above 0; `filteredOut` keeps its old
+  meaning (foreign-project sessions). A page can be short or empty while
+  `nextCursor` is set: keep following it. The host filter and cursor behaviour
+  are UNVERIFIED on a live host.
 - **`policies.handoff.receive.blockList`:** sender project ids that are always
   denied, unioned over all tiers; a hit is `deny` before any other rule, with
   no prompt (also under client `--auto`), and no tier can remove an entry.
@@ -213,6 +224,15 @@ version or date is set yet.
 
 ### Changed (V2 port)
 
+- **Migration: archived sessions are hidden by default.** `session_list` and
+  `session_search` now return only unarchived sessions unless the caller passes
+  `archived: "only"` or `"include"`. Callers that relied on seeing archived rows
+  must pass `archived: "include"`. Their output also gains `archivedFilteredOut`
+  when sessions were dropped.
+- **`session_delete` refuses an archived target** before the permission prompt
+  ("unarchive it first" with `session_unarchive`). Unarchive the session first.
+  Archived child sessions still count in the recursive delete. The refusal is
+  UNVERIFIED on a live host.
 - **Pin raised to `@opencode/plugin` 2.5.1** (exact, dev + peer in
   `package.json`, and `.opencode/package.json`), the same version as the CLI
   bundled with the installed Desktop. The earlier pin, 2.0.32, had no archive

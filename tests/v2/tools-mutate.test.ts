@@ -79,6 +79,12 @@ describe("V2 mutating and list tools", () => {
       makeSession({ id: "ses_child", directory: root, parentID: "ses_target", title: "Child" }),
       makeSession({ id: "ses_grandchild", directory: root, parentID: "ses_child", title: "Grandchild" }),
       makeSession({ id: "ses_other", directory: join(root, "x"), projectID: "prj_other", title: "Other project" }),
+      makeSession({
+        id: "ses_archived",
+        directory: root,
+        title: "Archived work",
+        time: { created: 1_000_000, updated: 1_070_000, archived: 2_000_000 },
+      }),
     ];
   }
 
@@ -119,6 +125,37 @@ describe("V2 mutating and list tools", () => {
         source: { type: "tool", messageID: "msg_1", id: "call_1" },
       });
       expect(fake.removed).toEqual(["ses_target"]);
+    });
+
+    it("refuses an archived target before asking permission", async () => {
+      const fake = await setup();
+      const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_archived", force: true });
+
+      expect(ok).toBe(false);
+      expect(body.error).toContain("Refusing to delete ses_archived: it is archived");
+      expect(body.error).toContain("session_unarchive");
+      expect(fake.asserts).toHaveLength(0);
+      expect(fake.removed).toHaveLength(0);
+      expect(fake.sessions.has("ses_archived")).toBe(true);
+      expect(fake.listCalls).toHaveLength(0);
+    });
+
+    it("still counts archived child sessions in the recursive delete", async () => {
+      const all = sessions();
+      for (const session of all) {
+        if (session.id === "ses_child" || session.id === "ses_grandchild") session.time.archived = 2_000_000;
+      }
+      const fake = await setupPlugin({ directory: root, sessions: all, withList: true });
+      const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_target", force: true });
+
+      expect(ok).toBe(true);
+      expect(body.childSessionsDeleted).toBe(2);
+      expect(fake.asserts).toHaveLength(1);
+      expect(fake.asserts[0]).toMatchObject({ metadata: { childSessions: 2, recursive: true } });
+      expect(fake.removed).toEqual(["ses_target"]);
+      // The child count must not pass the archived filter to the host.
+      expect(fake.listCalls.length).toBeGreaterThan(0);
+      for (const listCall of fake.listCalls) expect(listCall).not.toHaveProperty("archived");
     });
 
     it("refuses without force:true", async () => {
@@ -1407,7 +1444,9 @@ describe("V2 mutating and list tools", () => {
       const { body } = await call(fake, "session_list", { projectId: "prj_other" });
 
       expect(body.sessions.map((s: { id: string }) => s.id)).toEqual(["ses_other"]);
+      // The host drops the archived fixture (archived:false); the other five are foreign to prj_other.
       expect(body.filteredOut).toBe(5);
+      expect(body).not.toHaveProperty("archivedFilteredOut");
     });
 
     it("reports the gap without ctx.session.list (OpenCode 2.0.32)", async () => {
@@ -1430,6 +1469,216 @@ describe("V2 mutating and list tools", () => {
       expect((await call(fake, "session_list", { limit: 0 })).body.error).toContain('"limit"');
       expect((await call(fake, "session_list", { order: "up" })).body.error).toContain('"order"');
       expect((await call(fake, "session_search", {})).body.error).toContain('"query"');
+    });
+
+    describe("archived filter", () => {
+      const ids = (body: { sessions: Array<{ id: string }> }) => body.sessions.map((s) => s.id);
+
+      it("session_list hides archived sessions by default and asks the host for archived:false", async () => {
+        const fake = await setup();
+        const { ok, body } = await call(fake, "session_list", {});
+
+        expect(ok).toBe(true);
+        expect(fake.listCalls[0]).toMatchObject({ archived: false });
+        expect(ids(body)).not.toContain("ses_archived");
+        expect(ids(body)).toContain("ses_target");
+        expect(body).not.toHaveProperty("archivedFilteredOut");
+        expect(body).not.toHaveProperty("filteredOut");
+      });
+
+      it("session_list archived:only lists only archived sessions (host archived:true)", async () => {
+        const fake = await setup();
+        const { ok, body } = await call(fake, "session_list", { archived: "only" });
+
+        expect(ok).toBe(true);
+        expect(fake.listCalls[0]).toMatchObject({ archived: true });
+        expect(ids(body)).toEqual(["ses_archived"]);
+        expect(body.sessions[0]).toMatchObject({ archived: true });
+      });
+
+      it("session_list archived:include lists both and omits the host filter", async () => {
+        const fake = await setup();
+        const { ok, body } = await call(fake, "session_list", { archived: "include" });
+
+        expect(ok).toBe(true);
+        expect(fake.listCalls[0]).not.toHaveProperty("archived");
+        expect(ids(body)).toContain("ses_archived");
+        expect(ids(body)).toContain("ses_target");
+        expect(body).not.toHaveProperty("archivedFilteredOut");
+      });
+
+      it("session_list archived:exclude behaves like the default", async () => {
+        const fake = await setup();
+        const { body } = await call(fake, "session_list", { archived: "exclude" });
+
+        expect(fake.listCalls[0]).toMatchObject({ archived: false });
+        expect(ids(body)).not.toContain("ses_archived");
+      });
+
+      it("session_search hides archived by default, shows them with only/include", async () => {
+        const fake = await setup();
+
+        const def = await call(fake, "session_search", { query: "work" });
+        expect(fake.listCalls[0]).toMatchObject({ archived: false });
+        expect(ids(def.body)).toEqual(["ses_target"]);
+        expect(def.body).not.toHaveProperty("archivedFilteredOut");
+
+        const only = await call(fake, "session_search", { query: "work", archived: "only" });
+        expect(fake.listCalls[1]).toMatchObject({ archived: true });
+        expect(ids(only.body)).toEqual(["ses_archived"]);
+
+        const include = await call(fake, "session_search", { query: "work", archived: "include" });
+        expect(fake.listCalls[2]).not.toHaveProperty("archived");
+        expect(ids(include.body)).toEqual(["ses_archived", "ses_target"]);
+      });
+
+      it("rejects an invalid archived value on both tools, naming the choices", async () => {
+        const fake = await setup();
+
+        for (const [name, input] of [
+          ["session_list", { archived: "all" }],
+          ["session_search", { query: "work", archived: "all" }],
+        ] as const) {
+          const { ok, body } = await call(fake, name, input);
+          expect(ok).toBe(false);
+          expect(body.error).toBe('Invalid "archived": expected "exclude", "only" or "include"');
+          expect(body.error).toContain("exclude");
+          expect(body.error).toContain("only");
+          expect(body.error).toContain("include");
+        }
+        expect(fake.listCalls).toHaveLength(0);
+      });
+
+      it("post-filters on the client when the host ignores archived (counts archivedFilteredOut)", async () => {
+        const fake = await setup({ listIgnoresArchived: true });
+
+        const list = await call(fake, "session_list", {});
+        expect(fake.listCalls[0]).toMatchObject({ archived: false });
+        expect(ids(list.body)).not.toContain("ses_archived");
+        expect(list.body.archivedFilteredOut).toBe(1);
+        expect(list.body).not.toHaveProperty("filteredOut");
+
+        const search = await call(fake, "session_search", { query: "work" });
+        expect(ids(search.body)).toEqual(["ses_target"]);
+        expect(search.body.archivedFilteredOut).toBe(1);
+
+        const only = await call(fake, "session_list", { archived: "only" });
+        expect(ids(only.body)).toEqual(["ses_archived"]);
+        // root, caller, target, child, grandchild.
+        expect(only.body.archivedFilteredOut).toBe(5);
+
+        const include = await call(fake, "session_list", { archived: "include" });
+        expect(ids(include.body)).toContain("ses_archived");
+        expect(include.body).not.toHaveProperty("archivedFilteredOut");
+      });
+
+      it("keeps filteredOut (foreign project) separate from archivedFilteredOut", async () => {
+        const fake = await setup({ listIgnoresProject: true, listIgnoresArchived: true });
+        const { body } = await call(fake, "session_list", {});
+
+        expect(body.filteredOut).toBe(1);
+        expect(body.archivedFilteredOut).toBe(1);
+        expect(body.count).toBe(5);
+        expect(ids(body)).not.toContain("ses_other");
+        expect(ids(body)).not.toContain("ses_archived");
+      });
+
+      describe("cursor consistency over several pages", () => {
+        const stamp = (id: string, updated: number, archived = false) =>
+          makeSession({
+            id,
+            directory: root,
+            time: archived ? { created: 1, updated, archived: 2_000_000 } : { created: 1, updated },
+          });
+
+        function paged(extra: Partial<FakeOptions> = {}) {
+          return setupPlugin({
+            directory: root,
+            withList: true,
+            sessions: [
+              stamp("ses_caller", 100),
+              stamp("ses_a1", 200),
+              stamp("ses_a2", 300),
+              stamp("ses_a3", 400),
+              stamp("ses_x1", 250, true),
+              stamp("ses_x2", 350, true),
+              stamp("ses_x3", 450, true),
+            ],
+            ...extra,
+          });
+        }
+
+        /** Follow nextCursor until null; returns every page body. */
+        async function walk(fake: Awaited<ReturnType<typeof paged>>, input: Record<string, unknown>) {
+          const pages: any[] = [];
+          let cursor: string | undefined;
+          do {
+            const { ok, body } = await call(fake, "session_list", { limit: 2, ...input, ...(cursor ? { cursor } : {}) });
+            expect(ok).toBe(true);
+            pages.push(body);
+            cursor = body.nextCursor ?? undefined;
+            expect(pages.length).toBeLessThan(10);
+          } while (cursor);
+          return pages;
+        }
+
+        const allIds = (pages: any[]) => pages.flatMap((page) => ids(page));
+
+        it("default: archived forwarded on page 1 only, no archived row leaks (host filters)", async () => {
+          const fake = await paged();
+          const pages = await walk(fake, {});
+
+          expect(pages).toHaveLength(2);
+          expect(allIds(pages)).toEqual(["ses_a3", "ses_a2", "ses_a1", "ses_caller"]);
+          expect(fake.listCalls).toHaveLength(2);
+          expect(fake.listCalls[0]).toMatchObject({ archived: false });
+          expect(fake.listCalls[0]).not.toHaveProperty("cursor");
+          expect(fake.listCalls[1]).toMatchObject({ cursor: pages[0].nextCursor });
+          expect(fake.listCalls[1]).not.toHaveProperty("archived");
+          for (const page of pages) expect(page).not.toHaveProperty("archivedFilteredOut");
+        });
+
+        it("default: every page is post-filtered when the host ignores archived", async () => {
+          const fake = await paged({ listIgnoresArchived: true });
+          const pages = await walk(fake, {});
+
+          expect(allIds(pages)).toEqual(["ses_a3", "ses_a2", "ses_a1", "ses_caller"]);
+          expect(allIds(pages).some((id) => id.startsWith("ses_x"))).toBe(false);
+          expect(fake.listCalls[0]).toMatchObject({ archived: false });
+          for (const listCall of fake.listCalls.slice(1)) {
+            expect(listCall).toHaveProperty("cursor");
+            expect(listCall).not.toHaveProperty("archived");
+          }
+          // Pages 1-3 each carried one archived row; page 4 only the caller.
+          expect(pages.map((page) => page.archivedFilteredOut)).toEqual([1, 1, 1, undefined]);
+        });
+
+        it("only: archived rows across pages, post-filtered, short and empty pages keep a cursor", async () => {
+          const host = await paged();
+          expect(allIds(await walk(host, { archived: "only" }))).toEqual(["ses_x3", "ses_x2", "ses_x1"]);
+          expect(host.listCalls[0]).toMatchObject({ archived: true });
+          expect(host.listCalls[1]).not.toHaveProperty("archived");
+
+          const fake = await paged({ listIgnoresArchived: true });
+          const first = await call(fake, "session_list", { limit: 1, archived: "only" });
+          expect(ids(first.body)).toEqual(["ses_x3"]);
+          const second = await call(fake, "session_list", { limit: 1, archived: "only", cursor: first.body.nextCursor });
+          // Host page held ses_a3: filtered to an empty page that still has a next cursor.
+          expect(second.body.count).toBe(0);
+          expect(second.body.archivedFilteredOut).toBe(1);
+          expect(second.body.nextCursor).not.toBeNull();
+          expect(allIds(await walk(fake, { archived: "only" }))).toEqual(["ses_x3", "ses_x2", "ses_x1"]);
+        });
+
+        it("include: nothing filtered on any page and no archived forwarded", async () => {
+          const fake = await paged();
+          const pages = await walk(fake, { archived: "include" });
+
+          expect(allIds(pages)).toHaveLength(7);
+          for (const listCall of fake.listCalls) expect(listCall).not.toHaveProperty("archived");
+          for (const page of pages) expect(page).not.toHaveProperty("archivedFilteredOut");
+        });
+      });
     });
   });
 });

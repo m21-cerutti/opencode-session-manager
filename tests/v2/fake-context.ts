@@ -86,6 +86,8 @@ export interface FakeOptions {
   contextFails?: boolean;
   /** Make `session.remove` reject. */
   removeFails?: boolean;
+  /** `session.list` ignores the `archived` filter entirely (a host that does not filter): exercises the client post-filter. */
+  listIgnoresArchived?: boolean;
   /** `session.update` records the call but never applies `archived` (a host that silently ignores it). */
   updateIgnoresArchived?: boolean;
   /** Session ids whose `session.get` rejects (the session stays in the map). */
@@ -322,8 +324,31 @@ export function createFakeContext(options: FakeOptions): FakeContext {
         const needle = String(input.search).toLowerCase();
         data = data.filter((s) => (s.title ?? "").toLowerCase().includes(needle));
       }
+      // `archived`: true = archived only, false = unarchived only, undefined = both.
+      // A cursor from this fake (`cur_page:<offset>:<true|false|any>`) carries its own
+      // archived filter, like a real host; any other cursor string starts at offset 0.
+      const paged = /^cur_page:(\d+):(true|false|any)$/.exec(String(input.cursor ?? ""));
+      const offset = paged ? Number(paged[1]) : 0;
+      const archivedFilter: boolean | undefined = options.listIgnoresArchived
+        ? undefined
+        : paged
+          ? paged[2] === "any"
+            ? undefined
+            : paged[2] === "true"
+          : typeof input.archived === "boolean"
+            ? input.archived
+            : undefined;
+      if (archivedFilter !== undefined) {
+        data = data.filter((s) => (typeof s.time.archived === "number") === archivedFilter);
+      }
       data.sort((a, b) => (input.order === "asc" ? 1 : -1) * (a.time.updated - b.time.updated));
-      return { data: data.slice(0, input.limit ?? 50), cursor: { next: null } };
+      const limit = input.limit ?? 50;
+      const tag = archivedFilter === undefined ? "any" : String(archivedFilter);
+      const end = offset + limit;
+      return {
+        data: data.slice(offset, end),
+        cursor: { next: end < data.length ? `cur_page:${end}:${tag}` : null },
+      };
     };
   }
 
