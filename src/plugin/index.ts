@@ -281,13 +281,18 @@ function archivedForHost(mode: ArchivedMode, cursor: string | undefined): { arch
   return { archived: mode === "only" };
 }
 
+/** Archived when `time.archived` is neither undefined nor null (fails closed for delete). */
+function isArchived(session: SessionInfo): boolean {
+  return session.time?.archived !== undefined && session.time.archived !== null;
+}
+
 /** Client post-filter on every page: the session's `archived` flag is the guarantee. */
 function keepArchived(
   data: SessionInfo[],
   mode: ArchivedMode
 ): { kept: SessionInfo[]; archivedFilteredOut: number } {
   if (mode === "include") return { kept: data, archivedFilteredOut: 0 };
-  const kept = data.filter((session) => (typeof session.time?.archived === "number") === (mode === "only"));
+  const kept = data.filter((session) => isArchived(session) === (mode === "only"));
   return { kept, archivedFilteredOut: data.length - kept.length };
 }
 
@@ -346,7 +351,7 @@ function summarizeSession(session: SessionInfo): Record<string, unknown> {
     parentId: session.parentID ?? null,
     created: iso(session.time?.created),
     updated: iso(session.time?.updated),
-    archived: typeof session.time?.archived === "number",
+    archived: isArchived(session),
     cost: typeof session.cost === "number" ? session.cost.toFixed(4) : null,
     tokens: session.tokens
       ? session.tokens.input + session.tokens.output + session.tokens.reasoning
@@ -550,8 +555,6 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
       const own = sessionId === caller.id;
       const target = own ? caller : await loadScopedSession(toolName, caller, sessionId);
 
-      const isArchived = (session: SessionInfo): boolean =>
-        session.time?.archived !== undefined && session.time.archived !== null;
       const archivedAt = (session: SessionInfo): string | null =>
         isArchived(session) ? iso(session.time?.archived) : null;
 
@@ -1527,7 +1530,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           }
 
           const session = await loadScopedSession("session_delete", caller, target);
-          if (typeof session.time?.archived === "number") {
+          if (isArchived(session)) {
             throw new Error(`Refusing to delete ${target}: it is archived. Unarchive it first with session_unarchive`);
           }
 

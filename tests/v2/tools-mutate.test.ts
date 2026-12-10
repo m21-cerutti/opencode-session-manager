@@ -1583,6 +1583,30 @@ describe("V2 mutating and list tools", () => {
         expect(ids(body)).not.toContain("ses_archived");
       });
 
+      it("a non-number time.archived counts as archived for list, delete and archive alike", async () => {
+        const all = sessions();
+        for (const session of all) {
+          if (session.id === "ses_archived") session.time.archived = "2026-01-01" as unknown as number;
+        }
+        // The fake host filters by typeof number, so it ignores the value; the client post-filter (isArchived) decides.
+        const fake = await setupPlugin({ directory: root, sessions: all, withList: true, listIgnoresArchived: true });
+
+        const only = await call(fake, "session_list", { archived: "only" });
+        expect(ids(only.body)).toEqual(["ses_archived"]);
+        const def = await call(fake, "session_list", {});
+        expect(ids(def.body)).not.toContain("ses_archived");
+
+        const del = await call(fake, "session_delete", { sessionId: "ses_archived", force: true });
+        expect(del.ok).toBe(false);
+        expect(del.body.error).toContain("session_unarchive");
+        expect(fake.removed).toHaveLength(0);
+
+        const archive = await call(fake, "session_archive", { sessionId: "ses_archived" });
+        expect(archive.ok).toBe(true);
+        expect(archive.body.message).toBe("Session is already archived");
+        expect(fake.updates).toHaveLength(0);
+      });
+
       describe("cursor consistency over several pages", () => {
         const stamp = (id: string, updated: number, archived = false) =>
           makeSession({
