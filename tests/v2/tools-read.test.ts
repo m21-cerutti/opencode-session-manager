@@ -286,7 +286,9 @@ describe("V2 read tools", () => {
 
   it("never logs prompt or transcript text", async () => {
     const logFile = join(root, ".opencode", "plugin.log");
-    writeLoggerSettings({ logFile, logLevel: "debug" });
+    writeLoggerSettings({ logFile });
+    // Debug comes from the GLOBAL file: a project file may not raise the level.
+    writeGlobalSettings({ logLevel: "debug" });
     const fake = await setup();
 
     await call(fake, "session_notify", { sessionId: "ses_target", text: "PRIVATE-NOTE-TEXT" });
@@ -644,6 +646,43 @@ describe("V2 read tools", () => {
 
         expect(ok).toBe(false);
         expect(body.error).toContain("Refusing to export");
+        expect(body.error).toContain("symlink/junction");
+        expect(readdirSync(outside)).toEqual([]);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    // K5 QA proposal: the same hostile layout through the PROJECT tiers (a
+    // committed relative export.directory whose first component is a junction).
+    it("refuses a relative PROJECT (.opencode) export.directory that runs through a junction", async () => {
+      const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-project-link-"));
+      try {
+        writeLoggerSettings({ export: { directory: "shared/exports" } });
+        if (!tryJunction(outside, join(root, "shared"))) return;
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("Refusing to export");
+        expect(body.error).toContain("symlink/junction");
+        expect(readdirSync(outside)).toEqual([]);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses a relative PROJECT (direct opencode.jsonc) export.directory that runs through a junction", async () => {
+      const outside = mkdtempSync(join(tmpdir(), "sm-v2-outside-direct-link-"));
+      try {
+        writeDirectProjectSettings({ export: { directory: "shared/exports" } });
+        if (!tryJunction(outside, join(root, "shared"))) return;
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_export", { sessionId: "ses_target" });
+
+        expect(ok).toBe(false);
         expect(body.error).toContain("symlink/junction");
         expect(readdirSync(outside)).toEqual([]);
       } finally {

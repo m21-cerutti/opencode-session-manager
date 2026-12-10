@@ -5,16 +5,17 @@
  * `ctx.permission.assert` where the design requires it.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetLogger, setLogSink, type LogEntry } from "../../src/runtime/logger";
-import { permissionsDirectory } from "../../src/runtime/permissions";
-import { resetSettingsCache } from "../../src/runtime/settings";
-import { call, makeSession, opencodeConfig, setupPlugin, type FakeOptions } from "./fake-context";
+import { createPermissionStore, permissionsDirectory } from "../../src/runtime/permissions";
+import { loadSettings, resetSettingsCache } from "../../src/runtime/settings";
+import { call, initGitRepo, makeSession, opencodeConfig, setupPlugin, type FakeOptions } from "./fake-context";
 
 /**
  * Pass-through wrapper of the plugin's permission store: by default `remove` is the
@@ -55,7 +56,9 @@ describe("V2 mutating and list tools", () => {
     resetSettingsCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // session_notify queues policy audit lines without awaiting: drain them before removing the temp home.
+    await createPermissionStore().flush();
     process.env.HOME = homeBackup.HOME;
     process.env.USERPROFILE = homeBackup.USERPROFILE;
     storeSpy.removeHook = undefined;
@@ -80,12 +83,12 @@ describe("V2 mutating and list tools", () => {
   }
 
   /** Cross-project grants are only honored from the GLOBAL file (ADR 0004 amendment 2026-10-20). */
-  function enableCrossProject(tool: string): void {
+  function enableCrossProject(tool: string, extra: Record<string, unknown> = {}): void {
     const dir = join(root, "home", ".config", "opencode");
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, "opencode.jsonc"),
-      opencodeConfig({ crossProject: { enabled: true, tools: { [tool]: true } } }),
+      opencodeConfig({ crossProject: { enabled: true, tools: { [tool]: true } }, ...extra }),
       "utf8"
     );
   }
@@ -422,6 +425,11 @@ describe("V2 mutating and list tools", () => {
   });
 
   describe("session_notify", () => {
+    // Same-project notify needs a git-resolvable project root (Epic K root rule).
+    beforeEach(() => {
+      initGitRepo(root);
+    });
+
     it("asks permission, then prompts the existing session", async () => {
       const fake = await setup();
       const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_target", text: "status?" });
@@ -480,7 +488,10 @@ describe("V2 mutating and list tools", () => {
     });
 
     it("reaches another project when enabled", async () => {
-      enableCrossProject("session_notify");
+      // Default handoff.receive.otherProjects is deny (Epic K): trust the sender globally.
+      enableCrossProject("session_notify", { handoff: { receive: { allowList: ["prj_current"] } } });
+      // The target's directory must exist so its project root resolves.
+      mkdirSync(join(root, "x"), { recursive: true });
       const fake = await setup();
       const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x", projectId: "prj_other" });
 
@@ -496,6 +507,366 @@ describe("V2 mutating and list tools", () => {
 
       await expect(call(fake, "session_notify", { sessionId: "ses_target", text: "x" })).rejects.toThrow("denied");
       expect(fake.prompts).toHaveLength(0);
+    });
+  });
+
+  // ------------------------------------------------------------------------
+  // Epic K / K5: receiver-side policy for session_notify.
+  // ------------------------------------------------------------------------
+  describe("session_notify receiver-side policy (Epic K)", () => {
+    const envLevelBackup = process.env.SESSION_MANAGER_LOG_LEVEL;
+    /** Longer than every truncation limit in the plugin (200 / 500 chars), with an end marker. */
+    const LONG_TEXT = `${"long notify body ".repeat(80)}END_OF_LONG_TEXT_MARKER`;
+    const SECRET_TEXT = "SECRET_NOTIFY_MARKER_77c1";
+    const FULL_PROMPT_HEADER = "Full prompt that was NOT sent:\n";
+    const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+    beforeEach(() => {
+      delete process.env.SESSION_MANAGER_LOG_LEVEL;
+      // A resolvable project root for the callers and for the target below it (root/x climbs to root).
+      initGitRepo(root);
+      mkdirSync(join(root, "x"), { recursive: true });
+    });
+
+    afterEach(() => {
+      if (envLevelBackup === undefined) delete process.env.SESSION_MANAGER_LOG_LEVEL;
+      else process.env.SESSION_MANAGER_LOG_LEVEL = envLevelBackup;
+    });
+
+    /** Writes the GLOBAL file with arbitrary plugin options (handoff cells, logLevel, ...). */
+    function writeGlobalSettings(options: Record<string, unknown>): void {
+      const dir = join(home, ".config", "opencode");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "opencode.jsonc"), opencodeConfig(options), "utf8");
+    }
+
+    async function auditLines() {
+      const store = createPermissionStore();
+      await store.flush();
+      return (await store.read("ses_caller")).filter((line) => line.kind === "notify");
+    }
+
+    function auditFileText(): string {
+      return readFileSync(createPermissionStore().filePath("ses_caller"), "utf8");
+    }
+
+    function pluginLog(): string {
+      try {
+        return readFileSync(join(home, ".local", "share", "opencode", "log", "session-manager.log"), "utf8");
+      } catch {
+        return "";
+      }
+    }
+
+    const HANG = () => new Promise<void>(() => {});
+
+    describe("unanswered ask: timeout, no prompt UI, host error", () => {
+      it("timeout: the error carries the FULL text, nothing is sent, the ask was bounded", async () => {
+        writeGlobalSettings({ handoff: { askTimeoutMs: 50 } });
+        const fake = await setup({ assert: HANG });
+        const started = Date.now();
+
+        const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_target", text: LONG_TEXT });
+
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(ok).toBe(false);
+        expect(body.error).toContain(FULL_PROMPT_HEADER);
+        expect(body.error).toContain(`[from session ses_caller] ${LONG_TEXT}`);
+        expect(body.error).toContain("END_OF_LONG_TEXT_MARKER");
+        expect(body.error).toContain("handoff.askTimeoutMs (50 ms)");
+        expect(body.error).toContain("nothing was sent");
+        expect(body.error).toContain("never auto-allowed");
+        expect(fake.prompts).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(1);
+      });
+
+      it("no ctx.permission.assert: the error carries the FULL text and nothing is sent", async () => {
+        const fake = await setup();
+        delete fake.ctx.permission.assert;
+
+        const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_target", text: LONG_TEXT });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("ctx.permission.assert is missing");
+        expect(body.error).toContain(`[from session ses_caller] ${LONG_TEXT}`);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("an explicit human reject is rethrown UNTOUCHED (same object) and nothing is sent", async () => {
+        const rejection = new Error("The user rejected permission to use this specific tool call.");
+        const fake = await setup({
+          assert: () => {
+            throw rejection;
+          },
+        });
+
+        await expect(call(fake, "session_notify", { sessionId: "ses_target", text: LONG_TEXT })).rejects.toBe(rejection);
+        expect(rejection.message).not.toContain(LONG_TEXT);
+        expect(fake.prompts).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(1);
+      });
+
+      it("any other assert failure (host 'no UI' error, non-Error value) counts as a rejection: rethrown UNTOUCHED", async () => {
+        const noUi = new Error("no permission UI is attached to this session");
+        const first = await setup({
+          assert: () => {
+            throw noUi;
+          },
+        });
+        await expect(call(first, "session_notify", { sessionId: "ses_target", text: "x" })).rejects.toBe(noUi);
+        expect(first.prompts).toHaveLength(0);
+
+        const second = await setup({ assert: () => Promise.reject("plain string failure") });
+        await expect(call(second, "session_notify", { sessionId: "ses_target", text: "x" })).rejects.toBe(
+          "plain string failure"
+        );
+        expect(second.prompts).toHaveLength(0);
+      });
+
+      it("a late APPROVAL after the timeout is ignored: nothing is sent", async () => {
+        writeGlobalSettings({ handoff: { askTimeoutMs: 50 } });
+        let approve!: () => void;
+        const fake = await setup({ assert: () => new Promise<void>((resolveAsk) => (approve = resolveAsk)) });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: "x" });
+        expect(ok).toBe(false);
+
+        approve();
+        await new Promise((r) => setTimeout(r, 40));
+
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("a late REJECTION after the timeout surfaces nothing", async () => {
+        writeGlobalSettings({ handoff: { askTimeoutMs: 50 } });
+        let rejectAsk!: (reason: unknown) => void;
+        const fake = await setup({ assert: () => new Promise<void>((_resolve, reject) => (rejectAsk = reject)) });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: "x" });
+        expect(ok).toBe(false);
+
+        rejectAsk(new Error("late human reject"));
+        await new Promise((r) => setTimeout(r, 40));
+
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("the default ask bound is 300000 ms; a project file cannot raise a lowered global bound", async () => {
+        expect(loadSettings(root).handoff.askTimeoutMs).toBe(300000);
+
+        writeGlobalSettings({ handoff: { askTimeoutMs: 50 } });
+        writeProjectSettings({ handoff: { askTimeoutMs: 600000 } });
+        resetSettingsCache();
+        const fake = await setup({ assert: HANG });
+
+        const { body } = await call(fake, "session_notify", { sessionId: "ses_target", text: "x" });
+
+        expect(body.error).toContain("handoff.askTimeoutMs (50 ms)");
+      });
+    });
+
+    describe("client --auto simulation (assert resolves at once: ask -> allow)", () => {
+      it("a SENDER ask (same project) proceeds after exactly one prompt", async () => {
+        writeGlobalSettings({ handoff: { send: { sameProject: "ask" } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: "status?" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(1);
+      });
+
+      it("a SENDER ask (other project, receiver allowList allow) proceeds after exactly one prompt", async () => {
+        enableCrossProject("session_notify", { handoff: { receive: { allowList: ["prj_current"] } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(1);
+      });
+
+      it("a RECEIVER deny (default receive.otherProjects) still throws and assert is NEVER called", async () => {
+        enableCrossProject("session_notify");
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("the handoff policy denies it");
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("an explicit receive.otherProjects deny with the sender absent from the allowList: assert never called", async () => {
+        enableCrossProject("session_notify", {
+          handoff: { receive: { otherProjects: "deny", allowList: ["prj_somebody_else"] } },
+        });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("a project receive.otherProjects pin beats a global allowList hit: assert never called", async () => {
+        enableCrossProject("session_notify", { handoff: { receive: { allowList: ["prj_current"] } } });
+        writeProjectSettings({ handoff: { receive: { otherProjects: "ask" } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_notify", { sessionId: "ses_other", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("the handoff policy denies it");
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("a receiver deny in the same project (receive.sameProject deny): assert never called", async () => {
+        writeGlobalSettings({ handoff: { receive: { sameProject: "deny" } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("a sender deny (send.sameProject deny): assert never called", async () => {
+        writeGlobalSettings({ handoff: { send: { sameProject: "deny" } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: "x" });
+
+        expect(ok).toBe(false);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+    });
+
+    describe("audit line (ADR-0008 store) respects logLevel", () => {
+      async function runAllowed(): Promise<string> {
+        const fake = await setup();
+        const { ok } = await call(fake, "session_notify", { sessionId: "ses_target", text: SECRET_TEXT });
+        expect(ok).toBe(true);
+        return fake.prompts[0].text as string;
+      }
+
+      it("debug (GLOBAL file): the line includes the full text, digest consistent", async () => {
+        writeGlobalSettings({ logLevel: "debug" });
+        const sent = await runAllowed();
+
+        const lines = await auditLines();
+
+        expect(lines.length).toBeGreaterThan(0);
+        for (const line of lines) {
+          expect(line.kind).toBe("notify");
+          expect(line.sessionID).toBe("ses_caller");
+          expect(typeof line.ts).toBe("number");
+          expect(line.prompt).toBe(sent);
+          expect(line.promptDigest).toBe(sha256(sent));
+          expect(line.targetSessionID).toBe("ses_target");
+          expect(line.senderProjectID).toBe("prj_current");
+          expect(line.receiverProjectID).toBe("prj_current");
+        }
+      });
+
+      it.each(["info", "warn", "error"] as const)("%s (GLOBAL file): digest + ts + ids, NO prompt", async (level) => {
+        writeGlobalSettings({ logLevel: level });
+        const sent = await runAllowed();
+
+        const lines = await auditLines();
+
+        expect(lines.length).toBeGreaterThan(0);
+        for (const line of lines) {
+          expect(line.kind).toBe("notify");
+          expect(line.sessionID).toBe("ses_caller");
+          expect(typeof line.ts).toBe("number");
+          expect(line.promptDigest).toBe(sha256(sent));
+          expect(line.targetSessionID).toBe("ses_target");
+          expect("prompt" in line).toBe(false);
+        }
+        expect(auditFileText()).not.toContain(SECRET_TEXT);
+      });
+
+      it("a PROJECT logLevel debug with a GLOBAL info is ignored: no prompt in the store", async () => {
+        writeGlobalSettings({ logLevel: "info" });
+        writeProjectSettings({ logLevel: "debug" });
+        await runAllowed();
+
+        await auditLines();
+
+        expect(auditFileText()).not.toContain(SECRET_TEXT);
+      });
+
+      it("the deny line is labelled notify / deny, with a digest and no prompt at info", async () => {
+        enableCrossProject("session_notify");
+        const fake = await setup({ assert: async () => {} });
+        await call(fake, "session_notify", { sessionId: "ses_other", text: SECRET_TEXT });
+
+        const deny = (await auditLines()).find((line) => line.effect === "deny");
+
+        expect(deny).toBeDefined();
+        expect(deny?.kind).toBe("notify");
+        expect(deny?.targetSessionID).toBe("ses_other");
+        expect(deny?.receiverProjectID).toBe("prj_other");
+        expect(deny?.promptDigest).toBe(sha256(`[from session ses_caller] ${SECRET_TEXT}`));
+        expect("prompt" in (deny ?? {})).toBe(false);
+      });
+
+      it("the deny line includes the text at debug", async () => {
+        enableCrossProject("session_notify", { logLevel: "debug" });
+        const fake = await setup({ assert: async () => {} });
+        await call(fake, "session_notify", { sessionId: "ses_other", text: SECRET_TEXT });
+
+        const deny = (await auditLines()).find((line) => line.effect === "deny");
+
+        expect(deny?.prompt).toBe(`[from session ses_caller] ${SECRET_TEXT}`);
+      });
+
+      it("the timeout outcome is recorded (outcome + reason, no prompt)", async () => {
+        writeGlobalSettings({ handoff: { askTimeoutMs: 50 } });
+        const fake = await setup({ assert: HANG });
+        await call(fake, "session_notify", { sessionId: "ses_target", text: SECRET_TEXT });
+
+        const line = (await auditLines()).find((entry) => entry.outcome === "timeout");
+
+        expect(line).toBeDefined();
+        expect(line?.reason).toContain("askTimeoutMs");
+        expect(line?.promptDigest).toBe(sha256(`[from session ses_caller] ${SECRET_TEXT}`));
+        expect("prompt" in (line ?? {})).toBe(false);
+      });
+    });
+
+    describe("no logged entry above debug leaks the text on the deny paths", () => {
+      it("warn level: receiver deny and timeout leave the text out of the plugin log", async () => {
+        enableCrossProject("session_notify", { logLevel: "warn", handoff: { askTimeoutMs: 50 } });
+        const denied = await setup({ assert: async () => {} });
+        expect((await call(denied, "session_notify", { sessionId: "ses_other", text: SECRET_TEXT })).ok).toBe(false);
+
+        const timedOut = await setup({ assert: HANG });
+        const timeoutResult = await call(timedOut, "session_notify", { sessionId: "ses_target", text: SECRET_TEXT });
+        expect(timeoutResult.ok).toBe(false);
+        // The tool RESULT carries the full text (by design); the LOG must not.
+        expect(timeoutResult.body.error).toContain(SECRET_TEXT);
+
+        const log = pluginLog();
+        expect(log).toContain("permission prompt not answered");
+        expect(log).not.toContain(SECRET_TEXT);
+      });
+
+      it("debug level: the plugin log still never holds the text (arguments are redacted)", async () => {
+        enableCrossProject("session_notify", { logLevel: "debug" });
+        const fake = await setup({ assert: async () => {} });
+        await call(fake, "session_notify", { sessionId: "ses_other", text: SECRET_TEXT });
+
+        expect(pluginLog()).not.toContain(SECRET_TEXT);
+      });
     });
   });
 

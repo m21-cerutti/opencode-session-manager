@@ -101,7 +101,18 @@ describe('CLI (Bun runtime)', () => {
       // V2 port (Epic SM): SQLite runtime dropped, ~204KB.
       // Raised 240KB -> 260KB (ADR 0008): session_permissions + recorder + store
       // (src/runtime/permissions.ts) took the bundle from ~224KB to ~247KB.
-      expect(stats.size).toBeLessThan(260000);
+      // Raised 260KB -> 270KB (Epic K, Phase B3): the bundle was already
+      // ~258.4KB (252.4 KiB) before B3; the new handoff keys (send/receive/allowList/
+      // askTimeoutMs tighten-only merge) in settings.ts took it to 265195
+      // bytes. src/runtime/handoff-policy.ts is not imported by the plugin
+      // yet, so it is not in the bundle; the ~4.8KB left is small headroom
+      // only, the phase that wires it in re-measures and adjusts.
+      // Raised 270KB -> 295KB (Epic K, Phase B4): wiring the receiver-side
+      // policy into session_handoff / session_notify pulls
+      // src/runtime/handoff-policy.ts (pre-flight, root rule, resolver) into
+      // the bundle plus the bounded-ask / audit wiring in index.ts; measured
+      // 290561 bytes. ~4.4KB headroom, same purpose as before.
+      expect(stats.size).toBeLessThan(295000);
     });
   });
 

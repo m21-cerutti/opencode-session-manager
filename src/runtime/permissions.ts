@@ -11,6 +11,8 @@
  *   `<home>/.local/share/opencode/session-manager/permissions/<sessionID>.jsonl`,
  *   per-file serialized queue, trim at 256 KiB to ~128 KiB, atomic `.tmp` +
  *   rename, `start` and `trimmed` markers, `remove` for `session_delete`.
+ *   Also holds the `handoff` / `notify` audit lines of the receiver-side
+ *   handoff policy (one per composed decision, sender's file).
  *   Never throws: every fs failure is
  *   logged and swallowed (fail closed, like the metadata PoC).
  * - recorder: `startPermissionRecorder` subscribes to `permission.asked` /
@@ -61,7 +63,12 @@ const MARKER_SLACK_BYTES = 128;
 
 // ------------------------------------------------------------------ types
 
-export type StoreLineKind = "hook" | "asked" | "replied" | "start" | "trimmed";
+/**
+ * `handoff` / `notify`: one audit line per composed receiver-policy decision
+ * of `session_handoff` / `session_notify` (written by src/plugin/index.ts,
+ * stored in the SENDER's file). `mergePermissions` ignores them.
+ */
+export type StoreLineKind = "hook" | "asked" | "replied" | "start" | "trimmed" | "handoff" | "notify";
 
 export type PermissionReply = "once" | "always" | "reject";
 
@@ -86,6 +93,22 @@ export interface StoreLine {
   startedAt?: number;
   /** `trimmed` line: number of lines removed by the trim. */
   dropped?: number;
+  /** `handoff` / `notify`: the receiving session, when known. */
+  targetSessionID?: string;
+  /** `handoff` / `notify`: the sender's project id. */
+  senderProjectID?: string;
+  /** `handoff` / `notify`: the receiver's project id, when known. */
+  receiverProjectID?: string;
+  /** `handoff`: policy stage (1 before `session.create`, 2 after). */
+  stage?: number;
+  /** `handoff` / `notify`: ask outcome (`approved`, `rejected`, `timeout`, `unavailable`, `error`, `uncovered`). */
+  outcome?: string;
+  /** `handoff` / `notify`: short reason, truncated to 200 characters (never the prompt). */
+  reason?: string;
+  /** `handoff` / `notify`: sha256 hex of the full prompt text. */
+  promptDigest?: string;
+  /** `handoff` / `notify`: the full prompt text, ONLY when the log threshold is `debug`. */
+  prompt?: string;
 }
 
 /**
@@ -324,7 +347,25 @@ function isTrimmedMarker(text: string): boolean {
   }
 }
 
-const LINE_KINDS: readonly string[] = ["hook", "asked", "replied", "start", "trimmed"];
+const LINE_KINDS: readonly string[] = ["hook", "asked", "replied", "start", "trimmed", "handoff", "notify"];
+
+const STRING_FIELDS = [
+  "sessionID",
+  "requestID",
+  "callID",
+  "action",
+  "resources",
+  "effect",
+  "message",
+  "reply",
+  "targetSessionID",
+  "senderProjectID",
+  "receiverProjectID",
+  "outcome",
+  "reason",
+  "promptDigest",
+  "prompt",
+] as const;
 
 /** Parse JSONL text; malformed lines and lines with an unknown shape are skipped. */
 export function parseStoreLines(text: string): StoreLine[] {
@@ -342,11 +383,11 @@ export function parseStoreLines(text: string): StoreLine[] {
     if (typeof parsed.ts !== "number" || !Number.isFinite(parsed.ts)) continue;
     if (typeof parsed.kind !== "string" || !LINE_KINDS.includes(parsed.kind)) continue;
     const line: StoreLine = { ts: parsed.ts, kind: parsed.kind as StoreLineKind };
-    for (const key of ["sessionID", "requestID", "callID", "action", "resources", "effect", "message", "reply"] as const) {
+    for (const key of STRING_FIELDS) {
       const value = str(parsed[key]);
       if (value !== undefined) line[key] = value;
     }
-    for (const key of ["startedAt", "dropped"] as const) {
+    for (const key of ["startedAt", "dropped", "stage"] as const) {
       const value = parsed[key];
       if (typeof value === "number" && Number.isFinite(value)) line[key] = value;
     }

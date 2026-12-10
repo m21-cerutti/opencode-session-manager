@@ -114,7 +114,8 @@ export function readLoggerConfig(directory: string): {
 /**
  * Configure the logger. Level precedence, strongest first:
  * `SESSION_MANAGER_LOG_LEVEL` env > explicit `level` option >
- * `opencode.jsonc` plugin options (project over global) > "info".
+ * `opencode.jsonc` plugin options (global sets the level; a project file may
+ * only make it less verbose, see settings.ts `loadLoggerSettings`) > "info".
  */
 export function configureLogger(options: LoggerOptions = {}): LoggerState {
   const fromFile = options.directory ? readLoggerConfig(options.directory) : {};

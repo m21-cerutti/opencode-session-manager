@@ -2,16 +2,26 @@
  * V2 `session_handoff` against a fake plugin context.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { getMainWorktreePath } from "../../src/runtime/git";
+import { recordBinding, resetBindingCache } from "../../src/runtime/handoff-policy";
 import { resetLogger } from "../../src/runtime/logger";
-import { resetSettingsCache } from "../../src/runtime/settings";
-import { call, makeSession, opencodeConfig, setupPlugin, type FakeOptions } from "./fake-context";
+import { createPermissionStore } from "../../src/runtime/permissions";
+import { loadSettings, resetSettingsCache } from "../../src/runtime/settings";
+import { call, initGitRepo, makeSession, opencodeConfig, setupPlugin, type FakeOptions } from "./fake-context";
+
+/**
+ * Global receiver policy for the cross-project cases: the default
+ * `handoff.receive.otherProjects` is deny (Epic K), so a cross-project
+ * handoff needs the sender's project on the GLOBAL allowList.
+ */
+const TRUST_CURRENT_PROJECT = { receive: { allowList: ["prj_current"] } };
 
 describe("V2 session_handoff", () => {
   let root: string;
@@ -24,12 +34,16 @@ describe("V2 session_handoff", () => {
     project = join(root, "project");
     mkdirSync(home, { recursive: true });
     mkdirSync(project, { recursive: true });
+    // Same-project handoff needs a git-resolvable project root (Epic K root rule).
+    initGitRepo(project);
     process.env.HOME = home;
     process.env.USERPROFILE = home;
     resetSettingsCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Policy audit lines are queued without awaiting: drain them before removing the temp home.
+    await createPermissionStore().flush();
     process.env.HOME = homeBackup.HOME;
     process.env.USERPROFILE = homeBackup.USERPROFILE;
     resetSettingsCache();
@@ -262,7 +276,7 @@ describe("V2 session_handoff", () => {
   });
 
   it("allows a cross-project handoff when enabled globally, after asking permission", async () => {
-    writeGlobalSettings({ crossProject: { enabled: true, tools: { session_handoff: true } } });
+    writeGlobalSettings({ crossProject: { enabled: true, tools: { session_handoff: true } }, handoff: TRUST_CURRENT_PROJECT });
     const fake = await setup({ projectForDirectory: () => "prj_elsewhere" });
     const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
 
@@ -284,7 +298,7 @@ describe("V2 session_handoff", () => {
   });
 
   it("removes the new session and rethrows when the cross-project permission is rejected", async () => {
-    writeGlobalSettings({ crossProject: { enabled: true, tools: { session_handoff: true } } });
+    writeGlobalSettings({ crossProject: { enabled: true, tools: { session_handoff: true } }, handoff: TRUST_CURRENT_PROJECT });
     const fake = await setup({
       projectForDirectory: () => "prj_elsewhere",
       assert: () => {
@@ -364,9 +378,11 @@ describe("V2 session_handoff", () => {
   });
 
   it("allows an explicit directory outside the project when cross-project handoff is enabled", async () => {
-    writeGlobalSettings({ crossProject: { enabled: true, tools: { session_handoff: true } } });
+    writeGlobalSettings({ crossProject: { enabled: true, tools: { session_handoff: true } }, handoff: TRUST_CURRENT_PROJECT });
     const outside = join(root, "elsewhere");
     mkdirSync(outside, { recursive: true });
+    // An explicit target needs a resolvable project root (Epic K).
+    initGitRepo(outside);
     const fake = await setup();
     const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: outside });
 
@@ -388,5 +404,668 @@ describe("V2 session_handoff", () => {
     expect(ok).toBe(false);
     expect(body.error).toContain("could not read the calling session");
     expect(fake.created).toHaveLength(0);
+  });
+
+  // ------------------------------------------------------------------------
+  // Epic K / K5: receiver-side policy, ask outcomes, --auto, timeout, audit.
+  // ------------------------------------------------------------------------
+  describe("receiver-side handoff policy (Epic K)", () => {
+    const envLevelBackup = process.env.SESSION_MANAGER_LOG_LEVEL;
+    /** Longer than every truncation limit in the plugin (200 / 500 chars), with an end marker. */
+    const LONG_PROMPT = `${"long handoff body ".repeat(80)}END_OF_LONG_PROMPT_MARKER`;
+    const SECRET_PROMPT = "SECRET_PROMPT_MARKER_9f3a";
+    const FULL_PROMPT_HEADER = "Full prompt that was NOT sent:\n";
+    const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+    beforeEach(() => {
+      delete process.env.SESSION_MANAGER_LOG_LEVEL;
+      resetBindingCache();
+    });
+
+    afterEach(() => {
+      if (envLevelBackup === undefined) delete process.env.SESSION_MANAGER_LOG_LEVEL;
+      else process.env.SESSION_MANAGER_LOG_LEVEL = envLevelBackup;
+      resetBindingCache();
+    });
+
+    const CROSS = { enabled: true, tools: { session_handoff: true } };
+
+    /** A cross-project handoff to a project the sender is on the allowList of: sender `ask`, receiver `allow` -> ask at Stage 2. */
+    function trustedCrossProject(extra: Record<string, unknown> = {}, receive: Record<string, unknown> = {}): void {
+      writeGlobalSettings({
+        crossProject: CROSS,
+        handoff: { receive: { allowList: ["prj_current"], ...receive }, ...extra },
+      });
+    }
+
+    /** A cross-project handoff with no trust: the receiver cell is the default deny. */
+    function untrustedCrossProject(receive: Record<string, unknown> = {}): void {
+      writeGlobalSettings({ crossProject: CROSS, handoff: { receive } });
+    }
+
+    const elsewhere = () => ({ projectForDirectory: () => "prj_elsewhere" });
+
+    function promptOf(error: string): string {
+      return error.slice(error.indexOf(FULL_PROMPT_HEADER) + FULL_PROMPT_HEADER.length);
+    }
+
+    function handoffAuditFile(): string {
+      return createPermissionStore().filePath("ses_caller");
+    }
+
+    async function auditLines() {
+      const store = createPermissionStore();
+      await store.flush();
+      return (await store.read("ses_caller")).filter((line) => line.kind === "handoff");
+    }
+
+    function pluginLog(): string {
+      try {
+        return readFileSync(join(root, "home", ".local", "share", "opencode", "log", "session-manager.log"), "utf8");
+      } catch {
+        return "";
+      }
+    }
+
+    describe("unanswered ask (Stage 2): timeout, no prompt UI, host error", () => {
+      it("timeout: the error carries the FULL prompt, the created session is removed, nothing is sent", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        const fake = await setup({ ...elsewhere(), assert: () => new Promise<void>(() => {}) });
+        const started = Date.now();
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: LONG_PROMPT });
+
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(ok).toBe(false);
+        expect(body.error).toContain(FULL_PROMPT_HEADER);
+        expect(body.error).toContain(LONG_PROMPT);
+        expect(body.error).toContain("END_OF_LONG_PROMPT_MARKER");
+        expect(body.error).toContain("handoff.askTimeoutMs (50 ms)");
+        expect(body.error).toContain("never auto-allowed");
+        expect(fake.created).toHaveLength(1);
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.sessions.has(fake.removed[0])).toBe(false);
+        expect(fake.prompts).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(1);
+      });
+
+      it("no ctx.permission.assert: the error carries the FULL prompt and the session is removed", async () => {
+        trustedCrossProject();
+        const fake = await setup(elsewhere());
+        delete fake.ctx.permission.assert;
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: LONG_PROMPT });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("ctx.permission.assert is missing");
+        expect(body.error).toContain(LONG_PROMPT);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("the text after the header is exactly the prompt that would have been sent (digest matches)", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        const fake = await setup({ ...elsewhere(), assert: () => new Promise<void>(() => {}) });
+
+        const { body } = await call(fake, "session_handoff", { title: "t", prompt: LONG_PROMPT });
+
+        const unsent = promptOf(body.error);
+        expect(unsent.startsWith(`[from session ses_caller] ${LONG_PROMPT}`)).toBe(true);
+        expect(unsent).toMatch(/\[session-manager:hop=1\/3\]$/);
+      });
+
+      it("any other assert failure (host 'no UI' error, non-Error value) counts as a rejection: rethrown UNTOUCHED, session removed", async () => {
+        trustedCrossProject();
+        const noUi = new Error("no permission UI is attached to this session");
+        const first = await setup({
+          ...elsewhere(),
+          assert: () => {
+            throw noUi;
+          },
+        });
+        await expect(call(first, "session_handoff", { title: "t", prompt: "p" })).rejects.toBe(noUi);
+        expect(first.removed).toHaveLength(1);
+        expect(first.prompts).toHaveLength(0);
+
+        const second = await setup({
+          ...elsewhere(),
+          assert: () => Promise.reject("plain string failure"),
+        });
+        await expect(call(second, "session_handoff", { title: "t", prompt: "p" })).rejects.toBe("plain string failure");
+        expect(second.removed).toHaveLength(1);
+        expect(second.prompts).toHaveLength(0);
+      });
+
+      it("an explicit human reject is rethrown UNTOUCHED (same object, not wrapped), the session is removed, nothing is sent", async () => {
+        trustedCrossProject();
+        const rejection = new Error("The user rejected permission to use this specific tool call.");
+        const fake = await setup({
+          ...elsewhere(),
+          assert: () => {
+            throw rejection;
+          },
+        });
+
+        await expect(call(fake, "session_handoff", { title: "t", prompt: LONG_PROMPT })).rejects.toBe(rejection);
+        expect(rejection.message).toBe("The user rejected permission to use this specific tool call.");
+        expect(rejection.message).not.toContain(LONG_PROMPT);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.sessions.has(fake.removed[0])).toBe(false);
+        expect(fake.prompts).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(1);
+      });
+
+      it("never auto-allows: an unanswered ask never reaches session.prompt", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        const fake = await setup({ ...elsewhere(), assert: () => new Promise<void>(() => {}) });
+
+        await call(fake, "session_handoff", { title: "t", prompt: "p" });
+        await new Promise((r) => setTimeout(r, 30));
+
+        expect(fake.prompts).toHaveLength(0);
+      });
+    });
+
+    describe("unanswered ask (Stage 1, sender ask on the same project): nothing is created", () => {
+      const ASK_SAME = { send: { sameProject: "ask" } };
+
+      it("timeout: the error carries the FULL prompt and ctx.session.create is never called", async () => {
+        writeGlobalSettings({ handoff: { ...ASK_SAME, askTimeoutMs: 50 } });
+        const fake = await setup({ assert: () => new Promise<void>(() => {}) });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: LONG_PROMPT });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain(LONG_PROMPT);
+        expect(body.error).toContain("nothing was created");
+        expect(fake.created).toHaveLength(0);
+        expect(fake.removed).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("no ctx.permission.assert: denied with the FULL prompt, nothing created", async () => {
+        writeGlobalSettings({ handoff: ASK_SAME });
+        const fake = await setup();
+        delete fake.ctx.permission.assert;
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: LONG_PROMPT });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain(LONG_PROMPT);
+        expect(fake.created).toHaveLength(0);
+      });
+
+      it("an explicit human reject is rethrown UNTOUCHED and nothing is created", async () => {
+        writeGlobalSettings({ handoff: ASK_SAME });
+        const rejection = new Error("rejected by the human");
+        const fake = await setup({
+          assert: () => {
+            throw rejection;
+          },
+        });
+
+        await expect(call(fake, "session_handoff", { title: "t", prompt: "p" })).rejects.toBe(rejection);
+        expect(fake.created).toHaveLength(0);
+        expect(fake.prompts).toHaveLength(0);
+      });
+    });
+
+    describe("at most one prompt per attempt", () => {
+      it("same project, sender ask AND another agent: ONE prompt, then the handoff proceeds", async () => {
+        writeGlobalSettings({ handoff: { send: { sameProject: "ask" } } });
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", agent: "plan" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(1);
+      });
+
+      it("cross project (unbound target), sender ask AND another agent: ONE merged prompt after create", async () => {
+        trustedCrossProject();
+        const outside = join(root, "elsewhere");
+        mkdirSync(outside, { recursive: true });
+        initGitRepo(outside);
+        const fake = await setup({
+          projectForDirectory: (directory) => (resolve(directory) === resolve(outside) ? "prj_elsewhere" : "prj_current"),
+        });
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", agent: "plan", directory: outside });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(1);
+      });
+
+      it("a pre-create answer that Stage 2 does not confirm is NOT followed by a second prompt: denied, session removed", async () => {
+        // Stage 1 knows the default target as the caller's own project (allow) and asks once for the other agent;
+        // the host then reports another project. The earlier answer does not cover that: no second prompt.
+        trustedCrossProject();
+        const fake = await setup(elsewhere());
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", agent: "plan" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("does not cover");
+        expect(body.error).toContain("a second prompt is not allowed");
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("same project, same agent, all allow: zero prompts", async () => {
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(0);
+      });
+    });
+
+    describe("client --auto simulation (assert resolves at once: ask -> allow)", () => {
+      it("a SENDER ask (same project) proceeds after the auto-approved prompt", async () => {
+        writeGlobalSettings({ handoff: { send: { sameProject: "ask" } } });
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(1);
+        expect(fake.prompts[0].sessionID).toBe(body.sessionId);
+      });
+
+      it("a SENDER ask (cross project, receiver allowList allow) proceeds after the auto-approved prompt", async () => {
+        trustedCrossProject();
+        const fake = await setup({ ...elsewhere(), assert: async () => {} });
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(1);
+      });
+
+      it("a RECEIVER deny (Stage 2, default receive.otherProjects) still throws and assert is NEVER called", async () => {
+        untrustedCrossProject();
+        const fake = await setup({ ...elsewhere(), assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("the handoff policy denies it");
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("an explicit global receive.otherProjects deny (sender not on the allowList) also denies, assert never called", async () => {
+        untrustedCrossProject({ otherProjects: "deny", allowList: ["prj_somebody_else"] });
+        const fake = await setup({ ...elsewhere(), assert: async () => {} });
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(false);
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.removed).toHaveLength(1);
+      });
+
+      it("a RECEIVER deny at Stage 1 (known binding): nothing is created and assert is never called", async () => {
+        untrustedCrossProject();
+        const outside = join(root, "elsewhere");
+        mkdirSync(outside, { recursive: true });
+        initGitRepo(outside);
+        recordBinding(outside, "prj_elsewhere");
+        const fake = await setup({ assert: async () => {} });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: outside });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("the handoff policy denies it");
+        expect(body.error).toContain("nothing was created");
+        expect(fake.created).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(0);
+      });
+
+      it("a project receive.otherProjects pin beats a global allowList hit: denied, assert never called", async () => {
+        trustedCrossProject();
+        const outside = join(root, "elsewhere");
+        mkdirSync(join(outside, ".opencode"), { recursive: true });
+        initGitRepo(outside);
+        writeFileSync(
+          join(outside, ".opencode", "opencode.jsonc"),
+          opencodeConfig({ handoff: { receive: { otherProjects: "ask" } } }),
+          "utf8"
+        );
+        const fake = await setup({
+          projectForDirectory: (directory) => (resolve(directory) === resolve(outside) ? "prj_elsewhere" : "prj_current"),
+          assert: async () => {},
+        });
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: outside });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("the handoff policy denies it");
+        expect(fake.asserts).toHaveLength(0);
+        expect(fake.removed).toHaveLength(1);
+      });
+
+      it("control: without the pin the allowList hit lets the same cross-project handoff through", async () => {
+        trustedCrossProject();
+        const outside = join(root, "elsewhere");
+        mkdirSync(outside, { recursive: true });
+        initGitRepo(outside);
+        const fake = await setup({
+          projectForDirectory: (directory) => (resolve(directory) === resolve(outside) ? "prj_elsewhere" : "prj_current"),
+          assert: async () => {},
+        });
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: outside });
+
+        expect(ok).toBe(true);
+        expect(fake.asserts).toHaveLength(1);
+      });
+    });
+
+    describe("Stage 1 / Stage 2 deny effects on ctx.session", () => {
+      it("Stage 1 deny: ctx.session.create is not called", async () => {
+        untrustedCrossProject();
+        const outside = join(root, "elsewhere");
+        mkdirSync(outside, { recursive: true });
+        initGitRepo(outside);
+        recordBinding(outside, "prj_elsewhere");
+        const fake = await setup();
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: outside });
+
+        expect(ok).toBe(false);
+        expect(fake.created).toHaveLength(0);
+        expect(fake.removed).toHaveLength(0);
+      });
+
+      it("Stage 2 deny: the created session is removed via ctx.session.remove", async () => {
+        untrustedCrossProject();
+        const fake = await setup(elsewhere());
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(false);
+        expect(fake.created).toHaveLength(1);
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.removed[0].startsWith("ses_new_")).toBe(true);
+        expect(fake.prompts).toHaveLength(0);
+      });
+
+      it("Stage 1 allow cannot loosen a Stage 2 deny (host reports another project than the binding)", async () => {
+        // Default target = the caller's own repo: bound to prj_current (allow at Stage 1); the host says prj_elsewhere.
+        untrustedCrossProject();
+        const fake = await setup(elsewhere());
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(false);
+        expect(fake.removed).toHaveLength(1);
+      });
+    });
+
+    describe("explicit directory is gated before any create", () => {
+      it.each([
+        ["UNC path", "\\\\host\\share\\x"],
+        ["NT object-namespace path", "\\??\\C:\\x"],
+        ["double-slash path", "//host/share/x"],
+        ["extended-length device path", "\\\\?\\C:\\x"],
+      ])("rejects a %s", async (_label, directory) => {
+        writeGlobalSettings({ crossProject: CROSS });
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory });
+
+        expect(ok).toBe(false);
+        expect(body.error).toMatch(/safe local absolute path|expected an absolute path/);
+        expect(fake.created).toHaveLength(0);
+        expect(fake.asserts).toHaveLength(0);
+      });
+
+      it("rejects an in-project directory whose .git is a hostile gitfile, before git or create", async () => {
+        const hostile = join(project, "hostile");
+        mkdirSync(hostile, { recursive: true });
+        writeFileSync(join(hostile, ".git"), "gitdir: \\\\host\\share\\x\n", "utf8");
+        const fake = await setup();
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", directory: hostile });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("no safe project root could be resolved");
+        expect(fake.created).toHaveLength(0);
+      });
+    });
+
+    describe("askTimeoutMs wrapper", () => {
+      it("defaults to 300000 ms", () => {
+        expect(loadSettings(project).handoff.askTimeoutMs).toBe(300000);
+      });
+
+      it("denies on a simulated hang within the configured bound", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        const fake = await setup({ ...elsewhere(), assert: () => new Promise<void>(() => {}) });
+        const started = Date.now();
+
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain("handoff.askTimeoutMs (50 ms)");
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(fake.removed).toHaveLength(1);
+      });
+
+      it("a project file cannot raise the bound (a hanging ask still times out at the global value)", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        writeProjectSettings({ handoff: { askTimeoutMs: 600000 } });
+        const fake = await setup({ ...elsewhere(), assert: () => new Promise<void>(() => {}) });
+
+        const { body } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+        expect(body.error).toContain("handoff.askTimeoutMs (50 ms)");
+      });
+
+      it("a late APPROVAL after the timeout is ignored: no prompt sent, session stays removed", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        let approve!: () => void;
+        const fake = await setup({
+          ...elsewhere(),
+          assert: () => new Promise<void>((resolveAsk) => (approve = resolveAsk)),
+        });
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+        expect(ok).toBe(false);
+
+        approve();
+        await new Promise((r) => setTimeout(r, 40));
+
+        expect(fake.prompts).toHaveLength(0);
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.created).toHaveLength(1);
+      });
+
+      it("a late REJECTION after the timeout surfaces nothing (no unhandled rejection, no second removal)", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        let rejectAsk!: (reason: unknown) => void;
+        const fake = await setup({
+          ...elsewhere(),
+          assert: () => new Promise<void>((_resolve, reject) => (rejectAsk = reject)),
+        });
+
+        const { ok } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+        expect(ok).toBe(false);
+
+        rejectAsk(new Error("late human reject"));
+        await new Promise((r) => setTimeout(r, 40));
+
+        expect(fake.removed).toHaveLength(1);
+        expect(fake.prompts).toHaveLength(0);
+      });
+    });
+
+    describe("audit line (ADR-0008 store) respects logLevel", () => {
+      /** An allowed same-project handoff; returns the prompt that was sent. */
+      async function runAllowed(): Promise<string> {
+        const fake = await setup();
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
+        expect(ok).toBe(true);
+        return body.sentPrompt as string;
+      }
+
+      it("debug (GLOBAL file): the line includes the full prompt", async () => {
+        writeGlobalSettings({ logLevel: "debug" });
+        const sent = await runAllowed();
+
+        const lines = await auditLines();
+
+        expect(lines.length).toBeGreaterThan(0);
+        for (const line of lines) {
+          expect(line.kind).toBe("handoff");
+          expect(line.sessionID).toBe("ses_caller");
+          expect(typeof line.ts).toBe("number");
+          expect(line.prompt).toBe(sent);
+          expect(line.promptDigest).toBe(sha256(sent));
+          expect(line.senderProjectID).toBe("prj_current");
+        }
+      });
+
+      it.each(["info", "warn", "error"] as const)("%s (GLOBAL file): digest + ts + ids, NO prompt anywhere in the store", async (level) => {
+        writeGlobalSettings({ logLevel: level });
+        const sent = await runAllowed();
+
+        const lines = await auditLines();
+
+        expect(lines.length).toBeGreaterThan(0);
+        for (const line of lines) {
+          expect(line.kind).toBe("handoff");
+          expect(line.sessionID).toBe("ses_caller");
+          expect(typeof line.ts).toBe("number");
+          expect(line.promptDigest).toBe(sha256(sent));
+          expect(line.senderProjectID).toBe("prj_current");
+          expect(line.receiverProjectID).toBe("prj_current");
+          expect("prompt" in line).toBe(false);
+        }
+        expect(readFileSync(handoffAuditFile(), "utf8")).not.toContain(SECRET_PROMPT);
+      });
+
+      it("no logLevel configured (default info): no prompt in the store", async () => {
+        const sent = await runAllowed();
+
+        const lines = await auditLines();
+
+        expect(lines.every((line) => line.promptDigest === sha256(sent) && !("prompt" in line))).toBe(true);
+        expect(readFileSync(handoffAuditFile(), "utf8")).not.toContain(SECRET_PROMPT);
+      });
+
+      it("a PROJECT logLevel debug with a GLOBAL info is ignored: no prompt in the store", async () => {
+        writeGlobalSettings({ logLevel: "info" });
+        writeProjectSettings({ logLevel: "debug" });
+        await runAllowed();
+
+        await auditLines();
+
+        expect(readFileSync(handoffAuditFile(), "utf8")).not.toContain(SECRET_PROMPT);
+      });
+
+      it("a PROJECT logLevel debug with no global level (default info) is ignored too", async () => {
+        writeProjectSettings({ logLevel: "debug" });
+        await runAllowed();
+
+        await auditLines();
+
+        expect(readFileSync(handoffAuditFile(), "utf8")).not.toContain(SECRET_PROMPT);
+      });
+
+      it("a PROJECT logLevel may only lower: global debug + project warn keeps the prompt out", async () => {
+        writeGlobalSettings({ logLevel: "debug" });
+        writeProjectSettings({ logLevel: "warn" });
+        await runAllowed();
+
+        await auditLines();
+
+        expect(readFileSync(handoffAuditFile(), "utf8")).not.toContain(SECRET_PROMPT);
+      });
+
+      it("the Stage 2 deny line is labelled handoff / deny; prompt only at debug", async () => {
+        untrustedCrossProject();
+        const fake = await setup({ ...elsewhere(), assert: async () => {} });
+        await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
+
+        const lines = await auditLines();
+        const deny = lines.find((line) => line.stage === 2 && line.effect === "deny");
+
+        expect(deny).toBeDefined();
+        expect(deny?.kind).toBe("handoff");
+        expect(deny?.receiverProjectID).toBe("prj_elsewhere");
+        expect(deny?.promptDigest).toMatch(/^[0-9a-f]{64}$/);
+        expect("prompt" in (deny ?? {})).toBe(false);
+      });
+
+      it("the Stage 2 deny line includes the prompt at debug, digest consistent", async () => {
+        writeGlobalSettings({ crossProject: CROSS, logLevel: "debug", handoff: { receive: {} } });
+        const fake = await setup({ ...elsewhere(), assert: async () => {} });
+        await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
+
+        const deny = (await auditLines()).find((line) => line.stage === 2 && line.effect === "deny");
+
+        expect(deny?.prompt).toContain(SECRET_PROMPT);
+        expect(deny?.prompt?.startsWith("[from session ses_caller] ")).toBe(true);
+        expect(deny?.promptDigest).toBe(sha256(deny?.prompt ?? ""));
+      });
+
+      it("the ask outcome of a timeout is recorded (outcome + reason, no prompt) and the digest matches the unsent text", async () => {
+        trustedCrossProject({ askTimeoutMs: 50 });
+        const fake = await setup({ ...elsewhere(), assert: () => new Promise<void>(() => {}) });
+        const { body } = await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
+
+        const line = (await auditLines()).find((entry) => entry.outcome === "timeout");
+
+        expect(line).toBeDefined();
+        expect(line?.reason).toContain("askTimeoutMs");
+        expect(line?.promptDigest).toBe(sha256(promptOf(body.error)));
+        expect("prompt" in (line ?? {})).toBe(false);
+      });
+    });
+
+    describe("no logged entry above debug leaks the prompt on the deny paths", () => {
+      it("warn level: Stage 2 deny and timeout leave the prompt out of the plugin log", async () => {
+        writeGlobalSettings({ crossProject: CROSS, logLevel: "warn", handoff: { receive: { allowList: [] }, askTimeoutMs: 50 } });
+        const denied = await setup({ ...elsewhere(), assert: async () => {} });
+        const denyResult = await call(denied, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
+        expect(denyResult.ok).toBe(false);
+
+        resetSettingsCache();
+        writeGlobalSettings({
+          crossProject: CROSS,
+          logLevel: "warn",
+          handoff: { receive: { allowList: ["prj_current"] }, askTimeoutMs: 50 },
+        });
+        const timedOut = await setup({ ...elsewhere(), assert: () => new Promise<void>(() => {}) });
+        const timeoutResult = await call(timedOut, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
+        expect(timeoutResult.ok).toBe(false);
+        // The tool RESULT carries the full prompt (by design); the LOG must not.
+        expect(timeoutResult.body.error).toContain(SECRET_PROMPT);
+
+        const log = pluginLog();
+        expect(log).toContain("permission prompt not answered");
+        expect(log).not.toContain(SECRET_PROMPT);
+      });
+
+      it("debug level: the plugin log still never holds the prompt text (arguments are redacted)", async () => {
+        writeGlobalSettings({ crossProject: CROSS, logLevel: "debug" });
+        const fake = await setup({ ...elsewhere(), assert: async () => {} });
+        await call(fake, "session_handoff", { title: "t", prompt: SECRET_PROMPT });
+
+        expect(pluginLog()).not.toContain(SECRET_PROMPT);
+      });
+    });
   });
 });

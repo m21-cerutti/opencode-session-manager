@@ -14,9 +14,32 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { branchExists, getMainWorktreeBranch, getMainWorktreePath, isGitRepo } from "../../src/runtime/git";
+// Pass-through spy on `execFileSync`: records argv and options of every call
+// (the hardened-invocation tests below inspect them), still runs real git.
+const execSpy = vi.hoisted(() => ({
+  calls: [] as Array<{ file: unknown; args: string[]; options: Record<string, unknown> }>,
+}));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    execFileSync: ((file: unknown, args: string[], options: Record<string, unknown>) => {
+      execSpy.calls.push({ file, args, options });
+      return (actual.execFileSync as (...a: unknown[]) => unknown)(file, args, options);
+    }) as typeof actual.execFileSync,
+  };
+});
+
+import {
+  branchExists,
+  getMainWorktreeBranch,
+  getMainWorktreePath,
+  getMainWorktreePathHardened,
+  isGitRepo,
+} from "../../src/runtime/git";
 
 /** `true` when a `git` binary is callable. */
 function hasGit(): boolean {
@@ -205,6 +228,98 @@ describe.skipIf(!GIT_AVAILABLE)("runtime/git (real temp repositories)", () => {
 
     it("returns null outside a repository, and never throws", () => {
       expect(getMainWorktreePath(missingDirectory)).toBeNull();
+    });
+  });
+
+  describe("getMainWorktreePathHardened (Epic K root rule)", () => {
+    const sameDirectory = (a: string | null, b: string) =>
+      a !== null && realpathSync.native(resolve(a)).toLowerCase() === realpathSync.native(b).toLowerCase();
+
+    it("resolves the repo root, a nested directory and a linked worktree to the MAIN worktree", () => {
+      const nested = join(repo, "src", "deep");
+      mkdirSync(nested, { recursive: true });
+      const linkedNested = join(linkedWorktree, "sub");
+      mkdirSync(linkedNested, { recursive: true });
+
+      for (const directory of [repo, nested, linkedWorktree, linkedNested]) {
+        expect(sameDirectory(getMainWorktreePathHardened(directory), repo), directory).toBe(true);
+      }
+    });
+
+    it("agrees with the plain getMainWorktreePath", () => {
+      expect(getMainWorktreePathHardened(repo)).toBe(getMainWorktreePath(repo));
+      expect(getMainWorktreePathHardened(linkedWorktree)).toBe(getMainWorktreePath(linkedWorktree));
+    });
+
+    it("returns null outside a repository and for a missing directory, and never throws", () => {
+      expect(getMainWorktreePathHardened(missingDirectory)).toBeNull();
+      if (!tempIsInsideRepo) {
+        expect(getMainWorktreePathHardened(plainDirectory)).toBeNull();
+      }
+    });
+
+    it("runs git with the hardening flags, an argv array and no shell", () => {
+      execSpy.calls.length = 0;
+      getMainWorktreePathHardened(repo);
+
+      const call = execSpy.calls.at(-1);
+      expect(call).toBeDefined();
+      expect(call?.file).toBe("git");
+      const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
+      expect(call?.args).toEqual([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        `core.hooksPath=${nullDevice}`,
+        "-C",
+        repo,
+        "worktree",
+        "list",
+        "--porcelain",
+      ]);
+      expect(call?.options.shell).toBeUndefined();
+      expect(call?.options.windowsHide).toBe(true);
+      expect(call?.options.timeout).toBeGreaterThan(0);
+    });
+
+    it("sets GIT_OPTIONAL_LOCKS=0 and GIT_TERMINAL_PROMPT=0 and drops inherited repository env vars", () => {
+      const backup: Record<string, string | undefined> = {};
+      const inherited = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"];
+      for (const name of [...inherited, "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT"]) backup[name] = process.env[name];
+      try {
+        // Hostile inherited values: if they leaked into git, discovery would not start at `repo`.
+        process.env.GIT_DIR = join(root, "elsewhere", ".git");
+        process.env.GIT_WORK_TREE = join(root, "elsewhere");
+        process.env.GIT_COMMON_DIR = join(root, "elsewhere", ".git");
+        process.env.GIT_INDEX_FILE = join(root, "elsewhere", "index");
+        process.env.GIT_OPTIONAL_LOCKS = "1";
+        process.env.GIT_TERMINAL_PROMPT = "1";
+        execSpy.calls.length = 0;
+
+        const result = getMainWorktreePathHardened(repo);
+
+        expect(sameDirectory(result, repo)).toBe(true);
+        const env = execSpy.calls.at(-1)?.options.env as NodeJS.ProcessEnv;
+        for (const name of inherited) expect(env[name], name).toBeUndefined();
+        expect(env.GIT_OPTIONAL_LOCKS).toBe("0");
+        expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+        // The caller's own environment is not modified.
+        expect(process.env.GIT_DIR).toBe(join(root, "elsewhere", ".git"));
+      } finally {
+        for (const [name, value] of Object.entries(backup)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+    });
+
+    it("does not set GIT_CEILING_DIRECTORIES (normal discovery climbs to the repository root)", () => {
+      execSpy.calls.length = 0;
+      getMainWorktreePathHardened(join(repo, "src", "deep"));
+
+      const env = execSpy.calls.at(-1)?.options.env as NodeJS.ProcessEnv;
+      // Only whatever the caller already had is forwarded: the helper adds no ceiling of its own.
+      expect(env.GIT_CEILING_DIRECTORIES).toBe(process.env.GIT_CEILING_DIRECTORIES);
     });
   });
 });

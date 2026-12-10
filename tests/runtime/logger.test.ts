@@ -181,15 +181,25 @@ describe("logger", () => {
       writeProjectConfig(
         dir,
         pluginConfig(`{
-          "logLevel": "debug",
+          "logLevel": "warn",
           "logFile": true
         }`)
       );
 
-      expect(readLoggerConfig(dir)).toEqual({ logLevel: "debug", logFile: true });
+      expect(readLoggerConfig(dir)).toEqual({ logLevel: "warn", logFile: true });
 
       configureLogger({ directory: dir });
-      expect(getLogLevel()).toBe("debug");
+      expect(getLogLevel()).toBe("warn");
+    });
+
+    it("ignores a project logLevel more verbose than the baseline (tighten-only)", () => {
+      const dir = makeTempDir();
+      writeProjectConfig(dir, pluginConfig(`{ "logLevel": "debug", "logFile": true }`));
+
+      // No global level: baseline is the default "info", so debug is ignored.
+      expect(readLoggerConfig(dir)).toEqual({ logFile: true });
+      configureLogger({ directory: dir });
+      expect(getLogLevel()).toBe("info");
     });
 
     it("reads logLevel and logFile from the GLOBAL opencode.jsonc too", () => {

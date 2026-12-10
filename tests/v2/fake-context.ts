@@ -9,7 +9,20 @@
  * without a live OpenCode service.
  */
 
+import { execFileSync } from "node:child_process";
+
 import plugin from "../../src/plugin/index";
+
+/**
+ * `git init` in `directory`. The receiver-side handoff policy classifies
+ * "same project" by the host projectID AND the git-resolved project root
+ * (handoff-policy.ts root rule): a directory outside any git repository has
+ * no root and counts as another project (fail-closed deny). Fixtures that
+ * expect a same-project handoff/notify therefore need a real repository.
+ */
+export function initGitRepo(directory: string): void {
+  execFileSync("git", ["init", "--quiet"], { cwd: directory, stdio: "ignore", timeout: 10_000, windowsHide: true });
+}
 
 /**
  * An `opencode.jsonc` body carrying `options` as this plugin's

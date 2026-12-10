@@ -33,6 +33,59 @@ function runGit(directory: string, args: string[]): string | null {
 }
 
 /**
+ * Hardened variant of `runGit` for a directory the AGENT chose (the
+ * handoff-policy root rule): argv array, no shell, plus
+ * - `-c core.fsmonitor=false` and `-c core.hooksPath=<null device>` so the
+ *   target repo's config cannot run a daemon or a hook;
+ * - NO `GIT_CEILING_DIRECTORIES` is set: normal repository discovery climbs
+ *   from a nested subdirectory up to its repository root, so a repo
+ *   subdirectory, the repo root and a linked worktree all resolve to the
+ *   same MAIN worktree (a ceiling at the directory's parent would make any
+ *   subdirectory unresolvable and deny same-project handoffs by default);
+ * - `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`: no index writes, no
+ *   credential prompt;
+ * - inherited `GIT_DIR` / `GIT_WORK_TREE` / `GIT_COMMON_DIR` /
+ *   `GIT_INDEX_FILE` dropped, so discovery starts from `directory` itself.
+ * Other helpers keep the plain invocation (their callers' behaviour is
+ * unchanged).
+ */
+function runGitHardened(directory: string, args: string[]): string | null {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_COMMON_DIR;
+  delete env.GIT_INDEX_FILE;
+  env.GIT_OPTIONAL_LOCKS = "0";
+  env.GIT_TERMINAL_PROMPT = "0";
+  const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
+  try {
+    return execFileSync(
+      "git",
+      ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${nullDevice}`, "-C", directory, ...args],
+      {
+        timeout: GIT_TIMEOUT_MS,
+        encoding: "utf8",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+        env,
+      }
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** First `worktree <path>` line of a `git worktree list --porcelain` listing. */
+function parseMainWorktree(listing: string): string | null {
+  const firstWorktreeLine = listing.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+  if (!firstWorktreeLine) {
+    return null;
+  }
+  const mainWorktreePath = firstWorktreeLine.slice("worktree ".length).trim();
+  return mainWorktreePath.length > 0 ? mainWorktreePath : null;
+}
+
+/**
  * `true` when `directory` is inside a git work tree. `false` covers both
  * "not a git repo" and "git is not installed" — the two degraded cases the
  * caller treats identically.
@@ -74,16 +127,18 @@ export function branchExists(directory: string, branch: string): boolean {
  */
 export function getMainWorktreePath(directory: string): string | null {
   const listing = runGit(directory, ["worktree", "list", "--porcelain"]);
-  if (listing === null) {
-    return null;
-  }
+  return listing === null ? null : parseMainWorktree(listing);
+}
 
-  const firstWorktreeLine = listing.split(/\r?\n/).find((line) => line.startsWith("worktree "));
-  if (!firstWorktreeLine) {
-    return null;
-  }
-  const mainWorktreePath = firstWorktreeLine.slice("worktree ".length).trim();
-  return mainWorktreePath.length > 0 ? mainWorktreePath : null;
+/**
+ * `getMainWorktreePath` over the hardened invocation (`runGitHardened`):
+ * the ONLY git call handoff-policy.ts makes, on an agent-chosen directory.
+ * The caller gates `directory` lexically before calling this and gates the
+ * returned path again before touching it (see `resolveProjectRoot`).
+ */
+export function getMainWorktreePathHardened(directory: string): string | null {
+  const listing = runGitHardened(directory, ["worktree", "list", "--porcelain"]);
+  return listing === null ? null : parseMainWorktree(listing);
 }
 
 /**

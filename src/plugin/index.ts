@@ -46,6 +46,15 @@ import { Plugin } from "@opencode/plugin";
 
 import { branchExists, getMainWorktreeBranch, getMainWorktreePath, isGitRepo } from "../runtime/git";
 import {
+  promptDigest,
+  recordBinding,
+  resolveProjectRoot,
+  resolveStage1ByDirectory,
+  resolveStage2ByProjectId,
+  type PolicyDecision,
+  type PolicySender,
+} from "../runtime/handoff-policy";
+import {
   configureLogger,
   createFileSink,
   defaultLogFilePath,
@@ -54,6 +63,7 @@ import {
   logInfo,
   logWarn,
   readLoggerConfig,
+  shouldLog,
   truncate,
 } from "../runtime/logger";
 import { analyzeSession, formatMetrics } from "../runtime/metrics";
@@ -67,16 +77,20 @@ import {
   startPermissionRecorder,
   type PermissionRecorder,
   type RecorderContext,
+  type StoreLine,
 } from "../runtime/permissions";
 import { checkProjectAccess, sessionNotAccessibleMessage, type CallerScope } from "../runtime/scope";
 import {
   assertNoLinksBelow,
   isCrossProjectAllowed,
   isProjectSubdirectoryTrusted,
+  isSafeLocalAbsolutePath,
   isWithinDirectory,
   isWithinProjectSubdirectory,
   loadSettings,
+  pathLinksAreLocal,
   resolveExportDirectory,
+  type SessionManagerSettings,
 } from "../runtime/settings";
 import {
   ENTRY_KINDS,
@@ -134,6 +148,20 @@ class PermissionRejected extends Error {
   constructor(readonly original: unknown) {
     super(errorMessage(original));
   }
+}
+
+/** The refusal text of a composed `deny` (receiver-side handoff policy, Epic K). */
+function policyDenyMessage(
+  toolName: string,
+  senderProjectID: string,
+  decision: { senderEffect: string; receiverEffect: string; sameProject: boolean; targetProjectID: string }
+): string {
+  return (
+    `Refusing ${toolName}: the handoff policy denies it (${decision.sameProject ? "same project" : "another project"} ` +
+    `${senderProjectID} -> ${decision.targetProjectID}: sender cell ${decision.senderEffect}, receiver cell ` +
+    `${decision.receiverEffect}). Only handoff.send / handoff.receive (and receive.allowList) in the global ` +
+    "~/.config/opencode/opencode.jsonc plugins[].options can grant it"
+  );
 }
 
 function result(ok: boolean, payload: Record<string, unknown>): ToolResult {
@@ -450,6 +478,127 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
   /** JSONL store of the permission recorder (ADR 0008); read by `session_permissions`. */
   const permissionStore = createPermissionStore();
 
+  // ------------------------------------------------ receiver-side handoff policy (Epic K)
+
+  /**
+   * The sender side of the policy: host-resolved projectID, the root from
+   * the shared root rule on the HOST directory of the calling session, and
+   * the caller's settings. Also binds the caller's own host directory to its
+   * projectID (host-authoritative, so Stage 1 can decide for it).
+   */
+  function policySender(
+    caller: SessionInfo & { scope: CallerScope },
+    settings: SessionManagerSettings
+  ): PolicySender {
+    const hostDirectory = caller.location?.directory;
+    if (typeof hostDirectory === "string" && hostDirectory.length > 0) {
+      recordBinding(hostDirectory, caller.projectID);
+    }
+    return { projectID: caller.scope.projectID, root: resolveProjectRoot(caller.scope.directory), settings };
+  }
+
+  /**
+   * Append ONE audit line (kind `handoff` / `notify`) to the SENDER's
+   * ADR-0008 store file. The full prompt is stored only when the log
+   * threshold is `debug`; otherwise only its sha256. Fail-soft and
+   * non-blocking: never throws, never awaited.
+   */
+  function auditPolicy(
+    kind: "handoff" | "notify",
+    senderSessionID: string,
+    prompt: string,
+    fields: Omit<StoreLine, "ts" | "kind" | "sessionID" | "promptDigest" | "prompt">
+  ): void {
+    try {
+      const line: StoreLine = {
+        ts: Date.now(),
+        kind,
+        sessionID: senderSessionID,
+        ...fields,
+        ...(fields.reason !== undefined ? { reason: truncate(fields.reason) } : {}),
+        promptDigest: promptDigest(prompt),
+        ...(shouldLog("debug") ? { prompt } : {}),
+      };
+      void permissionStore.append(senderSessionID, line).catch((error: unknown) => {
+        logWarn(`${kind} audit: store append failed`, { sessionId: senderSessionID, error: errorMessage(error) });
+      });
+    } catch (error) {
+      logWarn(`${kind} audit: could not queue the audit line`, { sessionId: senderSessionID, error: errorMessage(error) });
+    }
+  }
+
+  /** Policy fields shared by the audit lines and the prompt metadata. */
+  function policyFields(decision: PolicyDecision): Record<string, unknown> {
+    return {
+      decision: decision.decision,
+      sameProject: decision.sameProject,
+      senderEffect: decision.senderEffect,
+      receiverEffect: decision.receiverEffect,
+      allowListHit: decision.allowListHit,
+      allowListBlockedByPin: decision.allowListBlockedByPin,
+      allowListIgnoredNoRoot: decision.allowListIgnoredNoRoot,
+      targetProjectID: decision.targetProjectID,
+    };
+  }
+
+  type AskResult =
+    | { outcome: "approved" }
+    | { outcome: "rejected"; error: PermissionRejected }
+    | { outcome: "timeout" | "unavailable" | "error"; reason: string };
+
+  /**
+   * Run one permission prompt under an application-level timeout
+   * (`handoff.askTimeoutMs`). `ctx.permission.assert` has no cancel handle
+   * and no host timeout: after the timer fires the host prompt stays open
+   * (it cannot be cancelled) and a late approval is IGNORED (the result is
+   * already "timeout"). A host rejection (`PermissionRejected`) is reported
+   * as "rejected" and must be rethrown untouched; the 2.0.32 plugin API gives
+   * no way to tell a human reject from a host "no UI" failure, so every
+   * error out of `ctx.permission.assert` counts as a rejection (UNVERIFIED
+   * live). A missing `ctx.permission.assert` is "unavailable"; any other
+   * failure is "error". Neither ever auto-allows.
+   *
+   * Known limitation: a client-side `--auto` turns an `ask` into allow, so a
+   * receiver `ask` is not a hard gate under `--auto`; a receiver `deny` is
+   * (it is thrown before this runs).
+   */
+  async function boundedAsk(timeoutMs: number, ask: () => Promise<void>): Promise<AskResult> {
+    if (typeof (ctx.permission as { assert?: unknown } | undefined)?.assert !== "function") {
+      return { outcome: "unavailable", reason: "no permission prompt is available (ctx.permission.assert is missing)" };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const pending = ask();
+      // A late settle after the timeout must neither surface nor count.
+      pending.catch(() => undefined);
+      const timeout = new Promise<"timeout">((resolve) => {
+        // setTimeout fires at once above 2^31-1 ms: clamp a huge configured value.
+        timer = setTimeout(() => resolve("timeout"), Math.min(timeoutMs, 2_147_483_647));
+      });
+      const winner = await Promise.race([pending.then(() => "approved" as const), timeout]);
+      return winner === "timeout"
+        ? { outcome: "timeout", reason: `no answer within handoff.askTimeoutMs (${timeoutMs} ms)` }
+        : { outcome: "approved" };
+    } catch (error) {
+      if (error instanceof PermissionRejected) return { outcome: "rejected", error };
+      return { outcome: "error", reason: errorMessage(error) };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The DENY error for a timed-out, unavailable or failed prompt: it carries
+   * the FULL, untruncated prompt text so the sender can read exactly what
+   * was asked. Never log this message above `debug` (log the digest).
+   */
+  function askDeniedError(toolName: string, reason: string, fullPrompt: string, suffix = ""): Error {
+    return new Error(
+      `Refusing ${toolName}: the permission prompt was not answered (${reason}); denied, never auto-allowed${suffix}. ` +
+        `Full prompt that was NOT sent:\n${fullPrompt}`
+    );
+  }
+
   const tools: ToolDefinition[] = [
     {
       name: "session_get_current_id",
@@ -752,10 +901,23 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           const modelString = `${model.providerID}/${model.id}`;
 
           // Target directory: explicit, else the main worktree (Epic F2), else the caller's directory.
+          // An explicit (agent-supplied) directory is gated lexically
+          // (`isSafeLocalAbsolutePath`: no UNC, device or relative path) and
+          // by the link scan (`pathLinksAreLocal`: lstat/readlink only)
+          // BEFORE any other filesystem or git call touches it; its project
+          // root (`resolveProjectRoot`) is required before git or the host
+          // sees it (below, after the reach gate). Fail closed: throw, no
+          // session created.
           let targetDirectory: string;
           if (explicitDirectory !== undefined) {
             if (!isAbsolute(explicitDirectory)) {
               throw new Error(`Invalid directory "${explicitDirectory}": expected an absolute path`);
+            }
+            if (!isSafeLocalAbsolutePath(explicitDirectory) || !pathLinksAreLocal(resolve(explicitDirectory))) {
+              throw new Error(
+                `Refusing session_handoff: directory "${explicitDirectory}" is not a safe local absolute path ` +
+                  "(UNC, device and NT-namespace paths, and links to them, are refused)"
+              );
             }
             targetDirectory = resolve(explicitDirectory);
           } else {
@@ -789,6 +951,16 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
             }
           }
 
+          // An explicit directory needs a host-resolvable project root (the
+          // shared root rule) before git or the host sees it: unresolvable
+          // = refused (the receiver policy would fail closed to deny anyway).
+          if (explicitDirectory !== undefined && resolveProjectRoot(targetDirectory) === null) {
+            throw new Error(
+              `Refusing session_handoff: no safe project root could be resolved for ${targetDirectory} ` +
+                "(not inside a git repository, git unavailable, or a non-local link/gitfile on the way)"
+            );
+          }
+
           // Agent validation against the target location, before create.
           let agentList;
           try {
@@ -814,18 +986,9 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           }
           const agentID = match.id;
 
-          // Same agent: no prompt (handoff runs unattended). Another agent can
-          // carry other permissions, so a cross-agent handoff asks first.
-          const callerAgent = toolCtx.agent ?? caller.agent;
-          if (agentID !== callerAgent) {
-            await assertPermission(toolCtx, "session_handoff", [agentID], {
-              from: callerAgent ?? null,
-              to: agentID,
-              directory: targetDirectory,
-            });
-          }
-
-          // Base branch (read-only git).
+          // Base branch (read-only git). Resolved before any prompt so the
+          // full prompt text is known to the policy, the audit and the
+          // deny error.
           let baseBranch: string | null;
           if (explicitBaseBranch !== undefined) {
             if (!isGitRepo(targetDirectory)) {
@@ -846,6 +1009,82 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
             prompt +
             (baseBranch !== null ? `\n\nBase branch: ${baseBranch}` : "") +
             `\n\n[session-manager:hop=${newHop}/${maxHops}]`;
+
+          // Receiver-side handoff policy (Epic K): decision = sender cell
+          // composed with receiver cell (deny > ask > allow). A deny is a HARD
+          // pre-condition thrown BEFORE any ctx.permission.assert, so a
+          // client-side `--auto` (ask -> allow) can never bypass it. At most
+          // ONE prompt per attempt: the cross-agent prompt (same agent stays
+          // unprompted, ADR 0006), the cross-project prompt (ADR 0004
+          // amendment) and a policy `ask` are merged into one.
+          const senderSettings = loadSettings(caller.scope.directory);
+          const sender = policySender(caller, senderSettings);
+          const askTimeoutMs = senderSettings.handoff.askTimeoutMs;
+          const callerAgent = toolCtx.agent ?? caller.agent;
+          const crossAgent = agentID !== callerAgent;
+          const digest = promptDigest(sentPrompt);
+          const senderProjectID = caller.scope.projectID;
+
+          // Stage 1 (pre-create): only a host-recorded binding decides; an
+          // unknown directory defers to Stage 2. Deny = nothing is created.
+          const stage1 = resolveStage1ByDirectory({ sender, targetDirectory });
+          if (stage1.decision === "deny") {
+            auditPolicy("handoff", caller.id, sentPrompt, {
+              stage: 1,
+              effect: "deny",
+              senderProjectID,
+              receiverProjectID: stage1.targetProjectID,
+            });
+            logInfo("session_handoff: denied by the handoff policy (stage 1)", { sessionId: caller.id, promptDigest: digest });
+            throw new Error(`${policyDenyMessage("session_handoff", senderProjectID, stage1)}; nothing was created`);
+          }
+
+          /** Prompt metadata shared by both prompt points. */
+          const promptMetadata = (decision: PolicyDecision, target: string): Record<string, unknown> => ({
+            from: callerAgent ?? null,
+            to: agentID,
+            directory: targetDirectory,
+            policy: policyFields(decision),
+            description:
+              `Hand off from session ${caller.id} (agent ${callerAgent ?? "unknown"}) of project ${senderProjectID} ` +
+              `to ${target} (agent ${agentID}) in project ${decision.targetProjectID}, directory ${targetDirectory}`,
+          });
+
+          // Pre-create prompt: only when Stage 1 already knows the target is
+          // the caller's own projectID AND a prompt is needed (another agent,
+          // or a policy ask). Otherwise the single prompt comes after create.
+          let preConsent: PolicyDecision | null = null;
+          if (stage1.decision !== "defer" && stage1.targetProjectID === senderProjectID && (crossAgent || stage1.decision === "ask")) {
+            const decided = stage1;
+            const ask = await boundedAsk(askTimeoutMs, () =>
+              assertPermission(
+                toolCtx,
+                "session_handoff",
+                crossAgent ? [agentID] : [`${senderProjectID} -> ${decided.targetProjectID}`],
+                promptMetadata(decided, "a new session")
+              )
+            );
+            auditPolicy("handoff", caller.id, sentPrompt, {
+              stage: 1,
+              effect: decided.decision,
+              outcome: ask.outcome,
+              senderProjectID,
+              receiverProjectID: decided.targetProjectID,
+              ...(ask.outcome === "timeout" || ask.outcome === "unavailable" || ask.outcome === "error"
+                ? { reason: ask.reason }
+                : {}),
+            });
+            if (ask.outcome === "rejected") throw ask.error;
+            if (ask.outcome !== "approved") {
+              logWarn("session_handoff: permission prompt not answered; denied", {
+                sessionId: caller.id,
+                outcome: ask.outcome,
+                promptDigest: digest,
+              });
+              throw askDeniedError("session_handoff", ask.reason, sentPrompt, "; nothing was created");
+            }
+            preConsent = decided;
+          }
 
           // A new TOP-LEVEL session: no parentID. With one, V2 ignores
           // `location` (report 22 section 4.3, V2 host.ts:544-550 read at
@@ -885,22 +1124,110 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
                   "Cross-project handoff refused") + removal
               );
             }
-            // Allowed by the global settings, but a prompt into another
-            // project still needs the user's OK (ADR 0004 amendment
-            // 2026-10-20). Same-project handoff stays unprompted (ADR 0006).
-            // Rejected: remove the new session, then rethrow untouched.
-            try {
-              await assertCrossProject(toolCtx, "session_handoff", caller.scope.projectID, created.projectID, sessionId, {
-                from: caller.id,
-                agent: agentID,
-                directory: targetDirectory,
-                description:
-                  `Hand off from session ${caller.id} of project ${caller.scope.projectID} to new session ` +
-                  `${sessionId} in project ${created.projectID}`,
+          }
+
+          // Stage 2 (post-create, AUTHORITATIVE): the real created.projectID
+          // and the host-reported directory (never the agent string; a
+          // missing one resolves to no root = fail-closed policy).
+          // Tighten-only versus Stage 1. Bindings come only from host values.
+          const createdDirectory = created.location?.directory ?? "";
+          if (createdDirectory !== "") {
+            recordBinding(createdDirectory, created.projectID);
+          }
+          const stage2 = resolveStage2ByProjectId({
+            sender,
+            targetProjectID: created.projectID,
+            targetDirectory: createdDirectory,
+            stage1,
+          });
+          auditPolicy("handoff", caller.id, sentPrompt, {
+            stage: 2,
+            effect: stage2.decision,
+            targetSessionID: sessionId,
+            senderProjectID,
+            receiverProjectID: created.projectID,
+            ...(stage2.bindingMismatch ? { reason: "stage 1 binding projectID differs from created.projectID" } : {}),
+          });
+          if (stage2.decision === "deny") {
+            const removal = await discard("handoff policy deny");
+            logInfo("session_handoff: denied by the handoff policy (stage 2)", {
+              sessionId: caller.id,
+              targetSessionId: sessionId,
+              promptDigest: digest,
+            });
+            throw new Error(policyDenyMessage("session_handoff", senderProjectID, stage2) + removal);
+          }
+
+          // The single prompt of this attempt. Another projectID (allowed by
+          // the global reach settings) still needs the user's OK (ADR 0004
+          // amendment 2026-10-20); another agent asks (ADR 0005/0006); a
+          // policy `ask` asks. Same-project, same-agent `allow` stays
+          // unprompted (ADR 0006).
+          const crossProjectID = created.projectID !== senderProjectID;
+          if (stage2.decision === "ask" || crossProjectID || crossAgent) {
+            if (preConsent !== null) {
+              // Already asked once before create: never ask a second time. The
+              // earlier answer only counts when Stage 2 confirms what was asked.
+              const covered = !stage2.bindingMismatch && !crossProjectID && stage2.decision === preConsent.decision;
+              if (!covered) {
+                auditPolicy("handoff", caller.id, sentPrompt, {
+                  stage: 2,
+                  effect: stage2.decision,
+                  outcome: "uncovered",
+                  targetSessionID: sessionId,
+                  senderProjectID,
+                  receiverProjectID: created.projectID,
+                  reason: "the pre-create permission does not cover the host-resolved target",
+                });
+                const removal = await discard("pre-create permission does not cover the target");
+                throw new Error(
+                  "Refusing session_handoff: the permission given before the session was created does not cover " +
+                    `the target the host resolved (project ${created.projectID}, policy ${stage2.decision}); ` +
+                    `a second prompt is not allowed, so the handoff is denied${removal}`
+                );
+              }
+            } else {
+              const ask = await boundedAsk(askTimeoutMs, () =>
+                crossProjectID
+                  ? assertCrossProject(toolCtx, "session_handoff", senderProjectID, created.projectID, sessionId, {
+                      ...promptMetadata(stage2, `new session ${sessionId}`),
+                      from: caller.id,
+                      agent: agentID,
+                      fromAgent: callerAgent ?? null,
+                    })
+                  : assertPermission(
+                      toolCtx,
+                      "session_handoff",
+                      crossAgent ? [agentID] : [`${senderProjectID} -> ${created.projectID}:${sessionId}`],
+                      promptMetadata(stage2, `new session ${sessionId}`)
+                    )
+              );
+              auditPolicy("handoff", caller.id, sentPrompt, {
+                stage: 2,
+                effect: stage2.decision,
+                outcome: ask.outcome,
+                targetSessionID: sessionId,
+                senderProjectID,
+                receiverProjectID: created.projectID,
+                ...(ask.outcome === "timeout" || ask.outcome === "unavailable" || ask.outcome === "error"
+                  ? { reason: ask.reason }
+                  : {}),
               });
-            } catch (error) {
-              await discard("cross-project permission rejected");
-              throw error;
+              if (ask.outcome === "rejected") {
+                // Rejected: remove the new session, then rethrow untouched.
+                await discard("permission rejected");
+                throw ask.error;
+              }
+              if (ask.outcome !== "approved") {
+                const removal = await discard(`permission prompt ${ask.outcome}`);
+                logWarn("session_handoff: permission prompt not answered; denied", {
+                  sessionId: caller.id,
+                  targetSessionId: sessionId,
+                  outcome: ask.outcome,
+                  promptDigest: digest,
+                });
+                throw askDeniedError("session_handoff", ask.reason, sentPrompt, removal);
+              }
             }
           }
 
@@ -1172,13 +1499,72 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
             throw new Error(`Session ${sessionId} belongs to project ${target.projectID}, not ${expectedProject}`);
           }
 
+          const sentText = `[from session ${caller.id}] ${text}`;
+          const digest = promptDigest(sentText);
+
+          // Receiver-side handoff policy (Epic K), one stage: the target
+          // exists, so its projectID and directory are host-authoritative
+          // (ctx.session.get). A composed deny is thrown BEFORE the mandatory
+          // assert below (a client `--auto` cannot bypass it); allow and ask
+          // both keep that assert unchanged (the human always sees a notify).
+          const senderSettings = loadSettings(caller.scope.directory);
+          const sender = policySender(caller, senderSettings);
+          const targetDirectory = target.location?.directory ?? "";
+          if (targetDirectory !== "") {
+            recordBinding(targetDirectory, target.projectID);
+          }
+          const decision = resolveStage2ByProjectId({ sender, targetProjectID: target.projectID, targetDirectory });
+          auditPolicy("notify", caller.id, sentText, {
+            effect: decision.decision,
+            targetSessionID: sessionId,
+            senderProjectID: caller.scope.projectID,
+            receiverProjectID: target.projectID,
+          });
+          if (decision.decision === "deny") {
+            logInfo("session_notify: denied by the handoff policy", {
+              sessionId: caller.id,
+              targetSessionId: sessionId,
+              promptDigest: digest,
+            });
+            throw new Error(policyDenyMessage("session_notify", caller.scope.projectID, decision));
+          }
+
           // The user sees who sends what before the prompt reaches the session.
-          await assertPermission(toolCtx, "session_notify", [sessionId], {
-            title: target.title ?? null,
-            projectID: target.projectID,
-            from: caller.id,
-            length: text.length,
-            preview: truncate(text, 500),
+          // Bounded by handoff.askTimeoutMs: a rejection is rethrown
+          // untouched; a timeout, a missing prompt or another error denies.
+          const ask = await boundedAsk(senderSettings.handoff.askTimeoutMs, () =>
+            assertPermission(toolCtx, "session_notify", [sessionId], {
+              title: target.title ?? null,
+              projectID: target.projectID,
+              from: caller.id,
+              length: text.length,
+              preview: truncate(text, 500),
+            })
+          );
+          if (ask.outcome !== "approved") {
+            auditPolicy("notify", caller.id, sentText, {
+              effect: decision.decision,
+              outcome: ask.outcome,
+              targetSessionID: sessionId,
+              senderProjectID: caller.scope.projectID,
+              receiverProjectID: target.projectID,
+              ...(ask.outcome === "rejected" ? {} : { reason: ask.reason }),
+            });
+            if (ask.outcome === "rejected") throw ask.error;
+            logWarn("session_notify: permission prompt not answered; denied", {
+              sessionId: caller.id,
+              targetSessionId: sessionId,
+              outcome: ask.outcome,
+              promptDigest: digest,
+            });
+            throw askDeniedError("session_notify", ask.reason, sentText, "; nothing was sent");
+          }
+          auditPolicy("notify", caller.id, sentText, {
+            effect: decision.decision,
+            outcome: "approved",
+            targetSessionID: sessionId,
+            senderProjectID: caller.scope.projectID,
+            receiverProjectID: target.projectID,
           });
 
           // `delivery` and `metadata` are fields of the installed client
@@ -1186,7 +1572,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           // instead of steering it (UNVERIFIED, ADR 0007 note 11).
           const inbox = await ctx.session.prompt({
             sessionID: sessionId,
-            text: `[from session ${caller.id}] ${text}`,
+            text: sentText,
             delivery: "queue",
             metadata: { [METADATA_KEY]: { from: caller.id, via: "session_notify" } },
           });
