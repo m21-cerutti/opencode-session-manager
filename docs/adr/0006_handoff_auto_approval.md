@@ -38,7 +38,7 @@ users in normal mode — gets a handoff session that silently blocks.
 
 The plugin currently returns only `{ tool: { ... } }` from its factory. It
 registers no hooks at all, which is also why the long-standing "auto-export on
-idle" ambition in [IDEA.md](../../IDEA.md) was never implemented.
+idle" ambition was never implemented.
 
 ## Decision
 

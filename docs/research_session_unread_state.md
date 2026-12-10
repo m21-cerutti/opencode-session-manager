@@ -151,7 +151,7 @@ dependency. Constraints:
 | Double-encoded JSON | value under `notification` is a JSON string, not an object |
 | Keyed by `directory` | maps to project scope; worktrees are distinct directories |
 
-Two candidate designs (see [IDEA.md](../IDEA.md)):
+Two candidate designs:
 
 **A. Desktop passthrough.** Read the file, join by session id, enrich
 `session_list` with `unread` / `unseenCount` / `hasError` /
