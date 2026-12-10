@@ -1,0 +1,10 @@
+{
+  "dreamer": {
+    "disable": false,
+    "tasks": {
+      "maintain-docs": {
+        "schedule": "0 3 * * *",
+      },
+    },
+  },
+}
