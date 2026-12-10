@@ -4,12 +4,12 @@
  *
  * Usage: <runtime> tests/load-plugin.mjs <path-to-module>
  *
- * Imports the given module and asserts it default-exports a plugin factory.
- * Used by tests/verify-desktop.ps1 to load the bundle under the OpenCode
- * Desktop Electron/Node runtime, but works under plain `node` and `bun` too.
+ * Imports the given module and asserts it default-exports a V2 plugin
+ * (`{ id, setup }`, from `Plugin.define`). Used by tests/desktop.test.ts and
+ * tests/verify-desktop.ps1; works under plain `node` and `bun`.
  *
  * Exit codes:
- *   0  module loaded and default export is a function
+ *   0  module loaded and default export is a V2 plugin object
  *   1  module loaded but default export is missing / wrong shape
  *   2  module failed to load (syntax, resolution, runtime error)
  */
@@ -34,8 +34,10 @@ try {
 
 const exported = Object.keys(mod).join(", ") || "(none)"
 
-if (typeof mod.default !== "function") {
-	console.error(`SHAPE_FAIL default export is ${typeof mod.default}, expected function. exports: ${exported}`)
+// V2 plugin shape (`Plugin.define`): `{ id: string, setup: function }`.
+const plugin = mod.default
+if (!plugin || typeof plugin !== "object" || typeof plugin.id !== "string" || typeof plugin.setup !== "function") {
+	console.error(`SHAPE_FAIL default export is not a V2 plugin { id, setup }. exports: ${exported}`)
 	process.exit(1)
 }
 

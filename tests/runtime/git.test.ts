@@ -10,13 +10,13 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { branchExists, getMainWorktreeBranch, isGitRepo } from "../../src/runtime/git";
+import { branchExists, getMainWorktreeBranch, getMainWorktreePath, isGitRepo } from "../../src/runtime/git";
 
 /** `true` when a `git` binary is callable. */
 function hasGit(): boolean {
@@ -190,6 +190,21 @@ describe.skipIf(!GIT_AVAILABLE)("runtime/git (real temp repositories)", () => {
       if (!tempIsInsideRepo) {
         expect(getMainWorktreeBranch(plainDirectory)).toBeNull();
       }
+    });
+  });
+
+  describe("getMainWorktreePath", () => {
+    it("returns the main worktree from the main worktree and from a linked one", () => {
+      const fromMain = getMainWorktreePath(repo);
+      const fromLinked = getMainWorktreePath(linkedWorktree);
+
+      expect(fromMain).not.toBeNull();
+      expect(resolve(fromMain as string).toLowerCase()).toBe(realpathSync.native(repo).toLowerCase());
+      expect(fromLinked).toBe(fromMain);
+    });
+
+    it("returns null outside a repository, and never throws", () => {
+      expect(getMainWorktreePath(missingDirectory)).toBeNull();
     });
   });
 });

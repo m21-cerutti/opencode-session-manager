@@ -1,19 +1,18 @@
 /**
- * Levelled logging for the plugin (N5/N6).
+ * Levelled logging for the plugin (N5/N6, V2 port).
  *
- * Sink decision is settled (TODO.md N-B, "do not re-litigate"):
+ * Sinks:
  *
- * - PRIMARY: `client.app.log(...)` from the plugin's SDK client. Entries land
- *   in OpenCode's own `~/.local/share/opencode/log/opencode.log` and honour
- *   `--log-level` / `--print-logs`. The plugin API itself provides no logger,
- *   and plugin `console.*` output is not captured by OpenCode at all.
- * - FALLBACK: `process.stderr`, used ONLY when no client has been supplied
- *   (module init before plugin input, and tests). Never stdout — stdout is the
- *   tool-result channel.
- * - OPTIONAL: an append-only file sink when `logFile` is configured.
+ * - PRIMARY: a `LogSink` set by the plugin at setup. The V2 plugin context has
+ *   no `client.app.log` equivalent, so the plugin installs `createFileSink`:
+ *   JSON lines in `~/.local/share/opencode/log/session-manager.log` (or the
+ *   project `logFile` path when it is a string).
+ * - FALLBACK: `process.stderr`, used ONLY when no sink has been supplied
+ *   (module init before plugin setup, and tests). Never stdout.
+ * - OPTIONAL: an append-only text file sink when `logFile` is configured and
+ *   differs from the primary sink's own file.
  *
- * Logging must never break a tool: the primary sink is fire-and-forget and all
- * sinks swallow their own errors.
+ * Logging must never break a tool: all sinks swallow their own errors.
  *
  * Never log transcript bodies, credentials or file contents. Every value is
  * truncated to MAX_VALUE_LENGTH characters.
@@ -21,7 +20,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { parse as parseJsonc } from "jsonc-parser";
 
@@ -29,6 +28,17 @@ export const SERVICE = "session-manager";
 export const MAX_VALUE_LENGTH = 200;
 
 export type LogLevel = "error" | "warn" | "info" | "debug";
+
+/** One log entry as handed to a `LogSink` (message and extras already truncated). */
+export interface LogEntry {
+  service: string;
+  level: LogLevel;
+  message: string;
+  extra?: Record<string, unknown>;
+}
+
+/** Primary sink. Must not throw; `log()` swallows it anyway. */
+export type LogSink = ((entry: LogEntry) => void) & { readonly filePath?: string };
 
 /** Lower number = more severe. A message is emitted when its rank <= threshold. */
 const LEVEL_RANK: Record<LogLevel, number> = {
@@ -42,25 +52,8 @@ const DEFAULT_LEVEL: LogLevel = "info";
 const CONFIG_FILENAME = "session-manager.jsonc";
 const ENV_LEVEL = "SESSION_MANAGER_LOG_LEVEL";
 
-/**
- * Minimal structural view of the SDK client — only what the logger uses.
- * Declared locally so the runtime never imports the SDK.
- */
-export interface LogClient {
-  app: {
-    log: (options: {
-      body: {
-        service: string;
-        level: LogLevel;
-        message: string;
-        extra?: Record<string, unknown>;
-      };
-    }) => Promise<unknown>;
-  };
-}
-
 export interface LoggerOptions {
-  client?: LogClient | null;
+  sink?: LogSink | null;
   level?: LogLevel;
   /** `true` enables the default path; a string sets an explicit path. */
   logFile?: string | boolean;
@@ -69,13 +62,13 @@ export interface LoggerOptions {
 }
 
 interface LoggerState {
-  client: LogClient | null;
+  sink: LogSink | null;
   level: LogLevel;
   logFile: string | null;
 }
 
 const state: LoggerState = {
-  client: null,
+  sink: null,
   level: DEFAULT_LEVEL,
   logFile: null,
 };
@@ -84,8 +77,24 @@ function isLogLevel(value: unknown): value is LogLevel {
   return typeof value === "string" && value in LEVEL_RANK;
 }
 
-function defaultLogFilePath(): string {
+export function defaultLogFilePath(): string {
   return join(homedir(), ".local", "share", "opencode", "log", `${SERVICE}.log`);
+}
+
+/**
+ * A primary sink appending one JSON object per line to `path`
+ * (`{time, service, level, message, extra?}`). Never throws.
+ */
+export function createFileSink(path: string): LogSink {
+  const sink = (entry: LogEntry): void => {
+    try {
+      mkdirSync(dirname(path), { recursive: true });
+      appendFileSync(path, `${JSON.stringify({ time: new Date().toISOString(), ...entry })}\n`, "utf8");
+    } catch {
+      // A broken log file must never break a tool.
+    }
+  };
+  return Object.assign(sink, { filePath: path });
 }
 
 /**
@@ -131,8 +140,8 @@ export function readLoggerConfig(directory: string): {
 export function configureLogger(options: LoggerOptions = {}): LoggerState {
   const fromFile = options.directory ? readLoggerConfig(options.directory) : {};
 
-  if (options.client !== undefined) {
-    state.client = options.client;
+  if (options.sink !== undefined) {
+    state.sink = options.sink;
   }
 
   const fromEnv = process.env[ENV_LEVEL];
@@ -152,47 +161,9 @@ export function configureLogger(options: LoggerOptions = {}): LoggerState {
   return { ...state };
 }
 
-/** Attach the SDK client once plugin input is available. */
-export function setLogClient(client: LogClient | null): void {
-  state.client = client;
-}
-
-/**
- * `readLoggerConfig` results, cached per `directory` so a chatty session
- * does not re-parse `session-manager.jsonc` on every tool call.
- */
-const directoryConfigCache = new Map<string, { logLevel?: LogLevel; logFile?: string | boolean }>();
-
-/**
- * Re-apply `level`/`logFile` from the CALLING tool invocation's own
- * directory (`ToolContext.directory`), per call (Defect D: `configureLogger`
- * was only ever called once, at plugin init, with the Desktop server's
- * launch directory — every tool call after that read the launch project's
- * log level instead of its own).
- *
- * The client is left untouched: it is registered once via `setLogClient` at
- * plugin init and does not vary per project. Level precedence is the same as
- * `configureLogger`: `SESSION_MANAGER_LOG_LEVEL` env > this directory's
- * `.opencode/session-manager.jsonc` > "info".
- */
-export function configureLoggerForDirectory(directory: string): void {
-  let fromFile = directoryConfigCache.get(directory);
-  if (fromFile === undefined) {
-    fromFile = readLoggerConfig(directory);
-    directoryConfigCache.set(directory, fromFile);
-  }
-
-  const fromEnv = process.env[ENV_LEVEL];
-  state.level = isLogLevel(fromEnv) ? fromEnv : (fromFile.logLevel ?? DEFAULT_LEVEL);
-
-  const logFile = fromFile.logFile;
-  if (logFile === true) {
-    state.logFile = defaultLogFilePath();
-  } else if (typeof logFile === "string" && logFile.length > 0) {
-    state.logFile = logFile;
-  } else {
-    state.logFile = null;
-  }
+/** Attach the primary sink once the plugin is set up. */
+export function setLogSink(sink: LogSink | null): void {
+  state.sink = sink;
 }
 
 export function getLogLevel(): LogLevel {
@@ -205,10 +176,9 @@ export function getLogFilePath(): string | null {
 
 /** Reset to defaults. Test helper. */
 export function resetLogger(): void {
-  state.client = null;
+  state.sink = null;
   state.level = DEFAULT_LEVEL;
   state.logFile = null;
-  directoryConfigCache.clear();
 }
 
 export function truncate(value: unknown, max: number = MAX_VALUE_LENGTH): string {
@@ -254,6 +224,10 @@ function writeFileSink(line: string): void {
   if (!state.logFile) {
     return;
   }
+  // The primary sink already writes this file: never log every line twice.
+  if (state.sink?.filePath && resolve(state.sink.filePath) === resolve(state.logFile)) {
+    return;
+  }
 
   try {
     mkdirSync(dirname(state.logFile), { recursive: true });
@@ -268,7 +242,7 @@ export function shouldLog(level: LogLevel): boolean {
 }
 
 /**
- * Emit one log entry. Never throws, never awaits the network call.
+ * Emit one log entry. Never throws.
  */
 export function log(
   level: LogLevel,
@@ -282,25 +256,19 @@ export function log(
   const safeMessage = truncate(message);
   const safeExtra = truncateExtra(extra);
 
-  if (state.client) {
+  if (state.sink) {
     try {
-      // Fire-and-forget: this is an HTTP call, never await it in a hot path.
-      const pending = state.client.app.log({
-        body: {
-          service: SERVICE,
-          level,
-          message: safeMessage,
-          ...(safeExtra ? { extra: safeExtra } : {}),
-        },
+      state.sink({
+        service: SERVICE,
+        level,
+        message: safeMessage,
+        ...(safeExtra ? { extra: safeExtra } : {}),
       });
-      if (pending && typeof pending.catch === "function") {
-        pending.catch(() => {});
-      }
     } catch {
-      // Swallow synchronous client failures too.
+      // Swallow sink failures.
     }
   } else {
-    // No client yet: stderr only. stdout carries tool results.
+    // No sink yet: stderr only. stdout is never used.
     try {
       process.stderr.write(formatLine(level, safeMessage, safeExtra));
     } catch {

@@ -1,78 +1,174 @@
 /**
- * opencode-session-manager plugin
+ * opencode-session-manager - OpenCode V2 plugin (thin ctx-only port, Epic SM).
  *
- * Complete session lifecycle management:
- * 1. session_handoff — prepare new session for future work
- * 2. session_search — find sessions by keyword/regex/fuzzy
- * 3. session_list — list all sessions with filters
- * 4. session_archive — move session to archive (non-destructive)
- * 5. session_unarchive — restore archived session
- * 6. session_delete — permanently delete session
- * 7. session_export — export as Markdown or JSON
- * 8. session_analyze — get metrics (tokens, cost, tools, skills)
- * 9. session_read_transcript — full transcript for agents
- * 10. session_get_current_id — current session's own ID
- * 11. session_list_projects — list known projects (id, path, last activity)
+ * V2-only (`Plugin.define`, no V1 half, owner Q5). Every tool goes through
+ * the V2 plugin context (`ctx.session.*`, `ctx.agent.list`,
+ * `ctx.permission.assert`); there is no SDK client and no SQLite reader.
  *
- * Every tool above also accepts an optional `projectId` (except
- * session_get_current_id and session_list_projects, which don't need one).
- * See `resolveProjectScope` in src/runtime/scope.ts for the scoping rules.
+ * Ten tools, all registered with `codemode: false` so they stay native
+ * tools (subagents with Code Mode `execute` denied still see them):
+ *  1. session_get_current_id   6. session_analyze
+ *  2. session_read_transcript  7. session_list    (needs ctx.session.list)
+ *  3. session_export           8. session_search  (needs ctx.session.list)
+ *  4. session_handoff          9. notify_session  (permission.assert)
+ *  5. session_delete           10. session_rename (permission.assert for other sessions)
+ *     (force + permission.assert; needs ctx.session.list for the child count)
  *
- * This module must export `default` ONLY: OpenCode's plugin loader (1.18.x)
- * calls every named export as a plugin factory. Helpers go in src/runtime/.
+ * Deferred:
+ * - TODO(SM.archive): `session_archive` / `session_unarchive` come back in the
+ *   SM follow-up once upstream PR #53759 ships a native archive route.
+ * - TODO(SM.gap): export/transcript `full` mode (whole history across
+ *   compactions) needs upstream Epic U.1; `ctx.session.context` only returns
+ *   the messages since the latest compaction.
+ * - TODO(SM.gap): `ctx.session.list` is missing from the 2.0.32 plugin
+ *   context (src/runtime/v2.ts `getSessionList`).
+ * - `session_list_projects` is dropped: the V2 plugin context has no project
+ *   domain. `move_directory` is dropped: native `session.move` (OQ-W).
+ *
+ * Tool results: `{content, metadata: {ok}}`, `content` is a JSON string as in
+ * V1. Expected failures return `{success: false, error}`; a rejected
+ * `ctx.permission.assert` is rethrown so V2 ends the step itself.
  */
 
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
-import type { Plugin, ToolContext } from "@opencode-ai/plugin";
-import { tool } from "@opencode-ai/plugin";
+import { Plugin } from "@opencode/plugin";
+
+import { branchExists, getMainWorktreeBranch, getMainWorktreePath, isGitRepo } from "../runtime/git";
 import {
-  getProjectIdForDirectory,
-  getProjectWorktree,
-  getSession,
-  getSessionMessages,
-  initDb,
-  listProjects,
-  normalizePathForCompare,
-  listSessions,
-  parseDateBoundary,
-} from "../runtime/db";
-import { exportAsMarkdown, exportAsJSON, generateHandoffSummary } from "../runtime/transcript";
-import { branchExists, getMainWorktreeBranch, isGitRepo } from "../runtime/git";
-import { analyzeSession, formatMetrics } from "../runtime/metrics";
-import {
-  archiveSession,
-  unarchiveSession,
-  isSessionArchived,
-  listArchivedSessionIds,
-} from "../runtime/archive";
-import {
-  configureLoggerForDirectory,
+  configureLogger,
+  createFileSink,
+  defaultLogFilePath,
   logDebug,
   logError,
   logInfo,
   logWarn,
-  setLogClient,
+  readLoggerConfig,
   truncate,
-  type LogClient,
 } from "../runtime/logger";
-import { searchSessions as searchSessionsFilter } from "../runtime/search-filter";
+import { analyzeSession, formatMetrics } from "../runtime/metrics";
+import { checkProjectAccess, sessionNotAccessibleMessage, type CallerScope } from "../runtime/scope";
+import { isCrossProjectAllowed, loadSettings, resolveExportDirectory } from "../runtime/settings";
 import {
-  crossProjectDeniedMessage,
-  isCrossProjectAllowed,
-  loadSettings,
-  resolveExportDirectory,
-} from "../runtime/settings";
-import { checkSessionInScope, resolveProjectScope } from "../runtime/scope";
+  ENTRY_KINDS,
+  exportJson,
+  exportMarkdown,
+  filterEntries,
+  hasCompaction,
+  parseFilter,
+  renderText,
+  toEntries,
+} from "../runtime/transcript";
+import {
+  errorMessage,
+  getSessionList,
+  SESSION_LIST_GAP_MESSAGE,
+  type PluginContext,
+  type SessionInfo,
+  type SessionListFn,
+  type ToolCallContext,
+} from "../runtime/v2";
 
-/** True when `path` resolves to a filesystem root (`/`, `C:\`). Never throws. */
-function isFilesystemRoot(path: string): boolean {
-  const resolved = resolve(path);
-  return dirname(resolved) === resolved;
+const PLUGIN_ID = "opencode-session-manager";
+
+/** Key of this plugin's entry in `Session.Info.metadata`. */
+const METADATA_KEY = "session-manager";
+
+/** Legacy hop marker appended to every handoff prompt (still read for V1-made chains). */
+const HOP_MARKER_PATTERN = /\[session-manager:hop=(\d+)\/(\d+)\]/g;
+
+/** How many `-1`, `-2`, ... suffixes `session_export` tries before giving up. */
+const MAX_EXPORT_NAME_ATTEMPTS = 100;
+
+/** Upper bound for the parent walk in `session_delete` (ancestor guard). */
+const MAX_ANCESTOR_DEPTH = 64;
+
+/** Upper bound for child-count paging in `session_delete`. */
+const MAX_CHILD_PAGES = 50;
+
+type Args = Record<string, unknown>;
+
+interface ToolResult {
+  content: string;
+  metadata: { ok: boolean };
 }
 
-/** True when `path` exists and is a directory. Never throws. */
+interface ToolDefinition {
+  name: string;
+  description: string;
+  input: Record<string, unknown>;
+  execute: (args: Args, toolCtx: ToolCallContext) => Promise<ToolResult>;
+}
+
+/** Wraps a rejected `ctx.permission.assert` so the tool rethrows it untouched. */
+class PermissionRejected extends Error {
+  constructor(readonly original: unknown) {
+    super(errorMessage(original));
+  }
+}
+
+function result(ok: boolean, payload: Record<string, unknown>): ToolResult {
+  return { content: JSON.stringify(payload, null, 2), metadata: { ok } };
+}
+
+function success(payload: Record<string, unknown>): ToolResult {
+  return result(true, { success: true, ...payload });
+}
+
+function failure(error: unknown, extra: Record<string, unknown> = {}): ToolResult {
+  if (error instanceof PermissionRejected) {
+    throw error.original;
+  }
+  return result(false, { success: false, error: errorMessage(error), ...extra });
+}
+
+// ------------------------------------------------------------------ input helpers
+
+function requireString(args: Args, key: string): string {
+  const value = args[key];
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error(`Missing or empty "${key}": expected a non-empty string`);
+  }
+  return value;
+}
+
+function optionalString(args: Args, key: string): string | undefined {
+  const value = args[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new Error(`Invalid "${key}": expected a string`);
+  return value;
+}
+
+function optionalInt(args: Args, key: string, min: number, fallback?: number): number | undefined {
+  const value = args[key];
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min) {
+    throw new Error(`Invalid "${key}": expected an integer >= ${min}`);
+  }
+  return value;
+}
+
+function optionalBoolean(args: Args, key: string, fallback: boolean): boolean {
+  const value = args[key];
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "boolean") throw new Error(`Invalid "${key}": expected a boolean`);
+  return value;
+}
+
+function optionalOrder(args: Args): "asc" | "desc" {
+  const value = args.order ?? "desc";
+  if (value !== "asc" && value !== "desc") throw new Error('Invalid "order": expected "asc" or "desc"');
+  return value;
+}
+
+/** `"provider/model"` (split on the first "/"), both halves non-empty. */
+function parseProviderModel(value: string): { providerID: string; id: string } | null {
+  const slash = value.indexOf("/");
+  if (slash <= 0 || slash === value.length - 1) return null;
+  return { providerID: value.slice(0, slash), id: value.slice(slash + 1) };
+}
+
 function isExistingDirectory(path: string): boolean {
   try {
     return statSync(path).isDirectory();
@@ -81,1627 +177,1092 @@ function isExistingDirectory(path: string): boolean {
   }
 }
 
-/**
- * Wrap a tool so every invocation is logged with its duration, and every
- * failure is logged before it propagates. Logging never alters the result.
- */
-function withLogging<T extends { execute: (...callArgs: never[]) => Promise<unknown> }>(
-  name: string,
-  definition: T
-): T {
-  const original = definition.execute.bind(definition) as (
-    ...callArgs: unknown[]
-  ) => Promise<unknown>;
-
-  const execute = async (...callArgs: unknown[]): Promise<unknown> => {
-    // Re-apply the log level/file for the CALLING tool's own directory
-    // before anything else runs (Defect D): the level must never lag behind
-    // whichever project the call actually belongs to.
-    const context = callArgs[1] as { directory?: unknown } | undefined;
-    if (typeof context?.directory === "string") {
-      configureLoggerForDirectory(context.directory);
-    }
-
-    const started = Date.now();
-    logDebug(`tool ${name} invoked`, { args: truncate(callArgs[0]) });
-
-    try {
-      const result = await original(...callArgs);
-      logInfo(`tool ${name} completed`, { durationMs: Date.now() - started });
-      return result;
-    } catch (error) {
-      logError(`tool ${name} failed`, {
-        durationMs: Date.now() - started,
-        detail: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
-    }
+/** `true` when `child` equals `parent` or lies below it (case-insensitive on Windows). */
+function isInsideDirectory(child: string, parent: string): boolean {
+  const normalize = (path: string) => {
+    const resolved = resolve(path);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
   };
-
-  return { ...definition, execute } as unknown as T;
+  const from = normalize(parent);
+  const to = normalize(child);
+  if (to === from) return true;
+  const rel = relative(from, to);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-/**
- * Tool 1: List sessions with filters
- */
-const session_list = tool({
-  description:
-    "List all OpenCode sessions with optional filters (archived, created/updated date range, " +
-    "project scope)",
-  args: {
-    archived: tool.schema
-      .boolean()
-      .optional()
-      .describe(
-        "If true, show only archived sessions; if false, only active; if omitted, show all"
-      ),
-    limit: tool.schema
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .default(20)
-      .describe("Maximum number of sessions to return (default 20)"),
-    offset: tool.schema
-      .number()
-      .int()
-      .nonnegative()
-      .optional()
-      .default(0)
-      .describe("Number of sessions to skip (for pagination)"),
-    sortBy: tool.schema
-      .enum(["created", "updated", "title"])
-      .optional()
-      .default("updated")
-      .describe("Sort field (default: updated)"),
-    order: tool.schema
-      .enum(["asc", "desc"])
-      .optional()
-      .default("desc")
-      .describe("Sort order (default: descending)"),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-    createdAfter: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions created at or after this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-    createdBefore: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions created at or before this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-    updatedAfter: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions updated at or after this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-    updatedBefore: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions updated at or before this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-  },
-
-  async execute(args, context) {
-    try {
-      // Zod `.default()` is declared for documentation/typing, but the host
-      // calls `execute` without running the schema — resolve the effective
-      // values explicitly (see Defect B) so `truncated` below is never
-      // computed against `undefined`.
-      const limit = args.limit ?? 20;
-      const offset = args.offset ?? 0;
-
-      const createdAfter =
-        args.createdAfter !== undefined
-          ? parseDateBoundary("createdAfter", args.createdAfter)
-          : undefined;
-      const createdBefore =
-        args.createdBefore !== undefined
-          ? parseDateBoundary("createdBefore", args.createdBefore)
-          : undefined;
-      const updatedAfter =
-        args.updatedAfter !== undefined
-          ? parseDateBoundary("updatedAfter", args.updatedAfter)
-          : undefined;
-      const updatedBefore =
-        args.updatedBefore !== undefined
-          ? parseDateBoundary("updatedBefore", args.updatedBefore)
-          : undefined;
-
-      const scope = resolveProjectScope("session_list", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      // Sessions archived by this plugin live in a local index, not in the DB.
-      const archivedIds = listArchivedSessionIds(context.directory);
-
-      const { sessions, total } = listSessions({
-        archived: args.archived,
-        projectId: scope.projectId ?? undefined,
-        limit,
-        offset,
-        orderBy: args.sortBy as "created" | "updated" | "title",
-        order: args.order as "asc" | "desc",
-        archivedIds,
-        createdAfter,
-        createdBefore,
-        updatedAfter,
-        updatedBefore,
-      });
-
-      return JSON.stringify(
-        {
-          sessions: sessions.map((s) => ({
-            id: s.id,
-            title: s.title,
-            created: s.created,
-            updated: s.updated,
-            archived: s.archived || archivedIds.includes(s.id),
-            messageCount: s.messageCount,
-            tokens: s.tokens,
-            cost: s.cost?.toFixed(4),
-          })),
-          total,
-          truncated: offset + limit < total,
-          // The current project could not be resolved, so this list spans
-          // EVERY project. Aggregate tools keep that fallback (a visibility
-          // annoyance, not a breach) but say so — see ADR-0004.
-          ...(scope.unscoped === true ? { unscoped: true } : {}),
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          error: error instanceof Error ? error.message : String(error),
-          sessions: [],
-          total: 0,
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Tool 2: Search sessions by keyword/regex/fuzzy
- */
-const session_search = tool({
-  description:
-    "Search sessions by keyword, regex, or fuzzy matching across all projects",
-  args: {
-    query: tool.schema.string().describe("Search query (keyword, regex, or fuzzy pattern)"),
-    regex: tool.schema
-      .boolean()
-      .optional()
-      .default(false)
-      .describe("Treat query as regex pattern (default: false)"),
-    fuzzy: tool.schema
-      .boolean()
-      .optional()
-      .default(true)
-      .describe("Use fuzzy matching (default: true)"),
-    scope: tool.schema
-      .enum(["title", "content", "both"])
-      .optional()
-      .default("both")
-      .describe("Restrict the match target: title, content, or both (default: both)"),
-    limit: tool.schema
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .default(50)
-      .describe("Maximum results (default: 50)"),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-    createdAfter: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions created at or after this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-    createdBefore: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions created at or before this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-    updatedAfter: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions updated at or after this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-    updatedBefore: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Only include sessions updated at or before this ISO 8601 date or date-time " +
-          "(inclusive; no timezone means UTC)"
-      ),
-  },
-
-  async execute(args, context) {
-    try {
-      // `searchSessions`'s own runtime default (100) does not match this
-      // tool's declared schema default (50); since the host skips the zod
-      // schema, an omitted `limit` would silently fall through to the wrong
-      // one. Resolve it explicitly (see Defect B).
-      const limit = args.limit ?? 50;
-
-      const createdAfter =
-        args.createdAfter !== undefined
-          ? parseDateBoundary("createdAfter", args.createdAfter)
-          : undefined;
-      const createdBefore =
-        args.createdBefore !== undefined
-          ? parseDateBoundary("createdBefore", args.createdBefore)
-          : undefined;
-      const updatedAfter =
-        args.updatedAfter !== undefined
-          ? parseDateBoundary("updatedAfter", args.updatedAfter)
-          : undefined;
-      const updatedBefore =
-        args.updatedBefore !== undefined
-          ? parseDateBoundary("updatedBefore", args.updatedBefore)
-          : undefined;
-
-      const scope = resolveProjectScope("session_search", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      const { sessions, matchCount } = searchSessionsFilter(args.query, {
-        limit,
-        regex: args.regex,
-        scope: args.scope,
-        projectId: scope.projectId ?? undefined,
-        createdAfter,
-        createdBefore,
-        updatedAfter,
-        updatedBefore,
-      });
-
-      return JSON.stringify(
-        {
-          sessions: sessions.map((s) => ({
-            id: s.id,
-            title: s.title,
-            created: s.created,
-            updated: s.updated,
-            archived: s.archived,
-            messageCount: s.messageCount,
-            matchCount: matchCount.get(s.id) || 0,
-          })),
-          totalSessions: sessions.length,
-          query: args.query,
-          // As in session_list: results span every project, and say so.
-          ...(scope.unscoped === true ? { unscoped: true } : {}),
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          error: error instanceof Error ? error.message : String(error),
-          sessions: [],
-          query: args.query,
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Tool 3: Handoff — prepare new session for future work
- */
-const session_handoff = tool({
-  description:
-    "Prepare a new session for future work: create it and send the handoff prompt in it",
-  args: {
-    title: tool.schema.string().describe("Title for the created session"),
-    prompt: tool.schema
-      .string()
-      .describe("Handoff prompt, used verbatim (plus an optional base-branch line) as the sent prompt"),
-    model: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "The model the new session should run on, as provider/model (defaults to the model " +
-          "the calling session is using)"
-      ),
-    agent: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "The agent the new session should run as (defaults to the agent the calling session is " +
-          "using). Subagents and hidden agents are not valid targets: a subagent caller must pass " +
-          "a primary agent explicitly."
-      ),
-    baseBranch: tool.schema
-      .string()
-      .optional()
-      .describe(
-        "Base branch to record in the sent prompt. When given, it must already exist locally " +
-          "(validated, never created or checked out). When omitted, the branch currently " +
-          "checked out in the project's main worktree is used instead."
-      ),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-  },
-
-  async execute(args, context) {
-    try {
-      if (!sessionClient) {
-        throw new Error("SDK client unavailable: the plugin was not initialised");
-      }
-
-      if (!context.directory) {
-        throw new Error("project directory unavailable: cannot scope new session");
-      }
-
-      // (a) project scope resolution — unchanged, still first: a denied
-      // scope must never read history or spend anything.
-      const scope = resolveProjectScope("session_handoff", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      // The SDK has no `projectId` param on session.create (only
-      // `query.directory`), so the target project is mapped to a directory
-      // first. Whenever the scope resolved to a project id (same-project OR
-      // cross-project), the target is that project's MAIN `project.worktree`,
-      // never the CALL's directory: a same-project handoff made from a linked
-      // worktree must not leave the child session in that worktree/branch
-      // (linked-worktree dirs can be stale or deleted, Epic F). "Same as
-      // current" is decided by PROJECT ID (scope.crossProject, set by
-      // resolveProjectScope), never by comparing paths. When the call's own
-      // directory already IS the main worktree (same path up to case/
-      // separators), the caller's spelling is kept; only a different
-      // directory (linked worktree, other project) switches to the stored path.
-      // Only the unscoped fallback (`scope.projectId === null`: the caller's
-      // directory belongs to no project) keeps using the CALL's directory.
-      // Hard errors, nothing is created: no project row, a row with no
-      // worktree, a worktree that is a filesystem root (e.g. project `global`
-      // is `/`), or a worktree missing on disk.
-      const crossProject = scope.crossProject === true;
-      let targetDirectory = context.directory;
-      if (scope.projectId !== null) {
-        const worktree = getProjectWorktree(initDb(), scope.projectId);
-        if (worktree === undefined) {
-          throw new Error(`Unknown project id: ${scope.projectId}`);
-        }
-        if (worktree === null) {
-          throw new Error(
-            `Refusing session_handoff: project ${scope.projectId} has no worktree recorded in ` +
-              "OpenCode's project table."
-          );
-        }
-        if (isFilesystemRoot(worktree)) {
-          throw new Error(
-            `Refusing session_handoff: project ${scope.projectId} has no repository worktree ` +
-              `(resolved to filesystem root ${worktree}).`
-          );
-        }
-        if (!isExistingDirectory(worktree)) {
-          throw new Error(
-            `Project worktree not found on disk: ${worktree} (project ${scope.projectId}); ` +
-              "refusing to create a session in a missing directory."
-          );
-        }
-        if (normalizePathForCompare(context.directory) !== normalizePathForCompare(worktree)) {
-          targetDirectory = worktree;
-        }
-      }
-
-      // (b) hop cap — read from the CALLER's project settings. The cap that
-      // applies is always the caller's, never the target project's, even on
-      // a cross-project handoff. maxHops === 0 disables handoff outright,
-      // before any history is read (no cost incurred).
-      const { handoff } = loadSettings(context.directory);
-      const maxHops = handoff.maxHops;
-      if (maxHops === 0) {
-        throw new Error(
-          "Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in " +
-            "session-manager.jsonc."
-        );
-      }
-
-      // (b2) agent resolution (pure, no RPC) — hard error on failure, nothing
-      // read or created yet. Runs before the history read so bad input costs
-      // nothing. Explicit args.agent wins; otherwise inherit the calling
-      // session's agent from `context.agent`. An explicit but
-      // empty/whitespace-only value is invalid (never silently falls back to
-      // the caller's agent). Validation against the agent list is (e2) below.
-      const agentInherited = args.agent === undefined;
-      let agent: string;
-      if (!agentInherited) {
-        agent = (args.agent as string).trim();
-        if (agent === "") {
-          throw new Error(`Invalid agent "${args.agent}": expected a non-empty agent name`);
-        }
-      } else {
-        agent = typeof context.agent === "string" ? context.agent.trim() : "";
-        if (agent === "") {
-          throw new Error(
-            "Could not resolve the calling session's current agent. " +
-              'Pass agent: "<name>" explicitly.'
-          );
-        }
-      }
-
-      // (c) read the calling session's message history ONCE — reused below
-      // for both the hop scan (d) and, when args.model is omitted, model
-      // resolution (e). A failed/rejected lookup is now ALWAYS a hard
-      // error, even when args.model was passed explicitly: without the
-      // history the handoff depth is unknown, and fork-bomb containment
-      // outranks convenience here.
-      let historyResponse;
-      try {
-        historyResponse = await sessionClient.session.messages({ path: { id: context.sessionID } });
-      } catch (error) {
-        throw new Error(
-          "Refusing session_handoff: could not read this session's message history to " +
-            `determine the handoff depth: ${error instanceof Error ? error.message : String(error)}`
-        );
-      }
-      if (historyResponse?.error !== undefined && historyResponse.error !== null) {
-        throw new Error(
-          "Refusing session_handoff: OpenCode rejected the message-history lookup needed to " +
-            `determine the handoff depth: ${describeSdkError(historyResponse.error)}`
-        );
-      }
-      const historyMessages = historyResponse?.data ?? [];
-
-      // (d) hop check — scan every text part of every message for the
-      // `[session-manager:hop=<N>/<MAX>]` marker this same tool appends to
-      // its own sent prompts (see the marker append below). The <MAX> half
-      // is informational only: the enforced limit is always the CURRENT
-      // `maxHops` setting, never the number baked into an old marker. An
-      // agent that echoes the marker back in its own output can only
-      // inflate the count (fail more restrictively) — that direction is
-      // safe and not defended against.
-      const currentHop = scanHighestHop(historyMessages);
-      const newHop = currentHop + 1;
-      if (newHop > maxHops) {
-        throw new Error(
-          `Refusing session_handoff: this session is already ${currentHop} handoff hop(s) deep ` +
-            `and handoff.maxHops is ${maxHops}. Raise handoff.maxHops in ` +
-            ".opencode/session-manager.jsonc (or the global ~/.config/opencode/session-manager.jsonc) " +
-            "if a longer chain is intentional."
-        );
-      }
-
-      // (e) model resolution — hard error on failure, nothing created yet.
-      // Explicit args.model must already be "provider/model"; otherwise fall
-      // back to the calling session's newest assistant message, read from
-      // the history already fetched in (c) above (no second SDK call).
-      let model: { providerID: string; modelID: string };
-      if (args.model !== undefined) {
-        const parsed = parseProviderModel(args.model);
-        if (!parsed) {
-          throw new Error(
-            `Invalid model "${args.model}": expected "provider/model" (e.g. ` +
-              `"anthropic/claude-opus-5"), with a non-empty provider and model on either side ` +
-              "of the first \"/\""
-          );
-        }
-        model = parsed;
-      } else {
-        const resolved = extractModelFromMessages(historyMessages);
-        if (!resolved) {
-          throw new Error(
-            "Could not resolve the calling session's current model: no assistant message was " +
-              "found in this session's history (or its provider/model fields were missing). " +
-              'Pass model: "provider/model" explicitly (e.g. "anthropic/claude-opus-5").'
-          );
-        }
-        model = resolved;
-      }
-      const modelString = `${model.providerID}/${model.modelID}`;
-
-      // (e2) agent validation against the target project's agent list (the
-      // instance the new session will live in), before session.create.
-      // - no `app.agents` on the client: skipped (debug log), fail open;
-      // - lookup throws or answers `{ error }`: hard error (fail closed);
-      // - `data` not an array: skipped with a warning, fail open;
-      // - otherwise the agent must be a valid handoff target: listed, not a
-      //   subagent, not hidden. Malformed entries are ignored.
-      if (sessionClient.app?.agents) {
-        let agentsResponse;
-        try {
-          agentsResponse = await sessionClient.app.agents({
-            query: { directory: targetDirectory },
-          });
-        } catch (error) {
-          throw new Error(
-            `Could not verify agent "${agent}": agent lookup failed (${
-              error instanceof Error ? error.message : String(error)
-            }).`
-          );
-        }
-        if (agentsResponse?.error !== undefined && agentsResponse.error !== null) {
-          throw new Error(
-            `Could not verify agent "${agent}": agent lookup failed (${describeSdkError(
-              agentsResponse.error
-            )}).`
-          );
-        }
-
-        if (!Array.isArray(agentsResponse?.data)) {
-          logWarn("session_handoff: agent list unavailable, skipping agent validation", {
-            agent,
-            directory: targetDirectory,
-            detail: "response carried no agent list",
-          });
-        } else {
-          const entries = (agentsResponse.data as unknown[]).filter(
-            (entry): entry is HandoffAgentEntry =>
-              typeof entry === "object" &&
-              entry !== null &&
-              typeof (entry as { name?: unknown }).name === "string"
-          );
-          const validNames = entries
-            .filter((entry) => entry.mode !== "subagent" && entry.hidden !== true)
-            .map((entry) => entry.name);
-
-          if (!validNames.includes(agent)) {
-            const available = validNames.length > 0 ? validNames.join(", ") : "(none)";
-            const reason = entries.some((entry) => entry.name === agent)
-              ? `Agent "${agent}" cannot be used for a handoff: it is a subagent or hidden agent.`
-              : `Unknown agent "${agent}".`;
-            // Fixed suffix order: cross-project note, then the inherited hint.
-            // The hint is omitted when no valid agent exists to pass.
-            const crossProjectNote = crossProject
-              ? ` (checked against the agents of ${targetDirectory})`
-              : "";
-            const inheritedHint =
-              agentInherited && validNames.length > 0 ? '. Pass agent: "<name>" explicitly.' : "";
-            throw new Error(
-              `${reason} Available agents: ${available}${crossProjectNote}${inheritedHint}`
-            );
-          }
-        }
-      } else {
-        logDebug("session_handoff: client has no app.agents, skipping agent validation", {
-          agent,
-        });
-      }
-
-      // (f) baseBranch resolution — unchanged. An explicit branch must
-      // already exist (validated, never created/switched); omitted means
-      // "whatever the project's main worktree currently has checked out".
-      // Both git helpers are read-only and never throw — see runtime/git.ts.
-      let resolvedBaseBranch: string | null;
-      if (args.baseBranch !== undefined) {
-        if (!isGitRepo(targetDirectory)) {
-          throw new Error(
-            `Cannot validate baseBranch "${args.baseBranch}": ${targetDirectory} is not a git ` +
-              "repository, or git is not installed"
-          );
-        }
-        if (!branchExists(targetDirectory, args.baseBranch)) {
-          throw new Error(`Branch "${args.baseBranch}" does not exist in ${targetDirectory}`);
-        }
-        resolvedBaseBranch = args.baseBranch;
-      } else {
-        resolvedBaseBranch = getMainWorktreeBranch(targetDirectory);
-        if (resolvedBaseBranch === null) {
-          logDebug(
-            "session_handoff: base branch unresolved (not a git repo, git unavailable, or " +
-              "detached HEAD); sent prompt will not include one",
-            { directory: targetDirectory }
-          );
-        }
-      }
-
-      // The caller's prompt text stays byte-verbatim; only these two
-      // suffixes are added, in this order: the optional base-branch line,
-      // then the hop marker (d) reads back on the next handoff in this
-      // chain, always last so it's easy to find.
-      const sentPrompt =
-        args.prompt +
-        (resolvedBaseBranch !== null ? `\n\nBase branch: ${resolvedBaseBranch}` : "") +
-        `\n\n[session-manager:hop=${newHop}/${maxHops}]`;
-
-      // (g) A brand-new, empty session scoped to the target project's
-      // directory. No `parentID` is sent: OpenCode nests a session under a
-      // parent when one is given, but never copies its messages, so "no fork
-      // of context" here simply means never using `session.fork` (copies
-      // history) — only `session.create`, followed by an explicit prompt.
-      const result = await sessionClient.session.create({
-        body: { title: args.title },
-        query: { directory: targetDirectory },
-      });
-
-      if (result?.error !== undefined && result.error !== null) {
-        throw new Error(`Session creation rejected by OpenCode: ${describeSdkError(result.error)}`);
-      }
-
-      if (!result?.data?.id) {
-        throw new Error("OpenCode did not return a new session id");
-      }
-
-      const sessionId = result.data.id;
-
-      // (h) Send the prompt in the new session, on the resolved model and agent.
-      // `session.promptAsync()` (POST /session/{id}/prompt_async) is
-      // documented as returning immediately ("start if needed and return
-      // immediately", sdk.gen.d.ts:180-182) and its 204 response carries no
-      // body (types.gen.d.ts:2366-2371) — unlike `session.prompt()` (POST
-      // /session/{id}/message), whose 200 response IS the finished
-      // `AssistantMessage` and would block this tool call for as long as the
-      // new session's turn takes. `promptAsync`'s body accepts the same
-      // `model: { providerID, modelID }` field as `prompt`
-      // (types.gen.d.ts:2332-2335), so it is a drop-in swap here. The same
-      // body also takes `agent?: string` (types.gen.d.ts:2336), which we always
-      // send: the new session runs as the resolved agent (the caller's by
-      // default), not OpenCode's default agent.
-      //
-      // `query.directory` MUST repeat the one `session.create` used
-      // (`SessionPromptAsyncData.query.directory`, types.gen.d.ts:2349-2352):
-      // it is the same instance selector, so on a cross-project handoff a
-      // missing directory would address the prompt at the CURRENT project
-      // instead of the one that owns the brand-new session.
-      let promptResult;
-      try {
-        promptResult = await sessionClient.session.promptAsync({
-          path: { id: sessionId },
-          body: {
-            model: { providerID: model.providerID, modelID: model.modelID },
-            agent,
-            parts: [{ type: "text", text: sentPrompt }],
-          },
-          query: { directory: targetDirectory },
-        });
-      } catch (error) {
-        throw new Error(
-          `Session ${sessionId} was created, but sending the prompt failed: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        );
-      }
-
-      if (promptResult?.error !== undefined && promptResult.error !== null) {
-        throw new Error(
-          `Session ${sessionId} was created, but the prompt was rejected by OpenCode: ${describeSdkError(
-            promptResult.error
-          )}`
-        );
-      }
-
-      return JSON.stringify(
-        {
-          instruction: "STOP NOW",
-          message: `New session ${sessionId} created on model ${modelString}; the prompt has been sent and work continues in that session.`,
-          sessionId,
-          sentPrompt,
-          title: args.title,
-          model: modelString,
-          agent,
-          baseBranch: resolvedBaseBranch,
-          hop: newHop,
-          maxHops,
-          ...(scope.projectId !== null ? { projectId: scope.projectId } : {}),
-          // Nothing to fail closed on here (handoff reads no existing session,
-          // and without an explicit projectId it creates in the CURRENT
-          // directory), but the caller still learns the project is unknown.
-          ...(scope.unscoped === true ? { unscoped: true } : {}),
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Tool 4: Archive session
- */
-const session_archive = tool({
-  description: "Move a session to archive (non-destructive grouping)",
-  args: {
-    sessionId: tool.schema.string().describe("Session ID to archive"),
-    reason: tool.schema
-      .string()
-      .optional()
-      .describe("Reason for archiving"),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-  },
-
-  async execute(args, context) {
-    try {
-      const session = getSession(args.sessionId);
-      if (!session) {
-        throw new Error(`Session not found: ${args.sessionId}`);
-      }
-
-      const scope = resolveProjectScope("session_archive", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      const mismatch = checkSessionInScope("session_archive", context.directory, session, scope);
-      if (mismatch) {
-        throw new Error(mismatch);
-      }
-
-      const result = archiveSession(context.directory, args.sessionId, args.reason);
-
-      return JSON.stringify(
-        {
-          success: true,
-          sessionId: result.sessionId,
-          archivedAt: result.archivedAt,
-          message: "Session archived successfully",
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Tool 5: Unarchive session
- */
-const session_unarchive = tool({
-  description: "Restore an archived session",
-  args: {
-    sessionId: tool.schema.string().describe("Session ID to restore"),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-  },
-
-  async execute(args, context) {
-    try {
-      const session = getSession(args.sessionId);
-      if (!session) {
-        throw new Error(`Session not found: ${args.sessionId}`);
-      }
-
-      const scope = resolveProjectScope("session_unarchive", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      const mismatch = checkSessionInScope("session_unarchive", context.directory, session, scope);
-      if (mismatch) {
-        throw new Error(mismatch);
-      }
-
-      if (!isSessionArchived(context.directory, args.sessionId)) {
-        throw new Error(`Session is not archived: ${args.sessionId}`);
-      }
-
-      const result = unarchiveSession(context.directory, args.sessionId);
-
-      return JSON.stringify(
-        {
-          success: true,
-          sessionId: result.sessionId,
-          restoredAt: result.restoredAt,
-          message: "Session restored successfully",
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * How many `-1`, `-2`, … suffixes `session_export` tries before giving up on
- * finding a free filename (see the write loop below).
- */
-const MAX_EXPORT_NAME_ATTEMPTS = 100;
-
-/**
- * Sanitize a sessionId for use in a filesystem path: keep only alphanumeric,
- * dot, underscore, and hyphen; replace anything else with underscore.
- *
- * This is the path-traversal guard: `/`, `\` and `:` all become `_`, so the
- * result can never contain a path separator and `join(exportDir, name)` can
- * never escape `exportDir`.
- */
-function sanitizeSessionIdForFilename(sessionId: string): string {
-  return sessionId.replace(/[^A-Za-z0-9._-]/g, "_");
+function isFilesystemRoot(path: string): boolean {
+  const resolved = resolve(path);
+  return dirname(resolved) === resolved;
 }
 
-/**
- * Generate a filesystem-safe UTC timestamp in compact format: YYYYMMDDTHHmmssZ.
- */
-function generateTimestamp(): string {
-  const now = new Date();
-  const year = now.getUTCFullYear();
-  const month = String(now.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(now.getUTCDate()).padStart(2, "0");
-  const hours = String(now.getUTCHours()).padStart(2, "0");
-  const minutes = String(now.getUTCMinutes()).padStart(2, "0");
-  const seconds = String(now.getUTCSeconds()).padStart(2, "0");
-  return `${year}${month}${day}T${hours}${minutes}${seconds}Z`;
+/** `/`, `\` and `:` become `_`: an export file name can never escape its directory. */
+function sanitizeForFilename(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]/g, "_");
 }
 
-/**
- * Tool 6: Export session
- */
-const session_export = tool({
-  description:
-    "Export a session as Markdown or JSON and WRITE it to a file under <project>/.opencode/exports/<sessionId>-<timestamp>.<ext> (also returns the content). Not read-only: it creates a file in the project.",
-  args: {
-    sessionId: tool.schema.string().describe("Session ID to export"),
-    format: tool.schema
-      .enum(["markdown", "json"])
-      .optional()
-      .default("markdown")
-      .describe("Export format (default: markdown)"),
-    includeMetadata: tool.schema
-      .boolean()
-      .optional()
-      .default(true)
-      .describe("Include session metadata (default: true)"),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-  },
+function compactTimestamp(): string {
+  return new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+}
 
-  async execute(args, context) {
-    try {
-      // `args.format`'s declared default ("markdown") is never applied by the
-      // host — resolve it explicitly (Defect B) so the response's `format`
-      // field never echoes back `undefined`.
-      const format = args.format ?? "markdown";
+function iso(ms: number | undefined): string | null {
+  return typeof ms === "number" && ms > 0 ? new Date(ms).toISOString() : null;
+}
 
-      const session = getSession(args.sessionId);
-      if (!session) {
-        throw new Error(`Session not found: ${args.sessionId}`);
-      }
-
-      const scope = resolveProjectScope("session_export", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      const mismatch = checkSessionInScope("session_export", context.directory, session, scope);
-      if (mismatch) {
-        throw new Error(mismatch);
-      }
-
-      const exportData =
-        format === "json"
-          ? exportAsJSON(args.sessionId, { includeMetadata: args.includeMetadata })
-          : exportAsMarkdown(args.sessionId, { includeMetadata: args.includeMetadata });
-
-      // Determine target directory: use the resolved project's directory if
-      // projectId was explicitly passed and differs from current, otherwise use
-      // the CALL's directory.
-      let targetProjectDirectory = context.directory;
-      if (args.projectId !== undefined && scope.projectId !== null) {
-        const target = listProjects().projects.find((project) => project.id === scope.projectId);
-        if (target) {
-          targetProjectDirectory = target.path;
-        }
-      }
-
-      if (!targetProjectDirectory) {
-        throw new Error("Project directory unavailable for export");
-      }
-
-      const settings = loadSettings(targetProjectDirectory);
-      const exportDir = resolveExportDirectory(settings, targetProjectDirectory);
-
-      // Create export directory recursively if missing.
-      try {
-        mkdirSync(exportDir, { recursive: true });
-      } catch (error) {
-        throw new Error(
-          `Failed to create export directory ${exportDir}: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        );
-      }
-
-      // Generate filename: <sanitized-sessionId>-<timestamp>.<ext>
-      const ext = format === "json" ? "json" : "md";
-      const sanitized = sanitizeSessionIdForFilename(args.sessionId);
-      const timestamp = generateTimestamp();
-      const base = `${sanitized}-${timestamp}`;
-
-      // Write file synchronously, UTF-8. The timestamp only has second
-      // resolution, so two exports of the same session inside one second would
-      // otherwise land on the same name: write with "wx" (fail when the file
-      // already exists) and fall back to `<base>-1`, `<base>-2`, … so an export
-      // never clobbers an earlier one.
-      let filepath = join(exportDir, `${base}.${ext}`);
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          writeFileSync(filepath, exportData.content, { encoding: "utf8", flag: "wx" });
-          break;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === "EEXIST" && attempt <= MAX_EXPORT_NAME_ATTEMPTS) {
-            filepath = join(exportDir, `${base}-${attempt}.${ext}`);
-            continue;
-          }
-          throw new Error(
-            `Failed to write export to ${filepath}: ${
-              error instanceof Error ? error.message : String(error)
-            }`
-          );
-        }
-      }
-
-      return JSON.stringify(
-        {
-          success: true,
-          sessionId: args.sessionId,
-          format,
-          path: filepath,
-          content: exportData.content,
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Tool 7: Analyze session
- */
-const session_analyze = tool({
-  description: "Analyze session metrics (tokens, cost, tool usage)",
-  args: {
-    sessionId: tool.schema.string().describe("Session ID to analyze"),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-  },
-
-  async execute(args, context) {
-    try {
-      const session = getSession(args.sessionId);
-      if (!session) {
-        throw new Error(`Session not found: ${args.sessionId}`);
-      }
-
-      const scope = resolveProjectScope("session_analyze", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      const mismatch = checkSessionInScope("session_analyze", context.directory, session, scope);
-      if (mismatch) {
-        throw new Error(mismatch);
-      }
-
-      const metrics = analyzeSession(args.sessionId);
-
-      return JSON.stringify(
-        {
-          success: true,
-          sessionId: metrics.sessionId,
-          totalMessages: metrics.totalMessages,
-          tokens: {
-            total: metrics.totalTokens,
-            input: metrics.inputTokens,
-            output: metrics.outputTokens,
-            reasoning: metrics.reasoningTokens,
-            cacheRead: metrics.cacheReadTokens,
-            cacheWrite: metrics.cacheWriteTokens,
-          },
-          cost: `$${metrics.cost.toFixed(4)}`,
-          toolCalls: metrics.toolCalls,
-          toolsUsed: metrics.toolsUsed,
-          parts: metrics.partCounts,
-          durationMs: metrics.duration,
-          formattedReport: formatMetrics(metrics),
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Tool 8: Read transcript (for agents)
- */
-const session_read_transcript = tool({
-  description: "Read full transcript of a session (for agents to review history)",
-  args: {
-    sessionId: tool.schema.string().describe("Session ID to read"),
-    offset: tool.schema
-      .number()
-      .int()
-      .nonnegative()
-      .optional()
-      .describe(
-        "0-based index of the first message to return. When omitted, limit means the last N messages (backward-compatible). When provided, limit means the next N messages starting at offset."
-      ),
-    limit: tool.schema
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .describe(
-        "When offset is omitted: return the last N messages (default: all). When offset is provided: return the next N messages starting at offset (default: all remaining)."
-      ),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-  },
-
-  async execute(args, context) {
-    try {
-      const session = getSession(args.sessionId);
-      if (!session) {
-        throw new Error(`Session not found: ${args.sessionId}`);
-      }
-
-      const scope = resolveProjectScope(
-        "session_read_transcript",
-        context.directory,
-        args.projectId
-      );
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      const mismatch = checkSessionInScope(
-        "session_read_transcript",
-        context.directory,
-        session,
-        scope
-      );
-      if (mismatch) {
-        throw new Error(mismatch);
-      }
-
-      let allMessages = getSessionMessages(args.sessionId);
-      const totalMessages = allMessages.length;
-
-      let messages = allMessages;
-
-      // Pagination logic:
-      // - offset omitted: limit means "last N messages" (backward-compatible)
-      // - offset provided: limit means "next N messages starting at offset"
-      if (args.offset !== undefined) {
-        // offset provided: slice from offset to offset+limit
-        const end = args.limit ? args.offset + args.limit : undefined;
-        messages = allMessages.slice(args.offset, end);
-      } else if (args.limit && args.limit > 0) {
-        // offset omitted, limit provided: last N messages
-        messages = allMessages.slice(-args.limit);
-      }
-
-      const transcript = messages
-        .map((m) => `[${m.role.toUpperCase()}]\n${m.content}`)
-        .join("\n\n---\n\n");
-
-      return JSON.stringify(
-        {
-          success: true,
-          sessionId: args.sessionId,
-          totalMessages,
-          offset: args.offset ?? 0,
-          messageCount: messages.length,
-          transcript,
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Minimal structural view of the SDK client — only what `session_delete` and
- * `session_handoff` use. Declared locally so this module never imports SDK
- * types (same idiom as `LogClient` in ../runtime/logger.ts).
- *
- * Verified against `@opencode-ai/sdk` 1.18.31's generated types
- * (`dist/gen/sdk.gen.d.ts` class `Session`, `dist/gen/types.gen.d.ts`
- * `SessionCreateData`/`SessionCreateResponses`/`Session`/`SessionMessagesData`/
- * `SessionMessagesResponses`/`SessionPromptAsyncData`/`SessionPromptAsyncResponses`):
- *   create<ThrowOnError extends boolean = false>(options?: Options<SessionCreateData, ThrowOnError>):
- *     RequestResult<SessionCreateResponses, SessionCreateErrors, ThrowOnError, "fields">
- *   type SessionCreateData = { body?: { parentID?: string; title?: string }; query?: { directory?: string } }
- *   type SessionCreateResponses = { 200: Session }  // Session has at least `id: string`
- *   messages<ThrowOnError extends boolean = false>(options: Options<SessionMessagesData, ThrowOnError>):
- *     RequestResult<SessionMessagesResponses, SessionMessagesErrors, ThrowOnError, "fields">
- *   type SessionMessagesData = { path: { id: string }; query?: { directory?: string; limit?: number } }
- *   type SessionMessagesResponses = { 200: Array<{ info: Message; parts: Array<Part> }> }  // types.gen.d.ts:2234-2242
- *   // `Message = UserMessage | AssistantMessage`; only `AssistantMessage` carries
- *   // `role: "assistant"`, `providerID: string`, `modelID: string` (types.gen.d.ts:98-110).
- *   // `Part` is a union (types.gen.d.ts:345-...); only `TextPart` matters here:
- *   // `type TextPart = { id, sessionID, messageID, type: "text", text: string, ... }`
- *   // (types.gen.d.ts:142-157) — the hop-marker scan reads `parts[].type === "text"` /
- *   // `parts[].text`, ignoring every other part type (reasoning, file, tool, ...).
- *   promptAsync<ThrowOnError extends boolean = false>(options: Options<SessionPromptAsyncData, ThrowOnError>):
- *     RequestResult<SessionPromptAsyncResponses, SessionPromptAsyncErrors, ThrowOnError, "fields">
- *   type SessionPromptAsyncData = { path: { id: string }; body?: { model?: { providerID: string; modelID: string };
- *     agent?: string; parts: Array<TextPartInput | ...> }; query?: { directory?: string } }
- *     // url: "/session/{id}/prompt_async" (types.gen.d.ts:2329-2353)
- *   type SessionPromptAsyncResponses = { 204: void }  // "Prompt accepted" — no data payload (types.gen.d.ts:2366-2371)
- *   // Chosen over the sibling `prompt` (POST /session/{id}/message): sdk.gen.d.ts's own doc comment for
- *   // `promptAsync` says "start if needed and return immediately" (sdk.gen.d.ts:180-182); `prompt`'s doc
- *   // comment omits that qualifier (sdk.gen.d.ts:172-174) and its 200 response is the FINISHED
- *   // `AssistantMessage` (types.gen.d.ts:2281-2289), i.e. it blocks until the turn completes — unsuitable here.
- *
- * The real call is a hey-api `RequestResult` with `responseStyle: "fields"` and
- * `throwOnError: false`, i.e. it resolves to `{ data, error, request, response }`
- * where exactly one of `data` / `error` is set. Only `data` and `error` matter.
- */
-interface SessionClient {
-  session: {
-    delete: (options: { path: { id: string } }) => Promise<{
-      data?: boolean;
-      error?: unknown;
-    }>;
-    create: (options: {
-      body?: { parentID?: string; title?: string };
-      query?: { directory?: string };
-    }) => Promise<{
-      data?: { id: string; projectID: string; directory: string; title: string };
-      error?: unknown;
-    }>;
-    messages: (options: { path: { id: string } }) => Promise<{
-      data?: Array<{
-        info: { role?: string; providerID?: string; modelID?: string };
-        parts?: Array<{ type?: string; text?: string }>;
-      }>;
-      error?: unknown;
-    }>;
-    promptAsync: (options: {
-      path: { id: string };
-      body: {
-        model?: { providerID: string; modelID: string };
-        agent?: string;
-        parts: Array<{ type: "text"; text: string }>;
-      };
-      query?: { directory?: string };
-    }) => Promise<{
-      data?: void;
-      error?: unknown;
-    }>;
-  };
-  // `client.app.agents()` (GET /agent): lists the agents configured for the
-  // instance selected by `query.directory`. Optional: only used by
-  // `session_handoff` to validate `agent`, and skipped when absent.
-  app?: {
-    agents: (options?: { query?: { directory?: string } }) => Promise<{
-      data?: HandoffAgentEntry[];
-      error?: unknown;
-    }>;
+function summarizeSession(session: SessionInfo): Record<string, unknown> {
+  return {
+    id: session.id,
+    title: session.title ?? null,
+    projectId: session.projectID,
+    directory: session.location?.directory ?? null,
+    parentId: session.parentID ?? null,
+    created: iso(session.time?.created),
+    updated: iso(session.time?.updated),
+    archived: typeof session.time?.archived === "number",
+    cost: typeof session.cost === "number" ? session.cost.toFixed(4) : null,
+    tokens: session.tokens
+      ? session.tokens.input + session.tokens.output + session.tokens.reasoning
+      : null,
   };
 }
 
-/**
- * One `client.app.agents` entry, reduced to what `session_handoff` reads.
- * A valid handoff target has `mode !== "subagent"` and `hidden !== true`;
- * missing fields count as valid ("primary"/"all" are valid too).
- */
-interface HandoffAgentEntry {
-  name: string;
-  mode?: string;
-  hidden?: boolean;
+/** Highest hop recorded in `metadata["session-manager"].hop` (0 when absent). */
+function metadataHop(session: SessionInfo): number {
+  const entry = (session.metadata as Record<string, unknown> | undefined)?.[METADATA_KEY];
+  const hop = (entry as { hop?: unknown } | undefined)?.hop;
+  return typeof hop === "number" && Number.isInteger(hop) && hop > 0 ? hop : 0;
 }
 
-/** Set once, inside the plugin factory — the only place the SDK client exists. */
-let sessionClient: SessionClient | null = null;
-
-/** Attach the SDK client once plugin input is available. */
-function setSessionClient(client: SessionClient | null): void {
-  sessionClient = client;
-}
-
-/**
- * Validate a `session_handoff` `model` argument: a single string, split on
- * the FIRST "/", with both halves non-empty. Returns `null` when the shape is
- * invalid (empty provider, empty model, or no "/" at all).
- */
-function parseProviderModel(value: string): { providerID: string; modelID: string } | null {
-  const slash = value.indexOf("/");
-  if (slash <= 0 || slash === value.length - 1) {
-    return null;
-  }
-  return { providerID: value.slice(0, slash), modelID: value.slice(slash + 1) };
-}
-
-/** A single message from `SessionClient.session.messages`'s response array. */
-type SessionHistoryMessage = {
-  info: { role?: string; providerID?: string; modelID?: string };
-  parts?: Array<{ type?: string; text?: string }>;
-};
-
-/**
- * Extract the CALLING session's current model out of its already-fetched
- * message history by scanning backwards for the newest assistant message's
- * `providerID`/`modelID` (mirrors `opencode-git-worktree`'s
- * `resolveCallerAgentAndModel`; the agent half comes from `ToolContext.agent`
- * instead — see docs/adr/0005_handoff_agent_inheritance.md). Returns `null`
- * when no assistant message is found, or the newest one is missing those fields, so
- * `session_handoff` can hard-error instead of silently defaulting.
- */
-function extractModelFromMessages(
-  messages: SessionHistoryMessage[]
-): { providerID: string; modelID: string } | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const info = messages[i]?.info;
-    if (info?.role !== "assistant") continue;
-    if (info.providerID && info.modelID) {
-      return { providerID: info.providerID, modelID: info.modelID };
-    }
-    return null;
-  }
-  return null;
-}
-
-/** Matches the hop marker `session_handoff` appends to every sent prompt. */
-const HOP_MARKER_PATTERN = /\[session-manager:hop=(\d+)\/(\d+)\]/g;
-
-/**
- * Scan every text part of every message in an already-fetched history for
- * the `[session-manager:hop=<N>/<MAX>]` marker, returning the MAXIMUM `<N>`
- * found (0 when no marker is present). `<MAX>` is not read here — the caller
- * always enforces its own, current `maxHops` setting instead of whatever was
- * baked into an old marker.
- */
-function scanHighestHop(messages: SessionHistoryMessage[]): number {
+/** Highest `[session-manager:hop=N/MAX]` marker in any text of the given entries (V1 chains). */
+function scanMarkerHop(texts: string[]): number {
   let highest = 0;
-  for (const message of messages) {
-    for (const part of message.parts ?? []) {
-      if (part.type !== "text" || typeof part.text !== "string") continue;
-      for (const match of part.text.matchAll(HOP_MARKER_PATTERN)) {
-        const value = Number(match[1]);
-        if (value > highest) {
-          highest = value;
-        }
-      }
+  for (const text of texts) {
+    for (const match of text.matchAll(HOP_MARKER_PATTERN)) {
+      const value = Number(match[1]);
+      if (value > highest) highest = value;
     }
   }
   return highest;
 }
 
-/** Best-effort human message out of a 400 `BadRequestError` / 404 `NotFoundError`. */
-function describeSdkError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (error && typeof error === "object") {
-    const data = (error as { data?: unknown }).data;
-    if (data && typeof data === "object") {
-      const message = (data as { message?: unknown }).message;
-      if (typeof message === "string" && message.length > 0) {
-        return message;
-      }
+// ------------------------------------------------------------------ schemas
+
+const SESSION_ID_PROPERTY = { type: "string", description: "Session ID" } as const;
+
+const FILTER_PROPERTY = {
+  type: "array",
+  items: { type: "string", enum: [...ENTRY_KINDS] },
+  description:
+    "Only keep these entry kinds (default: all). Assistant tool calls are the separate kind \"tool\".",
+} as const;
+
+const PROJECT_ID_PROPERTY = {
+  type: "string",
+  description:
+    "Project ID to scope to (defaults to the calling session's project). Another project needs " +
+    "crossProject.enabled plus the tool's crossProject.tools flag in the global ~/.config/opencode/session-manager.jsonc. " +
+    "Sessions outside the resolved project are always dropped from the result.",
+} as const;
+
+// ------------------------------------------------------------------ plugin
+
+async function setup(ctx: PluginContext): Promise<void> {
+  const pluginDirectory = ctx.location.directory;
+
+  // No client.app.log in V2: own JSON-lines file (plan SM.2). A string
+  // `logFile` in the project config replaces the default path, but only
+  // under the default log directory or `<project>/.opencode/`: a project
+  // file must not make the plugin append to arbitrary paths.
+  const loggerConfig = readLoggerConfig(pluginDirectory);
+  const defaultPath = defaultLogFilePath();
+  let logPath = defaultPath;
+  let rejectedLogFile: string | null = null;
+  if (typeof loggerConfig.logFile === "string" && loggerConfig.logFile.length > 0) {
+    const requested = resolve(pluginDirectory, loggerConfig.logFile);
+    const allowedRoots = [dirname(defaultPath), join(pluginDirectory, ".opencode")];
+    if (allowedRoots.some((root) => requested !== resolve(root) && isInsideDirectory(requested, root))) {
+      logPath = requested;
+    } else {
+      rejectedLogFile = requested;
     }
+  }
+  configureLogger({ directory: pluginDirectory, sink: createFileSink(logPath), logFile: false });
+  if (rejectedLogFile !== null) {
+    logWarn("Ignoring logFile outside the allowed log directories; using the default log file", {
+      logFile: rejectedLogFile,
+      allowed: `${dirname(defaultPath)} or ${join(pluginDirectory, ".opencode")}`,
+    });
+  }
+
+  /** The calling session, read fresh per call. Throws (fail closed) when unreadable. */
+  async function loadCaller(toolCtx: ToolCallContext, toolName: string): Promise<SessionInfo & { scope: CallerScope }> {
+    const sessionID = toolCtx?.sessionID;
+    if (typeof sessionID !== "string" || sessionID === "") {
+      throw new Error(`Refusing ${toolName}: the tool context carries no session id`);
+    }
+    let caller: SessionInfo;
     try {
-      return JSON.stringify(error);
-    } catch {
-      return String(error);
+      caller = await ctx.session.get({ sessionID });
+    } catch (error) {
+      throw new Error(
+        `Refusing ${toolName}: could not read the calling session ${sessionID} to resolve the ` +
+          `current project: ${errorMessage(error)}`
+      );
+    }
+    return {
+      ...caller,
+      scope: {
+        sessionID: caller.id,
+        projectID: caller.projectID,
+        directory: caller.location?.directory ?? pluginDirectory,
+      },
+    };
+  }
+
+  /**
+   * Load a target session and enforce the cross-project rule against the
+   * caller. "Missing", "unreadable" and "another project, not allowed" all
+   * give the same message (no existence oracle, ADR 0004 amendment).
+   */
+  async function loadScopedSession(
+    toolName: string,
+    caller: { scope: CallerScope },
+    sessionID: string
+  ): Promise<SessionInfo> {
+    let session: SessionInfo;
+    try {
+      session = await ctx.session.get({ sessionID });
+    } catch (error) {
+      logDebug(`${toolName}: session.get failed for the target`, { sessionID, error: errorMessage(error) });
+      throw new Error(sessionNotAccessibleMessage(toolName, caller.scope, sessionID));
+    }
+    if (checkProjectAccess(toolName, caller.scope, session.projectID, `Session ${sessionID}`) !== null) {
+      throw new Error(sessionNotAccessibleMessage(toolName, caller.scope, sessionID));
+    }
+    return session;
+  }
+
+  /** Permission prompt for a cross-project export or handoff (ADR 0004 amendment 2026-10-20). */
+  async function assertCrossProject(
+    toolCtx: ToolCallContext,
+    action: "session_export" | "session_handoff",
+    callerProjectID: string,
+    targetProjectID: string,
+    sessionID: string,
+    extra: Record<string, unknown>
+  ): Promise<void> {
+    await assertPermission(toolCtx, action, [`${callerProjectID} -> ${targetProjectID}:${sessionID}`], {
+      callerProjectID,
+      targetProjectID,
+      sessionID,
+      crossProject: true,
+      ...extra,
+    });
+  }
+
+  /** `ctx.permission.assert`, with the tool call as source. A rejection is rethrown untouched. */
+  async function assertPermission(
+    toolCtx: ToolCallContext,
+    action: string,
+    resources: string[],
+    metadata: Record<string, unknown>
+  ): Promise<void> {
+    try {
+      await ctx.permission.assert({
+        sessionID: toolCtx.sessionID,
+        ...(toolCtx.agent ? { agent: toolCtx.agent } : {}),
+        action,
+        resources,
+        metadata,
+        ...(toolCtx.messageID && toolCtx.id
+          ? { source: { type: "tool" as const, messageID: toolCtx.messageID, id: toolCtx.id } }
+          : {}),
+      });
+    } catch (error) {
+      logWarn(`${action} refused by permission`, { resources: resources.join(","), error: errorMessage(error) });
+      throw new PermissionRejected(error);
     }
   }
-  return String(error);
+
+  function requireList(): SessionListFn {
+    const list = getSessionList(ctx);
+    if (!list) throw new Error(SESSION_LIST_GAP_MESSAGE);
+    return list;
+  }
+
+  /** Resolve the project a list/search call targets, enforcing cross-project access. */
+  function resolveListProject(toolName: string, caller: { scope: CallerScope }, args: Args): string {
+    const requested = optionalString(args, "projectId");
+    const project = requested ?? caller.scope.projectID;
+    const denied = checkProjectAccess(toolName, caller.scope, project, `Project ${project}`);
+    if (denied) throw new Error(denied);
+    return project;
+  }
+
+  async function readEntries(sessionID: string) {
+    const messages = await ctx.session.context({ sessionID });
+    return { messages, entries: toEntries(messages) };
+  }
+
+  // ---------------------------------------------------------------- tools
+
+  const tools: ToolDefinition[] = [
+    {
+      name: "session_get_current_id",
+      description: "Get the session ID (plus project ID and directory) of the session running this tool",
+      input: { type: "object", properties: {}, additionalProperties: false },
+      async execute(_args, toolCtx) {
+        const sessionId = toolCtx?.sessionID;
+        if (typeof sessionId !== "string" || sessionId === "") {
+          return failure(new Error("The tool context carries no session id"));
+        }
+        try {
+          const session = await ctx.session.get({ sessionID: sessionId });
+          return success({
+            sessionId,
+            projectId: session.projectID,
+            directory: session.location?.directory ?? null,
+          });
+        } catch (error) {
+          // The id itself comes from the tool context and is always known.
+          logDebug("session_get_current_id: session.get failed", { error: errorMessage(error) });
+          return success({ sessionId, projectId: null, directory: null });
+        }
+      },
+    },
+
+    {
+      name: "session_read_transcript",
+      description:
+        "Read a session's transcript for agents. Covers the context window only (messages since the " +
+        "latest compaction; see `compacted`).",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: SESSION_ID_PROPERTY,
+          offset: {
+            type: "integer",
+            minimum: 0,
+            description:
+              "0-based index of the first entry. When omitted, limit means the last N entries; when given, the next N from offset.",
+          },
+          limit: { type: "integer", minimum: 1, description: "Maximum entries to return (default: all)" },
+          filter: FILTER_PROPERTY,
+        },
+        required: ["sessionId"],
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const sessionId = requireString(args, "sessionId");
+          const offset = optionalInt(args, "offset", 0);
+          const limit = optionalInt(args, "limit", 1);
+          const filter = parseFilter(args.filter);
+          if (!filter.ok) throw new Error(filter.error);
+
+          const caller = await loadCaller(toolCtx, "session_read_transcript");
+          await loadScopedSession("session_read_transcript", caller, sessionId);
+          const { messages, entries } = await readEntries(sessionId);
+          const all = filterEntries(entries, filter.kinds);
+
+          let selected = all;
+          if (offset !== undefined) {
+            selected = all.slice(offset, limit !== undefined ? offset + limit : undefined);
+          } else if (limit !== undefined) {
+            selected = all.slice(-limit);
+          }
+
+          return success({
+            sessionId,
+            scope: "context",
+            compacted: hasCompaction(messages),
+            totalEntries: all.length,
+            offset: offset ?? Math.max(0, all.length - selected.length),
+            entryCount: selected.length,
+            transcript: renderText(selected),
+          });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    },
+
+    {
+      name: "session_export",
+      description:
+        "Export a session as Markdown or JSON and WRITE it to <project>/.opencode/exports/<sessionId>-<timestamp>.<ext> " +
+        "of the CALLING session's project (also returns the content). Covers the context window only (messages since " +
+        "the latest compaction). Another project's session needs the user's permission.",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: SESSION_ID_PROPERTY,
+          format: { type: "string", enum: ["markdown", "json"], description: "Export format (default: markdown)" },
+          includeMetadata: { type: "boolean", description: "Include session metadata (default: true)" },
+          filter: FILTER_PROPERTY,
+        },
+        required: ["sessionId"],
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const sessionId = requireString(args, "sessionId");
+          const format = args.format ?? "markdown";
+          if (format !== "markdown" && format !== "json") {
+            throw new Error('Invalid "format": expected "markdown" or "json"');
+          }
+          const includeMetadata = optionalBoolean(args, "includeMetadata", true);
+          const filter = parseFilter(args.filter);
+          if (!filter.ok) throw new Error(filter.error);
+
+          const caller = await loadCaller(toolCtx, "session_export");
+          const session = await loadScopedSession("session_export", caller, sessionId);
+
+          // Always the CALLER's export directory, from the caller's settings:
+          // a cross-project export never writes into the target's tree nor
+          // follows the target's export.directory.
+          const exportDir = resolveExportDirectory(loadSettings(caller.scope.directory), caller.scope.directory);
+
+          // Cross-project export copies another project's transcript to disk:
+          // ask first. Same project stays unprompted.
+          if (session.projectID !== caller.scope.projectID) {
+            await assertCrossProject(toolCtx, "session_export", caller.scope.projectID, session.projectID, sessionId, {
+              title: session.title ?? null,
+              exportDirectory: exportDir,
+              description:
+                `Export session ${sessionId} of project ${session.projectID} into the export directory ` +
+                `of project ${caller.scope.projectID}`,
+            });
+          }
+
+          const { messages, entries } = await readEntries(sessionId);
+          const selected = filterEntries(entries, filter.kinds);
+          const content =
+            format === "json"
+              ? exportJson(session, selected, includeMetadata)
+              : exportMarkdown(session, selected, includeMetadata);
+
+          try {
+            mkdirSync(exportDir, { recursive: true });
+          } catch (error) {
+            throw new Error(`Failed to create export directory ${exportDir}: ${errorMessage(error)}`);
+          }
+
+          const ext = format === "json" ? "json" : "md";
+          const base = `${sanitizeForFilename(sessionId)}-${compactTimestamp()}`;
+          let filepath = join(exportDir, `${base}.${ext}`);
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              writeFileSync(filepath, content, { encoding: "utf8", flag: "wx" });
+              break;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "EEXIST" && attempt <= MAX_EXPORT_NAME_ATTEMPTS) {
+                filepath = join(exportDir, `${base}-${attempt}.${ext}`);
+                continue;
+              }
+              throw new Error(`Failed to write export to ${filepath}: ${errorMessage(error)}`);
+            }
+          }
+
+          return success({
+            sessionId,
+            format,
+            scope: "context",
+            compacted: hasCompaction(messages),
+            path: filepath,
+            content,
+          });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    },
+
+    {
+      name: "session_handoff",
+      description:
+        "Hand work off to a NEW top-level session: create it and send the prompt there, then STOP. " +
+        "Agent and model default to the calling session's.",
+      input: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "Title for the created session" },
+          prompt: { type: "string", description: "Handoff prompt, sent verbatim (plus a base-branch line and a hop marker)" },
+          agent: {
+            type: "string",
+            description:
+              "Agent for the new session (default: the calling agent). Subagents and hidden agents are not valid targets.",
+          },
+          model: { type: "string", description: 'Model as "provider/model" (default: the calling session\'s model)' },
+          directory: {
+            type: "string",
+            description:
+              "Absolute directory for the new session (for example a worktree). Default: the main worktree of the calling session's repository, else its directory.",
+          },
+          baseBranch: {
+            type: "string",
+            description: "Base branch to record in the prompt; must exist locally. Default: the main worktree's current branch.",
+          },
+        },
+        required: ["title", "prompt"],
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const title = requireString(args, "title");
+          const prompt = requireString(args, "prompt");
+          const explicitAgent = optionalString(args, "agent");
+          const explicitModel = optionalString(args, "model");
+          const explicitDirectory = optionalString(args, "directory");
+          const explicitBaseBranch = optionalString(args, "baseBranch");
+
+          const caller = await loadCaller(toolCtx, "session_handoff");
+
+          // Hop cap, from the CALLER's settings. 0 disables handoff.
+          const maxHops = loadSettings(caller.scope.directory).handoff.maxHops;
+          if (maxHops === 0) {
+            throw new Error(
+              "Refusing session_handoff: handoff is disabled because handoff.maxHops is 0 in session-manager.jsonc."
+            );
+          }
+
+          // Agent: explicit wins, else the calling agent (ADR 0005).
+          const agentInherited = explicitAgent === undefined;
+          const agentName = (explicitAgent ?? toolCtx.agent ?? caller.agent ?? "").trim();
+          if (agentName === "") {
+            throw new Error(
+              agentInherited
+                ? 'Could not resolve the calling session\'s agent. Pass agent: "<name>" explicitly.'
+                : `Invalid agent "${explicitAgent}": expected a non-empty agent name`
+            );
+          }
+
+          // Hop depth: session metadata (V2) first. Only a session without a
+          // metadata hop (a V1-made chain) falls back to the legacy marker,
+          // read from USER entries only: tool output or assistant text that
+          // quotes a marker must not inflate the count. An unreadable history
+          // is then a hard error: depth unknown = no handoff.
+          const metaHop = metadataHop(caller);
+          let markerHop = 0;
+          if (metaHop === 0) {
+            try {
+              const { entries } = await readEntries(caller.id);
+              markerHop = scanMarkerHop(entries.filter((entry) => entry.kind === "user").map((entry) => entry.text));
+            } catch (error) {
+              throw new Error(
+                "Refusing session_handoff: could not read this session's messages to determine the " +
+                  `handoff depth: ${errorMessage(error)}`
+              );
+            }
+          }
+          const currentHop = Math.max(metaHop, markerHop);
+          const newHop = currentHop + 1;
+          if (newHop > maxHops) {
+            throw new Error(
+              `Refusing session_handoff: this session is already ${currentHop} handoff hop(s) deep and ` +
+                `handoff.maxHops is ${maxHops}. Raise handoff.maxHops in session-manager.jsonc if a longer chain is intentional.`
+            );
+          }
+
+          // Model: explicit "provider/model" wins, else the caller's model.
+          let model: { id: string; providerID: string; variant?: string };
+          if (explicitModel !== undefined) {
+            const parsed = parseProviderModel(explicitModel);
+            if (!parsed) {
+              throw new Error(
+                `Invalid model "${explicitModel}": expected "provider/model" with a non-empty provider and model`
+              );
+            }
+            model = parsed;
+          } else if (caller.model) {
+            model = {
+              id: caller.model.id,
+              providerID: caller.model.providerID,
+              ...(caller.model.variant ? { variant: caller.model.variant } : {}),
+            };
+          } else {
+            throw new Error(
+              'Could not resolve the calling session\'s model. Pass model: "provider/model" explicitly.'
+            );
+          }
+          const modelString = `${model.providerID}/${model.id}`;
+
+          // Target directory: explicit, else the main worktree (Epic F2), else the caller's directory.
+          let targetDirectory: string;
+          if (explicitDirectory !== undefined) {
+            if (!isAbsolute(explicitDirectory)) {
+              throw new Error(`Invalid directory "${explicitDirectory}": expected an absolute path`);
+            }
+            targetDirectory = resolve(explicitDirectory);
+          } else {
+            const main = getMainWorktreePath(caller.scope.directory);
+            targetDirectory = resolve(main ?? caller.scope.directory);
+          }
+          if (isFilesystemRoot(targetDirectory)) {
+            throw new Error(`Refusing session_handoff: target directory ${targetDirectory} is a filesystem root`);
+          }
+          if (!isExistingDirectory(targetDirectory)) {
+            throw new Error(`Refusing session_handoff: target directory not found on disk: ${targetDirectory}`);
+          }
+
+          // Pre-create guard: without cross-project access, an explicit
+          // directory must stay inside the caller's directory or its main
+          // worktree. The post-create projectID check below stays as backstop.
+          if (
+            explicitDirectory !== undefined &&
+            !isCrossProjectAllowed("session_handoff", loadSettings(caller.scope.directory))
+          ) {
+            const roots = [caller.scope.directory, getMainWorktreePath(caller.scope.directory)].filter(
+              (root): root is string => typeof root === "string" && root.length > 0
+            );
+            if (!roots.some((root) => isInsideDirectory(targetDirectory, root))) {
+              throw new Error(
+                `Refusing session_handoff: ${targetDirectory} is outside the current project ` +
+                  `(${roots.map((root) => resolve(root)).join(" or ")}). ` +
+                  "Cross-project handoff needs crossProject.enabled and crossProject.tools.session_handoff in the global " +
+                  "~/.config/opencode/session-manager.jsonc."
+              );
+            }
+          }
+
+          // Agent validation against the target location, before create.
+          let agentList;
+          try {
+            agentList = await ctx.agent.list({ location: { directory: targetDirectory } });
+          } catch (error) {
+            throw new Error(`Could not verify agent "${agentName}": agent lookup failed (${errorMessage(error)}).`);
+          }
+          const agents = Array.isArray(agentList?.data) ? agentList.data : [];
+          const valid = agents.filter((entry) => entry.mode !== "subagent" && entry.hidden !== true);
+          const match = valid.find((entry) => entry.id === agentName || entry.name === agentName);
+          if (!match) {
+            const known = agents.some((entry) => entry.id === agentName || entry.name === agentName);
+            const available = valid.length > 0 ? valid.map((entry) => entry.id).join(", ") : "(none)";
+            const reason = known
+              ? `Agent "${agentName}" cannot be used for a handoff: it is a subagent or hidden agent.`
+              : `Unknown agent "${agentName}".`;
+            const hint = agentInherited && valid.length > 0 ? '. Pass agent: "<name>" explicitly.' : "";
+            throw new Error(`${reason} Available agents: ${available} (checked in ${targetDirectory})${hint}`);
+          }
+          const agentID = match.id;
+
+          // Same agent: no prompt (handoff runs unattended). Another agent can
+          // carry other permissions, so a cross-agent handoff asks first.
+          const callerAgent = toolCtx.agent ?? caller.agent;
+          if (agentID !== callerAgent) {
+            await assertPermission(toolCtx, "session_handoff", [agentID], {
+              from: callerAgent ?? null,
+              to: agentID,
+              directory: targetDirectory,
+            });
+          }
+
+          // Base branch (read-only git).
+          let baseBranch: string | null;
+          if (explicitBaseBranch !== undefined) {
+            if (!isGitRepo(targetDirectory)) {
+              throw new Error(
+                `Cannot validate baseBranch "${explicitBaseBranch}": ${targetDirectory} is not a git repository, or git is not installed`
+              );
+            }
+            if (!branchExists(targetDirectory, explicitBaseBranch)) {
+              throw new Error(`Branch "${explicitBaseBranch}" does not exist in ${targetDirectory}`);
+            }
+            baseBranch = explicitBaseBranch;
+          } else {
+            baseBranch = getMainWorktreeBranch(targetDirectory);
+          }
+
+          const sentPrompt =
+            prompt +
+            (baseBranch !== null ? `\n\nBase branch: ${baseBranch}` : "") +
+            `\n\n[session-manager:hop=${newHop}/${maxHops}]`;
+
+          // A new TOP-LEVEL session: no parentID. With one, V2 ignores
+          // `location` (report 22 section 4.3, V2 host.ts:544-550 read at
+          // v2.0.26; UNVERIFIED on 2.0.32) and deleting the caller would
+          // delete the handoff too (UNVERIFIED, ADR 0007 note 12).
+          const created = await ctx.session.create({
+            title,
+            agent: agentID,
+            model,
+            location: { directory: targetDirectory },
+            metadata: { [METADATA_KEY]: { hop: newHop, maxHops, from: caller.id } },
+          });
+          const sessionId = created.id;
+
+          /** Remove the new session; returns a suffix for the error text. */
+          const discard = async (why: string): Promise<string> => {
+            try {
+              await ctx.session.remove({ sessionID: sessionId });
+              return `; session ${sessionId} was removed again`;
+            } catch (error) {
+              logWarn("session_handoff: could not remove the discarded session", {
+                sessionId,
+                why,
+                error: errorMessage(error),
+              });
+              return `; WARNING: session ${sessionId} could not be removed (${errorMessage(error)}), delete it by hand`;
+            }
+          };
+
+          // The project is only known after create (V2 resolves it from the
+          // directory; UNVERIFIED, ADR 0007 note 6).
+          if (created.projectID !== caller.scope.projectID) {
+            if (!isCrossProjectAllowed("session_handoff", loadSettings(caller.scope.directory))) {
+              const removal = await discard("cross-project");
+              throw new Error(
+                (checkProjectAccess("session_handoff", caller.scope, created.projectID, `Target directory ${targetDirectory}`) ??
+                  "Cross-project handoff refused") + removal
+              );
+            }
+            // Allowed by the global settings, but a prompt into another
+            // project still needs the user's OK (ADR 0004 amendment
+            // 2026-10-20). Same-project handoff stays unprompted (ADR 0006).
+            // Rejected: remove the new session, then rethrow untouched.
+            try {
+              await assertCrossProject(toolCtx, "session_handoff", caller.scope.projectID, created.projectID, sessionId, {
+                from: caller.id,
+                agent: agentID,
+                directory: targetDirectory,
+                description:
+                  `Hand off from session ${caller.id} of project ${caller.scope.projectID} to new session ` +
+                  `${sessionId} in project ${created.projectID}`,
+              });
+            } catch (error) {
+              await discard("cross-project permission rejected");
+              throw error;
+            }
+          }
+
+          // Starts the new session's agent loop and returns without waiting
+          // for the turn (UNVERIFIED, ADR 0007 note 11).
+          try {
+            await ctx.session.prompt({ sessionID: sessionId, text: sentPrompt });
+          } catch (error) {
+            const removal = await discard("prompt failed");
+            throw new Error(
+              `Session ${sessionId} was created but sending the prompt failed: ${errorMessage(error)}${removal}`
+            );
+          }
+
+          return success({
+            instruction: "STOP NOW",
+            message: `New session ${sessionId} created on model ${modelString}; the prompt has been sent and work continues in that session.`,
+            sessionId,
+            title,
+            agent: agentID,
+            model: modelString,
+            directory: targetDirectory,
+            projectId: created.projectID,
+            baseBranch,
+            hop: newHop,
+            maxHops,
+            sentPrompt,
+          });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    },
+
+    {
+      name: "session_delete",
+      description:
+        "Delete a session PERMANENTLY, with all its child sessions. Needs force:true and the user's permission; " +
+        "never deletes the calling session or one of its parents.",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: SESSION_ID_PROPERTY,
+          force: { type: "boolean", description: "Must be true to confirm permanent, irreversible deletion" },
+        },
+        required: ["sessionId", "force"],
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
+        try {
+          const target = requireString(args, "sessionId");
+          if (args.force !== true) {
+            throw new Error(`Refusing to delete ${target}: pass force:true to confirm permanent deletion`);
+          }
+
+          const caller = await loadCaller(toolCtx, "session_delete");
+          if (target === caller.id) {
+            throw new Error("Refusing to delete the calling session itself");
+          }
+
+          // V2 removes recursively: deleting an ancestor would delete the caller.
+          let parentID = caller.parentID;
+          for (let depth = 0; parentID && depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+            if (parentID === target) {
+              throw new Error(`Refusing to delete ${target}: it is a parent of the calling session`);
+            }
+            let parent: SessionInfo;
+            try {
+              parent = await ctx.session.get({ sessionID: parentID });
+            } catch (error) {
+              throw new Error(
+                `Refusing to delete ${target}: could not verify the calling session's parents (${errorMessage(error)})`
+              );
+            }
+            parentID = parent.parentID;
+          }
+          if (parentID) {
+            throw new Error(`Refusing to delete ${target}: the calling session's parent chain is too deep to verify`);
+          }
+
+          const session = await loadScopedSession("session_delete", caller, target);
+
+          // TODO(SM.gap): the child count needs ctx.session.list. Without it the
+          // recursive scope of the delete is unknown, so refuse (fail closed).
+          const list = getSessionList(ctx);
+          if (!list) {
+            throw new Error(
+              `Refusing to delete ${target}: its child sessions (deleted recursively) cannot be counted. ${SESSION_LIST_GAP_MESSAGE}`
+            );
+          }
+          const children = await countDescendants(list, target);
+
+          await assertPermission(toolCtx, "session_delete", [target], {
+            title: session.title ?? null,
+            projectID: session.projectID,
+            childSessions: children,
+            recursive: true,
+          });
+
+          // Removes the children too (UNVERIFIED, ADR 0007 note 12).
+          await ctx.session.remove({ sessionID: target });
+          logWarn("session deleted (permanent)", { sessionId: target, childSessions: children });
+
+          return success({
+            message: `Session ${target} deleted with ${children} child session(s)`,
+            sessionId: target,
+            childSessionsDeleted: children,
+          });
+        } catch (error) {
+          return failure(error, sessionId ? { sessionId } : {});
+        }
+      },
+    },
+
+    {
+      name: "session_analyze",
+      description: "Analyze a session: cost, tokens, outcome, duration, plus message and tool counts of the context window",
+      input: {
+        type: "object",
+        properties: { sessionId: SESSION_ID_PROPERTY },
+        required: ["sessionId"],
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const sessionId = requireString(args, "sessionId");
+          const caller = await loadCaller(toolCtx, "session_analyze");
+          const session = await loadScopedSession("session_analyze", caller, sessionId);
+          const messages = await ctx.session.context({ sessionID: sessionId });
+          const metrics = analyzeSession(session, messages);
+          return success({
+            ...metrics,
+            cost: `$${metrics.cost.toFixed(4)}`,
+            formattedReport: formatMetrics(metrics),
+          });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    },
+
+    {
+      name: "session_list",
+      description:
+        "List sessions of the current project, newest first by default. Needs a host with ctx.session.list " +
+        "(not in OpenCode 2.0.32: the tool then reports the gap).",
+      input: {
+        type: "object",
+        properties: {
+          limit: { type: "integer", minimum: 1, description: "Maximum sessions per page (default 20)" },
+          order: { type: "string", enum: ["asc", "desc"], description: "Sort order (default desc)" },
+          cursor: { type: "string", description: "Cursor from a previous page's nextCursor" },
+          parentId: { type: "string", description: "Only the child sessions of this session" },
+          projectId: PROJECT_ID_PROPERTY,
+        },
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const limit = optionalInt(args, "limit", 1, 20) as number;
+          const order = optionalOrder(args);
+          const cursor = optionalString(args, "cursor");
+          const parentID = optionalString(args, "parentId");
+          const caller = await loadCaller(toolCtx, "session_list");
+          const project = resolveListProject("session_list", caller, args);
+          const list = requireList();
+          const page = await list({
+            limit,
+            order,
+            project,
+            ...(cursor ? { cursor } : {}),
+            ...(parentID ? { parentID } : {}),
+          });
+          const { kept, filteredOut } = keepProject(page?.data, project);
+          return success({
+            projectId: project,
+            sessions: kept.map(summarizeSession),
+            count: kept.length,
+            ...(filteredOut > 0 ? { filteredOut } : {}),
+            nextCursor: page?.cursor?.next ?? null,
+          });
+        } catch (error) {
+          return failure(error, { sessions: [] });
+        }
+      },
+    },
+
+    {
+      name: "session_search",
+      description:
+        "Search sessions of the current project by TITLE (substring match; message content is not searched). " +
+        "Needs a host with ctx.session.list (not in OpenCode 2.0.32: the tool then reports the gap).",
+      input: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Text to find in session titles" },
+          limit: { type: "integer", minimum: 1, description: "Maximum results (default 50)" },
+          projectId: PROJECT_ID_PROPERTY,
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const query = requireString(args, "query");
+          const limit = optionalInt(args, "limit", 1, 50) as number;
+          const caller = await loadCaller(toolCtx, "session_search");
+          const project = resolveListProject("session_search", caller, args);
+          const list = requireList();
+          const page = await list({ search: query, limit, project });
+          const { kept, filteredOut } = keepProject(page?.data, project);
+          return success({
+            query,
+            searched: "title",
+            projectId: project,
+            sessions: kept.map(summarizeSession),
+            count: kept.length,
+            ...(filteredOut > 0 ? { filteredOut } : {}),
+          });
+        } catch (error) {
+          return failure(error, { sessions: [] });
+        }
+      },
+    },
+
+    {
+      name: "notify_session",
+      description:
+        "Send a prompt to an EXISTING session (not the calling one). Needs the user's permission; another " +
+        "project additionally needs crossProject.tools.notify_session in the global ~/.config/opencode/session-manager.jsonc.",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: SESSION_ID_PROPERTY,
+          text: { type: "string", description: "Prompt text to send" },
+          projectId: {
+            type: "string",
+            description: "Optional guard: the project the target session must belong to (defaults to the current project rules)",
+          },
+        },
+        required: ["sessionId", "text"],
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const sessionId = requireString(args, "sessionId");
+          const text = requireString(args, "text");
+          const expectedProject = optionalString(args, "projectId");
+          const caller = await loadCaller(toolCtx, "notify_session");
+          if (sessionId === caller.id) {
+            throw new Error("Refusing notify_session: the target is the calling session itself");
+          }
+          // Scope first: the project guard below may name the target's
+          // project only once the caller is allowed to reach it.
+          const target = await loadScopedSession("notify_session", caller, sessionId);
+          if (expectedProject !== undefined && target.projectID !== expectedProject) {
+            throw new Error(`Session ${sessionId} belongs to project ${target.projectID}, not ${expectedProject}`);
+          }
+
+          // The user sees who sends what before the prompt reaches the session.
+          await assertPermission(toolCtx, "notify_session", [sessionId], {
+            title: target.title ?? null,
+            projectID: target.projectID,
+            from: caller.id,
+            length: text.length,
+            preview: truncate(text, 500),
+          });
+
+          // `delivery` and `metadata` are fields of the installed client
+          // `SessionPromptInput` (2.0.32). "queue" waits for the running turn
+          // instead of steering it (UNVERIFIED, ADR 0007 note 11).
+          const inbox = await ctx.session.prompt({
+            sessionID: sessionId,
+            text,
+            delivery: "queue",
+            metadata: { [METADATA_KEY]: { from: caller.id, via: "notify_session" } },
+          });
+          return success({
+            message: `Prompt sent to session ${sessionId}`,
+            sessionId,
+            projectId: target.projectID,
+            messageId: inbox?.id ?? null,
+          });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    },
+
+    {
+      name: "session_rename",
+      description:
+        "Set a session's title, or append \"(done)\" to it. Defaults to the calling session. Renaming another " +
+        "session needs the user's permission.",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string", description: "Session ID (default: the calling session)" },
+          title: { type: "string", description: "New title (default: keep the current title)" },
+          appendDone: { type: "boolean", description: 'Append " (done)" unless the title already ends with it' },
+        },
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const explicitTitle = optionalString(args, "title");
+          const appendDone = optionalBoolean(args, "appendDone", false);
+          if (explicitTitle === undefined && !appendDone) {
+            throw new Error('Nothing to do: pass "title", "appendDone": true, or both');
+          }
+          const caller = await loadCaller(toolCtx, "session_rename");
+          const sessionId = optionalString(args, "sessionId") ?? caller.id;
+          const own = sessionId === caller.id;
+          const target = own ? caller : await loadScopedSession("session_rename", caller, sessionId);
+
+          let title = (explicitTitle ?? target.title ?? "").trim();
+          if (appendDone && !/\(done\)$/.test(title)) {
+            title = `${title} (done)`.trim();
+          }
+          if (title === "") {
+            throw new Error("Refusing session_rename: the resulting title is empty");
+          }
+
+          // Own session: no prompt (agents mark finished work unattended).
+          if (!own) {
+            await assertPermission(toolCtx, "session_rename", [sessionId], {
+              from: target.title ?? null,
+              to: title,
+              projectID: target.projectID,
+            });
+          }
+
+          await ctx.session.update({ sessionID: sessionId, title });
+          return success({ sessionId, previousTitle: target.title ?? null, title });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    },
+  ];
+
+  await ctx.tool.transform((editor) => {
+    for (const definition of tools) {
+      editor.add({
+        name: definition.name,
+        description: definition.description,
+        input: definition.input,
+        options: { codemode: false },
+        execute: (input: unknown, toolCtx: ToolCallContext) =>
+          withLogging(definition, (input ?? {}) as Args, toolCtx),
+      });
+    }
+  });
+
+  logInfo("plugin initialised", { directory: pluginDirectory, tools: tools.length });
 }
 
 /**
- * Tool 9: Delete session, permanently, through the SDK.
- *
- * opencode.db stays read-only (ADR 0002, D2): the deletion is performed by
- * OpenCode itself via `client.session.delete`, never by a DELETE statement here.
+ * Drop every listed session outside `project`. The host `project` filter is
+ * not a guarantee: a live check on 2.1.0 (HTTP API) showed a `cursor`
+ * overriding it, and `cursor` / `parentId` are LLM-supplied. This post-filter
+ * is the scope guarantee (ADR 0004 amendment 2026-10-20).
  */
-const session_delete = tool({
-  description: "Delete a session permanently",
-  args: {
-    sessionId: tool.schema.string().describe("Session ID to delete"),
-    force: tool.schema
-      .boolean()
-      .optional()
-      .default(false)
-      .describe("Must be true to confirm permanent, irreversible deletion"),
-    projectId: tool.schema
-      .string()
-      .optional()
-      .describe("Project ID to scope to (defaults to the current project)"),
-  },
-
-  async execute(args, context) {
-    try {
-      const session = getSession(args.sessionId);
-      if (!session) {
-        throw new Error(`Session not found: ${args.sessionId}`);
-      }
-
-      const scope = resolveProjectScope("session_delete", context.directory, args.projectId);
-      if (!scope.ok) {
-        throw new Error(scope.error);
-      }
-
-      const mismatch = checkSessionInScope("session_delete", context.directory, session, scope);
-      if (mismatch) {
-        throw new Error(mismatch);
-      }
-
-      // Deletion is permanent and irreversible: never act on an unconfirmed call.
-      if (args.force !== true) {
-        throw new Error(
-          `Refusing to delete ${args.sessionId}: pass force:true to confirm permanent deletion`
-        );
-      }
-
-      if (!sessionClient) {
-        throw new Error("SDK client unavailable: the plugin was not initialised");
-      }
-
-      const result = await sessionClient.session.delete({ path: { id: args.sessionId } });
-
-      if (result?.error !== undefined && result.error !== null) {
-        throw new Error(
-          `Delete rejected by OpenCode: ${describeSdkError(result.error)}`
-        );
-      }
-
-      if (result?.data !== true) {
-        throw new Error(`OpenCode did not delete session ${args.sessionId}`);
-      }
-
-      // Audit trail: the only destructive operation in the plugin.
-      logWarn("session deleted (permanent)", { sessionId: args.sessionId });
-
-      return JSON.stringify(
-        {
-          success: true,
-          message: `Session ${args.sessionId} deleted`,
-          sessionId: args.sessionId,
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-          sessionId: args.sessionId,
-        },
-        null,
-        2
-      );
-    }
-  },
-});
+function keepProject(data: SessionInfo[] | undefined, project: string): { kept: SessionInfo[]; filteredOut: number } {
+  const all = Array.isArray(data) ? data : [];
+  const kept = all.filter((session) => session.projectID === project);
+  if (kept.length < all.length) {
+    logWarn("Dropped listed sessions outside the resolved project", { project, filteredOut: all.length - kept.length });
+  }
+  return { kept, filteredOut: all.length - kept.length };
+}
 
 /**
- * Tool 10: Get the current session's own ID.
- *
- * The ID comes straight from the SDK's `ToolContext` (the second argument
- * every tool's `execute` receives), never from an env var or a separate SDK
- * call — see `@opencode-ai/plugin`'s `tool.d.ts`: `ToolContext.sessionID`.
+ * Count every descendant of `sessionID` through `parentID` listing (breadth
+ * first). Not project post-filtered on purpose: `sessionID` is the already
+ * scoped delete target and the cursor comes from the host, not the LLM; the
+ * recursive delete removes every child, so the permission prompt must count
+ * them all (only a number is exposed).
  */
-const session_get_current_id = tool({
-  description: "Get the session ID of the session currently running this tool",
-  args: {},
-
-  async execute(_args, context) {
-    try {
-      return JSON.stringify({ sessionId: context.sessionID }, null, 2);
-    } catch (error) {
-      return JSON.stringify(
-        {
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
-    }
-  },
-});
-
-/**
- * Tool 11: List OpenCode projects (id, path, last activity).
- *
- * Cross-project by nature — it necessarily returns data about every project,
- * not just the current one — so unlike every other tool here it has no
- * "current project" default: it is fully gated on its own cross-project flag,
- * which defaults to `true` (see `DEFAULT_TOOL_FLAGS` in runtime/settings.ts)
- * while every other tool's flag defaults to `false`.
- */
-const session_list_projects = tool({
-  description: "List OpenCode projects (id, path, last activity)",
-  args: {
-    limit: tool.schema
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .default(50)
-      .describe("Maximum number of projects to return (default 50)"),
-    offset: tool.schema
-      .number()
-      .int()
-      .nonnegative()
-      .optional()
-      .default(0)
-      .describe("Number of projects to skip (for pagination)"),
-    pathContains: tool.schema
-      .string()
-      .optional()
-      .describe("Case-insensitive substring match against the project path"),
-  },
-
-  async execute(args, context) {
-    try {
-      // Zod `.default()` is not applied by the host — resolve explicitly
-      // (see Defect B).
-      const limit = args.limit ?? 50;
-      const offset = args.offset ?? 0;
-
-      const settings = loadSettings(context.directory);
-      if (!isCrossProjectAllowed("session_list_projects", settings)) {
-        throw new Error(crossProjectDeniedMessage("session_list_projects"));
+async function countDescendants(list: SessionListFn, sessionID: string): Promise<number> {
+  let count = 0;
+  let pages = 0;
+  const queue = [sessionID];
+  while (queue.length > 0) {
+    const parentID = queue.shift() as string;
+    let cursor: string | undefined;
+    do {
+      if (++pages > MAX_CHILD_PAGES) {
+        throw new Error(`Refusing to delete ${sessionID}: too many child sessions to count safely`);
       }
+      const page = await list({ parentID, limit: 100, ...(cursor ? { cursor } : {}) });
+      const data = Array.isArray(page?.data) ? page.data : [];
+      for (const child of data) {
+        count += 1;
+        queue.push(child.id);
+      }
+      cursor = page?.cursor?.next ?? undefined;
+    } while (cursor);
+  }
+  return count;
+}
 
-      const { projects, total } = listProjects({
-        limit,
-        offset,
-        pathContains: args.pathContains,
-      });
-      const currentProjectId = getProjectIdForDirectory(context.directory);
+/** Free-text arguments never reach the log: only their length does. */
+const REDACTED_ARGS = ["prompt", "text"];
 
-      return JSON.stringify(
-        {
-          success: true,
-          projects,
-          total,
-          truncated: offset + limit < total,
-          currentProjectId,
-        },
-        null,
-        2
-      );
-    } catch (error) {
-      return JSON.stringify(
-        {
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-        },
-        null,
-        2
-      );
+function redactArgs(args: Args): Args {
+  const copy: Args = { ...args };
+  for (const key of REDACTED_ARGS) {
+    if (key in copy) {
+      const value = copy[key];
+      delete copy[key];
+      copy[`${key}Length`] = typeof value === "string" ? value.length : null;
     }
-  },
-});
+  }
+  return copy;
+}
 
-// Export the plugin with all 11 tools
-const plugin: Plugin = async ({ client, directory }) => {
-  // Logs go to OpenCode's own server log via client.app.log. Only the client
-  // is registered here: `directory` is the plugin HOST's launch directory
-  // (see the comment below), not any given call's project, so the log
-  // level/file are re-resolved from EACH call's own `ToolContext.directory`
-  // by `withLogging` -> `configureLoggerForDirectory` instead (Defect D).
-  setLogClient(client as unknown as LogClient);
+/** Log every call with its duration; failures are logged before they propagate. */
+async function withLogging(definition: ToolDefinition, args: Args, toolCtx: ToolCallContext): Promise<ToolResult> {
+  const started = Date.now();
+  logDebug(`tool ${definition.name} invoked`, { args: truncate(redactArgs(args)) });
+  try {
+    const outcome = await definition.execute(args, toolCtx);
+    logInfo(`tool ${definition.name} completed`, { durationMs: Date.now() - started, ok: outcome.metadata.ok });
+    return outcome;
+  } catch (error) {
+    logError(`tool ${definition.name} failed`, { durationMs: Date.now() - started, detail: errorMessage(error) });
+    throw error;
+  }
+}
 
-  // Archive metadata is plugin-owned and lives beside the project, never in
-  // opencode.db (D2). Like the logger above, the index path is resolved per
-  // call from `ToolContext.directory` (`archiveSession` et al.), not here.
+const SessionManagerPlugin = Plugin.define({ id: PLUGIN_ID, setup });
 
-  // session_delete and session_handoff are the only tools that write, and they
-  // write through OpenCode itself — never against opencode.db (D2).
-  setSessionClient(client as unknown as SessionClient);
-
-  // `directory` here is only the plugin HOST's launch directory (the
-  // Desktop server's cwd, or the CLI's cwd at plugin load time) — it is NOT
-  // "the current project" for any given tool call. Every tool below reads
-  // its own call's directory off `ToolContext.directory` instead (Defect A);
-  // this init hook keeps no mutable module-level copy of it.
-  logInfo("plugin initialised", { directory });
-
-  return {
-    tool: {
-      session_list: withLogging("session_list", session_list),
-      session_search: withLogging("session_search", session_search),
-      session_handoff: withLogging("session_handoff", session_handoff),
-      session_archive: withLogging("session_archive", session_archive),
-      session_unarchive: withLogging("session_unarchive", session_unarchive),
-      session_export: withLogging("session_export", session_export),
-      session_analyze: withLogging("session_analyze", session_analyze),
-      session_read_transcript: withLogging(
-        "session_read_transcript",
-        session_read_transcript
-      ),
-      session_delete: withLogging("session_delete", session_delete),
-      session_get_current_id: withLogging("session_get_current_id", session_get_current_id),
-      session_list_projects: withLogging("session_list_projects", session_list_projects),
-    },
-  };
-};
-
-export default plugin;
+export default SessionManagerPlugin;

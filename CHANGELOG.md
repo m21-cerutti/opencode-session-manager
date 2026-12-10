@@ -17,6 +17,115 @@ behaviour for every caller and breaks subagent callers that omit `agent`, so rea
 [BREAKING CHANGES](#breaking-changes) before upgrading. Design record:
 [ADR-0005](docs/adr/0005_handoff_agent_inheritance.md).
 
+### V2 port (OpenCode 2.0.32) - read this first
+
+The plugin is ported to OpenCode V2 as a thin, ctx-only plugin (branch
+`v2-migration`, not merged; design record
+[ADR 0007](docs/adr/0007_v2_session_manager_port.md)). The port supersedes the
+entries below it wherever they mention SQLite, the database, `projectId` on
+`session_handoff`, `session_archive` / `session_unarchive`,
+`session_list_projects`, date or regex search, `client.app.log`, the V1 live
+suite or the 11-tool count: those describe the V1 line, which stays available
+at the git tag `pre-v2-migration`. Everything that needs a live V2 host is
+UNVERIFIED (see [Known gaps (V2 port)](#known-gaps-v2-port)). No release
+version or date is set yet.
+
+### BREAKING (V2 port)
+
+- **V2-only: V1 (`@opencode-ai/plugin`) is no longer supported.** The bundle
+  default-exports a V2 `Plugin.define({id: "opencode-session-manager"})`
+  object and requires OpenCode 2.0.32 with `@opencode/plugin` 2.0.32 (exact
+  pin, dev + peer). No dual export. To keep V1, stay on the tag
+  `pre-v2-migration`.
+- **10 tools.** Removed: `session_list_projects` (the V2 plugin context has no
+  project domain), `session_archive` and `session_unarchive` (deferred, see
+  Known gaps). New: `notify_session`, `session_rename`.
+- **`session_handoff` takes `directory` instead of `projectId`.** Its other
+  arguments are unchanged (`title`, `prompt`, `agent`, `model`, `baseBranch`).
+  The new session is a top-level session with no `parentID`. Hop depth is kept
+  in session metadata (`metadata["session-manager"].hop`) and the text marker
+  `[session-manager:hop=N/MAX]` is still appended and still read.
+- **`session_list` and `session_search` are title-only.** The date windows,
+  regex, fuzzy, content search, archived filter, `sortBy` and `offset` of the V1
+  tools are gone. `session_list` pages with `cursor` / `nextCursor`.
+- **`session_read_transcript` and `session_export` cover the context window
+  only** (the messages since the latest compaction) and report `scope:
+  "context"` and `compacted`. There is no `full` mode.
+- **`projectId` is gone from the `sessionId`-scoped tools**
+  (`session_read_transcript`, `session_export`, `session_analyze`,
+  `session_delete`): the session's own project is read from the session and
+  checked against the caller's project and the `crossProject` flags.
+  `session_list`, `session_search` and `notify_session` keep `projectId`.
+- **`crossProject.tools` keys:** `session_list_projects`, `session_archive` and
+  `session_unarchive` are warned about and ignored. New keys `session_rename`
+  and `notify_session`, default `false`.
+- **Environment:** `OPENCODE_DB` and `SESSION_MANAGER_ARCHIVE_INDEX` have no
+  effect any more.
+
+### Added (V2 port)
+
+- **`notify_session(sessionId, text, projectId?)`**: sends a prompt to an
+  existing session other than the caller. Asks the user through
+  `ctx.permission.assert` (action `notify_session`); another project needs
+  `crossProject.tools.notify_session`.
+- **`session_rename(sessionId?, title?, appendDone?)`**: sets a session title,
+  or appends ` (done)`. Defaults to the calling session, which needs no prompt
+  so agents can mark finished work unattended; another session asks the user
+  (action `session_rename`) and is project-scoped.
+- **`filter` option** on `session_read_transcript` and `session_export`: a list
+  of entry kinds to keep.
+- **`session_delete` is gated** by `ctx.permission.assert` (action
+  `session_delete`, with the descendant count) on top of `force: true`, the
+  calling-session and ancestor guards.
+- **Offline test suite** `tests/v2/**` with a fake V2 plugin context (54 tests),
+  173 tests in 8 files in total (`pnpm test:vitest`).
+- **Logging to an own file:** `~/.local/share/opencode/log/session-manager.log`
+  (JSON lines), or the string `logFile` of the project config.
+
+### Changed (V2 port)
+
+- **No database access.** `better-sqlite3`, `bun:sqlite`, `node:sqlite`, the DB
+  path probe and the schema guard are gone; `@opencode-ai/plugin`,
+  `@opencode-ai/sdk`, `better-sqlite3` and `@types/better-sqlite3` are removed
+  from `package.json`. Bundled runtime dependencies: `zod`, `jsonc-parser`.
+- **The current project is the calling session's `projectID`**, read per call
+  with `ctx.session.get` on the tool context's `sessionID`; an unreadable
+  caller session refuses the call (fail closed). ADR-0004's cross-project
+  model is kept.
+- **Tools register through `ctx.tool.transform` + `editor.add`** with plain JSON
+  Schema input and `codemode: false`.
+- `tsup` keeps `@opencode/*` and `effect` external (the host provides them).
+- `scripts/setup-dev.ts` wires the V2 dev build (junction + `plugins/`
+  re-export); see the README.
+
+### Known gaps (V2 port)
+
+- **No `ctx.session.list` in 2.0.32** (upstream PR #56264 merged to `dev`,
+  unreleased). `session_list` and `session_search` return an error naming the
+  gap; `session_delete` refuses because the recursive child count is unknown.
+  A runtime feature check turns them on once a host provides the method
+  (TODO.md I4).
+- **No `full` history:** `ctx.session.context` returns only the messages since
+  the latest compaction. Waits for Epic U.1 of the V2 migration plan
+  (TODO.md I5).
+- **Archive tools deferred (TODO(SM.archive)):** no archive route in 2.0.32
+  (upstream PR #53759 open), no index-file fallback (TODO.md I6).
+- **No project list tool:** the plugin context has no project domain.
+- **Retired V1 files are still on disk**, excluded from build and tests,
+  because the unattended run could not delete them (TODO.md I3).
+  `docs/TOOL_SPEC.md` and `docs/FEATURES.md` still describe V1 (TODO.md I10).
+  `opencode.jsonc` still has the V1 `permission` / `plugin` keys (I9) and
+  `.opencode/package.json` a V1 dependency (I11).
+- **UNVERIFIED on a live V2 host** (ADR 0007 Notes 1-10, TODO.md I8): plugin
+  load in CLI and Desktop and the plain tool names; no input validation or
+  defaults by V2; `permission.assert` prompts for `session_delete`,
+  `notify_session`, `session_rename`; a rethrown assert rejection ending the
+  step; the compaction message being part of `ctx.session.context`;
+  `session.create` with `location` creating a top-level session and resolving
+  the project; `session.prompt` on another project's session; `session.update`
+  keeping metadata; the `project` input of `session.list`; the `os.homedir()`
+  log path.
+
 ### Added
 
 - **`session_handoff` gains an optional `agent` argument** (`037e1f0`, `ba9d0ef`,

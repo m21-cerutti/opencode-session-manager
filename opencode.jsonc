@@ -1,33 +1,16 @@
 {
   "$schema": "https://opencode.ai/config.json",
 
-  "plugin": ["file:./dist/session-manager.js"],
+  // No `plugins` entry on purpose: the `pnpm setup:dev` shim in
+  // ~/.config/opencode/plugins/ already loads this plugin, and a `plugins`
+  // entry would load it a second time.
 
-  "permission": {
-    "edit": {
-      "*": "ask",
-    },
-    "bash": {
-      "*": "ask",
-
-      // Safe read-only git
-      "git status": "allow",
-      "git diff*": "allow",
-      "git log*": "allow",
-
-      // Build / typecheck / search
-      "pnpm build*": "allow",
-      "pnpm typecheck*": "allow",
-      "pnpm check:*": "allow",
-      "rg *": "allow",
-
-      // Dangerous operations
-      "rm -rf*": "deny",
-      "git push*": "ask",
-    },
-    "external_directory": {
-      "*": "ask",
-      "C:\\Users\\marc2\\.config\\opencode\\*": "allow",
-    },
-  },
+  // Only rules the global permission list lacks. Exact commands (no trailing
+  // `*`), so no resource overlaps a global guard rule in either rule order.
+  "permissions": [
+    { "action": "shell", "resource": "pnpm build", "effect": "allow" },
+    { "action": "shell", "resource": "pnpm typecheck", "effect": "allow" },
+    { "action": "shell", "resource": "pnpm check:bun", "effect": "allow" },
+    { "action": "shell", "resource": "pnpm check:desktop-syntax", "effect": "allow" },
+  ],
 }

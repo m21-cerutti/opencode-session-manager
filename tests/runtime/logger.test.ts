@@ -1,12 +1,13 @@
 /**
- * Logger tests (N7).
+ * Logger tests (N7, V2 port).
  *
- * Covers the sink contract fixed in TODO.md N-B:
- * - primary sink is `client.app.log` with the documented body shape
- * - a failing log never breaks the caller
+ * Covers the sink contract:
+ * - the primary sink receives `{service, level, message, extra?}`
+ * - a failing sink never breaks the caller
  * - level filtering, env-over-config precedence, value truncation
- * - optional file sink appends
- * - with no client, output goes to stderr and never to stdout
+ * - `createFileSink` writes JSON lines; the optional text file sink appends
+ *   and never duplicates the primary sink's own file
+ * - with no sink, output goes to stderr and never to stdout
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +19,7 @@ import {
   MAX_VALUE_LENGTH,
   SERVICE,
   configureLogger,
+  createFileSink,
   getLogLevel,
   log,
   logDebug,
@@ -25,23 +27,19 @@ import {
   logInfo,
   readLoggerConfig,
   resetLogger,
-  setLogClient,
+  setLogSink,
   shouldLog,
   truncate,
-  type LogClient,
+  type LogEntry,
+  type LogSink,
 } from "../../src/runtime/logger";
 
-function makeClient() {
-  const calls: Array<{ body: Record<string, unknown> }> = [];
-  const client = {
-    app: {
-      log: vi.fn(async (options: { body: Record<string, unknown> }) => {
-        calls.push(options);
-        return {};
-      }),
-    },
-  };
-  return { client: client as unknown as LogClient, calls, spy: client.app.log };
+function makeSink() {
+  const calls: LogEntry[] = [];
+  const spy = vi.fn((entry: LogEntry) => {
+    calls.push(entry);
+  });
+  return { sink: spy as unknown as LogSink, calls, spy };
 }
 
 function makeTempDir(): string {
@@ -66,65 +64,47 @@ describe("logger", () => {
     }
   });
 
-  describe("primary sink (client.app.log)", () => {
-    it("sends service, level and message in the documented body shape", () => {
-      const { client, calls, spy } = makeClient();
-      configureLogger({ client, level: "info" });
+  describe("primary sink", () => {
+    it("receives service, level and message", () => {
+      const { sink, calls, spy } = makeSink();
+      configureLogger({ sink, level: "info" });
 
-      logInfo("database ready", { driver: "better-sqlite3" });
+      logInfo("plugin ready", { tools: 10 });
 
       expect(spy).toHaveBeenCalledTimes(1);
       expect(calls[0]).toEqual({
-        body: {
-          service: SERVICE,
-          level: "info",
-          message: "database ready",
-          extra: { driver: "better-sqlite3" },
-        },
+        service: SERVICE,
+        level: "info",
+        message: "plugin ready",
+        extra: { tools: 10 },
       });
     });
 
     it("omits extra when none is supplied", () => {
-      const { client, calls } = makeClient();
-      configureLogger({ client });
+      const { sink, calls } = makeSink();
+      configureLogger({ sink });
 
       logInfo("no extras");
 
-      expect(calls[0].body).not.toHaveProperty("extra");
+      expect(calls[0]).not.toHaveProperty("extra");
     });
 
     it("uses the requested level for each helper", () => {
-      const { client, calls } = makeClient();
-      configureLogger({ client, level: "debug" });
+      const { sink, calls } = makeSink();
+      configureLogger({ sink, level: "debug" });
 
       logError("boom");
       logInfo("fyi");
       logDebug("details");
 
-      expect(calls.map((c) => c.body.level)).toEqual(["error", "info", "debug"]);
+      expect(calls.map((c) => c.level)).toEqual(["error", "info", "debug"]);
     });
 
-    it("does not throw when app.log rejects", async () => {
-      const client = {
-        app: { log: vi.fn(() => Promise.reject(new Error("server down"))) },
-      } as unknown as LogClient;
-      configureLogger({ client });
-
-      expect(() => logInfo("still fine")).not.toThrow();
-
-      // Let the rejection settle: an unhandled rejection would fail the run.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-
-    it("does not throw when app.log throws synchronously", () => {
-      const client = {
-        app: {
-          log: vi.fn(() => {
-            throw new Error("sync boom");
-          }),
-        },
-      } as unknown as LogClient;
-      configureLogger({ client });
+    it("does not throw when the sink throws", () => {
+      const sink = vi.fn(() => {
+        throw new Error("sink boom");
+      }) as unknown as LogSink;
+      configureLogger({ sink });
 
       expect(() => logInfo("still fine")).not.toThrow();
     });
@@ -132,8 +112,8 @@ describe("logger", () => {
 
   describe("level filtering", () => {
     it("suppresses debug at the default info level", () => {
-      const { client, spy } = makeClient();
-      configureLogger({ client });
+      const { sink, spy } = makeSink();
+      configureLogger({ sink });
 
       expect(getLogLevel()).toBe("info");
       expect(shouldLog("debug")).toBe(false);
@@ -146,8 +126,8 @@ describe("logger", () => {
     });
 
     it("suppresses everything below error at the error level", () => {
-      const { client, spy } = makeClient();
-      configureLogger({ client, level: "error" });
+      const { sink, spy } = makeSink();
+      configureLogger({ sink, level: "error" });
 
       logInfo("nope");
       logDebug("nope");
@@ -158,8 +138,8 @@ describe("logger", () => {
     });
 
     it("emits debug once the level allows it", () => {
-      const { client, spy } = makeClient();
-      configureLogger({ client, level: "debug" });
+      const { sink, spy } = makeSink();
+      configureLogger({ sink, level: "debug" });
 
       logDebug("verbose");
       expect(spy).toHaveBeenCalledTimes(1);
@@ -224,12 +204,12 @@ describe("logger", () => {
       expect(getLogLevel()).toBe("debug");
     });
 
-    it("attaches a client after configuration", () => {
-      const { client, spy } = makeClient();
+    it("attaches a sink after configuration", () => {
+      const { sink, spy } = makeSink();
       configureLogger({ level: "info" });
-      setLogClient(client);
+      setLogSink(sink);
 
-      logInfo("late client");
+      logInfo("late sink");
       expect(spy).toHaveBeenCalledTimes(1);
     });
   });
@@ -248,31 +228,55 @@ describe("logger", () => {
     });
 
     it("truncates the message and string extras before sending them", () => {
-      const { client, calls } = makeClient();
-      configureLogger({ client });
+      const { sink, calls } = makeSink();
+      configureLogger({ sink });
 
       const long = "y".repeat(500);
       logInfo(long, { path: long, count: 42, ok: true });
 
-      const body = calls[0].body as {
-        message: string;
-        extra: Record<string, unknown>;
-      };
+      const entry = calls[0] as LogEntry & { extra: Record<string, unknown> };
 
-      expect(body.message.length).toBe(MAX_VALUE_LENGTH + 1);
-      expect(String(body.extra.path).length).toBe(MAX_VALUE_LENGTH + 1);
+      expect(entry.message.length).toBe(MAX_VALUE_LENGTH + 1);
+      expect(String(entry.extra.path).length).toBe(MAX_VALUE_LENGTH + 1);
       // Numbers and booleans keep their type — they cannot leak a transcript.
-      expect(body.extra.count).toBe(42);
-      expect(body.extra.ok).toBe(true);
+      expect(entry.extra.count).toBe(42);
+      expect(entry.extra.ok).toBe(true);
     });
   });
 
-  describe("file sink", () => {
+  describe("createFileSink (primary V2 sink)", () => {
+    it("writes one JSON object per line", () => {
+      const dir = makeTempDir();
+      const path = join(dir, "nested", "session-manager.log");
+      configureLogger({ sink: createFileSink(path), level: "info" });
+
+      logInfo("first", { n: 1 });
+      logInfo("second");
+
+      const lines = readFileSync(path, "utf8").trim().split("\n");
+      expect(lines).toHaveLength(2);
+      const first = JSON.parse(lines[0]);
+      expect(first).toMatchObject({ service: SERVICE, level: "info", message: "first", extra: { n: 1 } });
+      expect(typeof first.time).toBe("string");
+    });
+
+    it("is not duplicated by the text file sink when both name the same file", () => {
+      const dir = makeTempDir();
+      const path = join(dir, "session-manager.log");
+      configureLogger({ sink: createFileSink(path), level: "info", logFile: path });
+
+      logInfo("once");
+
+      expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(1);
+    });
+  });
+
+  describe("text file sink", () => {
     it("appends one line per entry", () => {
       const dir = makeTempDir();
       const logFile = join(dir, "nested", "session-manager.log");
-      const { client } = makeClient();
-      configureLogger({ client, level: "info", logFile });
+      const { sink } = makeSink();
+      configureLogger({ sink, level: "info", logFile });
 
       logInfo("first");
       logInfo("second");
@@ -285,8 +289,8 @@ describe("logger", () => {
     });
 
     it("stays off unless configured", () => {
-      const { client } = makeClient();
-      configureLogger({ client });
+      const { sink } = makeSink();
+      configureLogger({ sink });
       expect(() => logInfo("no file")).not.toThrow();
     });
 
@@ -302,7 +306,7 @@ describe("logger", () => {
     });
   });
 
-  describe("no-client fallback", () => {
+  describe("no-sink fallback", () => {
     it("writes to stderr and never to stdout", () => {
       const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
       const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
@@ -319,12 +323,12 @@ describe("logger", () => {
       expect(line.endsWith("\n")).toBe(true);
     });
 
-    it("does not use stderr once a client is attached", () => {
+    it("does not use stderr once a sink is attached", () => {
       const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-      const { client, spy } = makeClient();
-      configureLogger({ client });
+      const { sink, spy } = makeSink();
+      configureLogger({ sink });
 
-      logInfo("via client");
+      logInfo("via sink");
 
       expect(spy).toHaveBeenCalledTimes(1);
       expect(stderr).not.toHaveBeenCalled();
@@ -333,12 +337,12 @@ describe("logger", () => {
 
   describe("log()", () => {
     it("accepts an explicit level", () => {
-      const { client, calls } = makeClient();
-      configureLogger({ client, level: "debug" });
+      const { sink, calls } = makeSink();
+      configureLogger({ sink, level: "debug" });
 
       log("warn", "careful");
 
-      expect(calls[0].body.level).toBe("warn");
+      expect(calls[0].level).toBe("warn");
     });
   });
 });

@@ -73,7 +73,7 @@ describe('CLI (Bun runtime)', () => {
       const fs = require('fs');
       const content = fs.readFileSync('dist/session-manager.d.ts', 'utf-8');
 
-      expect(content).toContain('Plugin');
+      expect(content).toContain('Plugin.Plugin');
       expect(content).toContain('session_list');
     });
 
@@ -98,39 +98,36 @@ describe('CLI (Bun runtime)', () => {
       // Raised 235KB -> 240KB (Phase B1/B2): linked-worktree project resolution
       // (sandboxes + git tie-break) and the handoff main-worktree guards took
       // the bundle to ~236.8KB.
+      // V2 port (Epic SM): SQLite runtime dropped, ~204KB.
       expect(stats.size).toBeLessThan(240000);
     });
   });
 
   describe('plugin structure', () => {
-    it('should export only `default` from the built bundle', async () => {
-      // OpenCode 1.18.x's plugin loader calls EVERY named export of a plugin
-      // module as a plugin factory. An extra export (a helper, a type-only
-      // re-export that survives bundling) breaks loading the bundle directly
-      // via `plugin: ["file:///.../dist/session-manager.js"]`. Helpers belong
-      // in src/runtime/, never in the entry.
+    it('should export only `default` (a V2 plugin object) from the built bundle', async () => {
+      // V2-only (owner Q5): one default export, `Plugin.define({ id, setup })`.
+      // Helpers belong in src/runtime/, never in the entry.
       const bundleUrl = pathToFileURL(resolve('dist/session-manager.js')).href;
       const mod = await import(/* @vite-ignore */ bundleUrl);
 
       expect(Object.keys(mod)).toEqual(['default']);
-      expect(typeof mod.default).toBe('function');
+      expect(mod.default.id).toBe('opencode-session-manager');
+      expect(typeof mod.default.setup).toBe('function');
     });
 
-    it('should export default function', () => {
-      // Verify the entry point exports correctly
-      // In CLI/Bun, this would be dynamic import, but we check structure
+    it('should export default', () => {
       const fs = require('fs');
       const content = fs.readFileSync('dist/session-manager.d.ts', 'utf-8');
 
       expect(content).toMatch(/export.*default/);
     });
 
-    it('should be compatible with @opencode-ai/plugin API', () => {
+    it('should be typed against the @opencode/plugin V2 API', () => {
       const fs = require('fs');
       const content = fs.readFileSync('dist/session-manager.d.ts', 'utf-8');
 
-      // Should reference PluginInput, Plugin, Hooks, etc.
-      expect(content).toMatch(/(Plugin|Hooks|PluginInput)/);
+      expect(content).toMatch(/from '@opencode\/plugin'/);
+      expect(content).not.toMatch(/@opencode-ai\//);
     });
   });
 });

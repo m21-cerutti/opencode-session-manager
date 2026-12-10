@@ -12,5 +12,20 @@
     "allowJs": true
   },
   "include": ["tests/**/*.ts", "scripts/**/*.ts", "vitest.config.ts", "tsup.config.ts"],
-  "exclude": ["node_modules", "dist"]
+  // TODO(SM.cleanup): V1-only suites (SQLite fixture DB, V1 SDK client, V1
+  // live server) retired by the V2 port; delete them, then drop these entries.
+  "exclude": [
+    "node_modules",
+    "dist",
+    "src/runtime/archive.ts",
+    "src/runtime/config.ts",
+    "src/runtime/db.ts",
+    "src/runtime/search-filter.ts",
+    "src/runtime/sqlite.ts",
+    "src/runtime/types.ts",
+    "tests/live/**",
+    "tests/tools/**",
+    "tests/runtime/db-projects.test.ts",
+    "tests/runtime/db-schema.test.ts"
+  ]
 }

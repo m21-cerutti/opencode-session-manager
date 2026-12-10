@@ -1,7 +1,7 @@
 {
   "name": "opencode-session-manager",
   "version": "0.3.0",
-  "description": "OpenCode plugin for session management: handoff, list, search, archive, delete, analyze, export transcripts.",
+  "description": "OpenCode V2 plugin for session management: handoff, list, search, delete, rename, notify, analyze, export transcripts.",
   "type": "module",
   "main": "dist/session-manager.js",
   "types": "dist/session-manager.d.ts",
@@ -30,24 +30,20 @@
     "test:watch": "vitest",
     "test:cli": "vitest run --reporter=verbose tests/cli.test.ts",
     "test:desktop": "pwsh -NoProfile -File tests/verify-desktop.ps1",
-    "test:live": "vitest run -c tests/live/vitest.config.ts",
     "setup:dev": "node --import tsx scripts/setup-dev.ts",
     "setup:dev:dry": "node --import tsx scripts/setup-dev.ts --dry-run",
     "setup:dev:uninstall": "node --import tsx scripts/setup-dev.ts --uninstall",
     "prepublishOnly": "pnpm build"
   },
   "dependencies": {
-    "better-sqlite3": "^13.0.3",
     "jsonc-parser": "^3.3.1",
     "zod": "^3.24.1"
   },
   "peerDependencies": {
-    "@opencode-ai/plugin": "^1.18.30"
+    "@opencode/plugin": "2.0.32"
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "^1.18.30",
-    "@opencode-ai/sdk": "^1.18.30",
-    "@types/better-sqlite3": "^9.6.0",
+    "@opencode/plugin": "2.0.32",
     "@types/node": "^22.10.5",
     "@vitest/ui": "^2.1.9",
     "tsup": "^8.3.5",

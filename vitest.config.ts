@@ -5,17 +5,19 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     include: ['tests/**/*.test.ts'],
-    // tests/live/** is the opt-in live suite: `pnpm test:live` with
-    // OPENCODE_LIVE=1 (own config: tests/live/vitest.config.ts).
-    exclude: ['node_modules', 'dist', 'tests/live/**'],
-    server: {
-      deps: {
-        // @opencode-ai/plugin ships extensionless relative imports in its ESM
-        // build ("./tool"), which Node cannot resolve. Let Vite transform it
-        // so the tool tests can load the real plugin entry point.
-        inline: ['@opencode-ai/plugin'],
-      },
-    },
+    // TODO(SM.cleanup): tests/live/**, tests/tools/** and the two
+    // tests/runtime/db-*.test.ts files are the retired V1 suites (SQLite
+    // fixture DB, V1 SDK client, V1 live server). Delete them, then drop
+    // them here. The V2 tool tests live in tests/v2/**. A V2 live suite
+    // (OPENCODE_LIVE=1) is a follow-up (TODO.md Epic I).
+    exclude: [
+      'node_modules',
+      'dist',
+      'tests/live/**',
+      'tests/tools/**',
+      'tests/runtime/db-projects.test.ts',
+      'tests/runtime/db-schema.test.ts',
+    ],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json'],

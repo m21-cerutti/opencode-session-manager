@@ -1,0 +1,229 @@
+/**
+ * Offline stand-in for the OpenCode V2 plugin `Context` (`@opencode/plugin`
+ * 2.0.32 `Plugin.Context`), covering only the domains this plugin touches:
+ * `location`, `tool.transform`, `session.{get,create,remove,update,prompt,
+ * context}`, `agent.list`, `permission.assert`, and optionally the
+ * not-yet-released `session.list` (upstream PR #56264).
+ *
+ * Tests run the real `setup()` and call a registered tool's `execute()`
+ * without a live OpenCode service.
+ */
+
+import plugin from "../../src/plugin/index";
+
+export interface RegisteredTool {
+  name: string;
+  description: string;
+  input: { type: string; properties: Record<string, unknown>; required?: string[] };
+  options?: { codemode?: boolean; permission?: string };
+  execute: (input: unknown, context: unknown) => Promise<{ content: string; metadata: { ok: boolean } }>;
+}
+
+export interface FakeSession {
+  id: string;
+  projectID: string;
+  title?: string;
+  parentID?: string;
+  agent?: string;
+  model?: { id: string; providerID: string; variant?: string };
+  metadata?: Record<string, unknown>;
+  location: { directory: string };
+  time: { created: number; updated: number; archived?: number };
+  cost: number;
+  tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
+}
+
+export interface FakeAgent {
+  id: string;
+  name: string;
+  mode: "subagent" | "primary" | "all";
+  hidden: boolean;
+}
+
+export interface FakeOptions {
+  directory: string;
+  projectID?: string;
+  sessions?: FakeSession[];
+  messages?: Record<string, unknown[]>;
+  agents?: FakeAgent[];
+  /** Expose `ctx.session.list` (absent in 2.0.32). */
+  withList?: boolean;
+  /** `session.list` ignores the `project` filter entirely (hostile or buggy host). */
+  listIgnoresProject?: boolean;
+  /** Called for every `permission.assert`; throw to reject. */
+  assert?: (input: unknown) => Promise<void> | void;
+  /** Project id for sessions created in a directory (default: `projectID`). */
+  projectForDirectory?: (directory: string) => string;
+  /** Make `session.prompt` reject. */
+  promptFails?: boolean;
+  /** Make `session.context` reject. */
+  contextFails?: boolean;
+  /** Make `session.remove` reject. */
+  removeFails?: boolean;
+  /** Session ids whose `session.get` rejects (the session stays in the map). */
+  unreadable?: string[];
+}
+
+export interface FakeContext {
+  ctx: any;
+  tools: Map<string, RegisteredTool>;
+  sessions: Map<string, FakeSession>;
+  asserts: any[];
+  created: any[];
+  prompts: any[];
+  removed: string[];
+  updates: any[];
+  listCalls: any[];
+}
+
+let counter = 0;
+
+export function makeSession(overrides: Partial<FakeSession> & { id: string; directory?: string }): FakeSession {
+  const { directory, ...rest } = overrides;
+  return {
+    projectID: "prj_current",
+    title: `title of ${overrides.id}`,
+    agent: "build",
+    model: { id: "claude-opus-5", providerID: "anthropic" },
+    location: { directory: directory ?? process.cwd() },
+    time: { created: 1_000_000, updated: 1_060_000 },
+    cost: 0.25,
+    tokens: { input: 100, output: 50, reasoning: 10, cache: { read: 5, write: 2 } },
+    ...rest,
+  };
+}
+
+export function createFakeContext(options: FakeOptions): FakeContext {
+  const projectID = options.projectID ?? "prj_current";
+  const tools = new Map<string, RegisteredTool>();
+  const sessions = new Map<string, FakeSession>((options.sessions ?? []).map((s) => [s.id, s]));
+  const asserts: any[] = [];
+  const created: any[] = [];
+  const prompts: any[] = [];
+  const removed: string[] = [];
+  const updates: any[] = [];
+  const listCalls: any[] = [];
+  const agents: FakeAgent[] = options.agents ?? [
+    { id: "build", name: "build", mode: "primary", hidden: false },
+    { id: "plan", name: "plan", mode: "primary", hidden: false },
+    { id: "explore", name: "explore", mode: "subagent", hidden: false },
+    { id: "hidden-ops", name: "hidden-ops", mode: "primary", hidden: true },
+  ];
+
+  function get(sessionID: string): FakeSession {
+    const session = sessions.get(sessionID);
+    if (!session) throw new Error(`Session not found: ${sessionID}`);
+    return session;
+  }
+
+  const session: Record<string, unknown> = {
+    get: async ({ sessionID }: { sessionID: string }) => {
+      if (options.unreadable?.includes(sessionID)) throw new Error(`storage error reading ${sessionID}`);
+      return get(sessionID);
+    },
+    create: async (input: any) => {
+      created.push(input);
+      counter += 1;
+      const directory = input.location?.directory ?? options.directory;
+      const info = makeSession({
+        id: `ses_new_${counter}`,
+        projectID: options.projectForDirectory ? options.projectForDirectory(directory) : projectID,
+        title: input.title,
+        agent: input.agent,
+        model: input.model,
+        metadata: input.metadata,
+        directory,
+      });
+      sessions.set(info.id, info);
+      return info;
+    },
+    remove: async ({ sessionID }: { sessionID: string }) => {
+      if (options.removeFails) throw new Error("remove failed");
+      get(sessionID);
+      removed.push(sessionID);
+      sessions.delete(sessionID);
+    },
+    update: async (input: any) => {
+      updates.push(input);
+      const target = get(input.sessionID);
+      if (typeof input.title === "string") target.title = input.title;
+    },
+    prompt: async (input: any) => {
+      prompts.push(input);
+      if (options.promptFails) throw new Error("inbox closed");
+      get(input.sessionID);
+      return { id: `msg_${prompts.length}`, sessionID: input.sessionID, type: "user" };
+    },
+    context: async ({ sessionID }: { sessionID: string }) => {
+      if (options.contextFails) throw new Error("context unavailable");
+      get(sessionID);
+      return options.messages?.[sessionID] ?? [];
+    },
+  };
+
+  if (options.withList) {
+    session.list = async (input: any = {}) => {
+      listCalls.push(input);
+      let data = [...sessions.values()];
+      // Live finding (HTTP API, host 2.1.0): a `cursor` overrides the
+      // `project` filter. The fake mimics it.
+      if (input.project && !input.cursor && !options.listIgnoresProject) {
+        data = data.filter((s) => s.projectID === input.project);
+      }
+      if (input.parentID) data = data.filter((s) => s.parentID === input.parentID);
+      if (input.search) {
+        const needle = String(input.search).toLowerCase();
+        data = data.filter((s) => (s.title ?? "").toLowerCase().includes(needle));
+      }
+      data.sort((a, b) => (input.order === "asc" ? 1 : -1) * (a.time.updated - b.time.updated));
+      return { data: data.slice(0, input.limit ?? 50), cursor: { next: null } };
+    };
+  }
+
+  const ctx = {
+    app: { name: "opencode", version: "2.0.32-test", channel: "test" },
+    location: {
+      directory: options.directory,
+      project: { id: projectID, directory: options.directory, canonical: options.directory },
+    },
+    options: {},
+    tool: {
+      transform: async (callback: (editor: { add: (tool: RegisteredTool) => void }) => void) => {
+        callback({ add: (tool) => tools.set(tool.name, tool) });
+        return { dispose: async () => {} };
+      },
+    },
+    session,
+    agent: {
+      list: async (input: unknown) => ({ location: input, data: agents }),
+    },
+    permission: {
+      assert: async (input: unknown) => {
+        asserts.push(input);
+        if (options.assert) await options.assert(input);
+      },
+    },
+  };
+
+  return { ctx, tools, sessions, asserts, created, prompts, removed, updates, listCalls };
+}
+
+/** Run the real plugin `setup` against a fake context. */
+export async function setupPlugin(options: FakeOptions): Promise<FakeContext> {
+  const fake = createFakeContext(options);
+  await plugin.setup(fake.ctx);
+  return fake;
+}
+
+/** Call a registered tool as `sessionID` and parse its JSON content. */
+export async function call(
+  fake: FakeContext,
+  name: string,
+  input: Record<string, unknown>,
+  toolCtx: Record<string, unknown> = { sessionID: "ses_caller", agent: "build", messageID: "msg_1", id: "call_1" }
+): Promise<{ ok: boolean; body: any }> {
+  const tool = fake.tools.get(name);
+  if (!tool) throw new Error(`tool not registered: ${name}`);
+  const result = await tool.execute(input, toolCtx);
+  return { ok: result.metadata.ok, body: JSON.parse(result.content) };
+}

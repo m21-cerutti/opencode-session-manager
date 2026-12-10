@@ -37,7 +37,7 @@
 
       2. LIVE (only when Desktop is running and credentials are available)
          Queries the running Desktop server's /experimental/tool endpoint and
-         asserts all eleven session_* tools are exposed for this directory.
+         asserts all ten session manager tools are exposed for this directory.
          Credentials come from OPENCODE_SERVER_USERNAME /
          OPENCODE_SERVER_PASSWORD, which Desktop sets in the environment of
          the shells it spawns.
@@ -205,12 +205,14 @@ catch {
 }
 
 $ids = @($tools | ForEach-Object { $_.id })
-$missing = @("session_list", "session_search", "session_handoff", "session_archive", "session_unarchive", "session_export", "session_analyze", "session_read_transcript", "session_delete", "session_get_current_id", "session_list_projects") | Where-Object { $ids -notcontains $_ }
+# TODO(SM.gap): V2 desktop hosts plugins in the Bun CLI service, not in
+# Electron, and this V1 /experimental/tool route is UNVERIFIED on V2.
+$missing = @("session_get_current_id", "session_read_transcript", "session_export", "session_handoff", "session_delete", "session_analyze", "session_list", "session_search", "notify_session", "session_rename") | Where-Object { $ids -notcontains $_ }
 
 if ($missing.Count -gt 0) {
      Write-Host "tools exposed: $($ids -join ', ')"
      Fail "missing from the running Desktop session: $($missing -join ', '). The bundle loads, so check that ~/.config/opencode/plugins/ points at dist/session-manager.js (not the TypeScript sources) and restart Desktop."
 }
 
-Pass "All 11 session manager tools are exposed by the running Desktop server."
+Pass "All 10 session manager tools are exposed by the running Desktop server."
 exit 0

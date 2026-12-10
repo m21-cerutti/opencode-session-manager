@@ -4,26 +4,31 @@ You are an assistant for OpenCode session management plugin development.
 
 ## Project facts (high signal)
 
-- **Type:** Comprehensive OpenCode plugin for complete session lifecycle management.
-- **Scope:** 11 tools (handoff, search, list, archive, unarchive, delete, export, analyze, read_transcript, get_current_id, list_projects) in a single, self-contained plugin.
-- **Constraints:** Minimal external dependencies (`better-sqlite3` only, with a `node:sqlite` fallback), no server, works on both CLI (Bun) and Desktop (Electron/Node), DB path probed at runtime.
-- **Status:** All 11 tools implemented. Publish Epic B (B1-B6) open.
-- **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm. SQLite read-only via `better-sqlite3` / `node:sqlite` (`bun:sqlite` first under Bun); session writes (create, delete) via the SDK client from `@opencode-ai/plugin`.
+- **Type:** OpenCode **V2-only** plugin for session lifecycle management (branch `v2-migration`, not merged). The V1 line (SQLite, 11 tools) is the git tag `pre-v2-migration`.
+- **Scope:** 10 tools: `session_get_current_id`, `session_read_transcript`, `session_export` (no `full`), `session_handoff`, `session_delete`, `session_analyze`, `session_list`, `session_search`, `notify_session`, `session_rename`. Deferred: `session_archive` / `session_unarchive` (TODO(SM.archive), after upstream PR #53759) and export/transcript `full` (Epic U.1). Dropped: `session_list_projects`, `move_directory`.
+- **Constraints:** ctx-only plugin (`Plugin.define`, ADR 0007): every operation goes through the V2 plugin context. No SDK client, no SQLite, no server, no `Service.discover()` fallback. Exact pin `@opencode/plugin` 2.0.32 (dev + peer); `@opencode/*` and `effect` stay external in the bundle.
+- **Known gaps on 2.0.32:** no `ctx.session.list` (so `session_list` / `session_search` report the gap and `session_delete` refuses; upstream PR #56264 unreleased); `ctx.session.context` returns only the messages since the latest compaction; no project list; no archive route.
+- **Status:** V2 port written offline: 173 tests pass (`pnpm test:vitest`), `pnpm typecheck` clean. **Everything that needs a live V2 host is UNVERIFIED** (ADR 0007 Notes 1-10, TODO.md I8). Docs: README, AGENTS.md, CHANGELOG updated in N2 B.2; `docs/TOOL_SPEC.md` and `docs/FEATURES.md` still describe V1 (TODO.md I10). Publish Epic B open.
+- **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm, vitest. Runtime deps bundled: `zod`, `jsonc-parser`.
 - **Key files:**
-  - `README.md` - feature overview, installation, tools reference
-  - `docs/TOOL_SPEC.md` - the detailed tool contract (args, returns, exact error strings)
+  - `README.md` - feature overview, installation, tools reference, known gaps, UNVERIFIED list
+  - `docs/adr/0007_v2_session_manager_port.md` - the V2 design record (tool routes, gaps, UNVERIFIED notes)
+  - `docs/TOOL_SPEC.md` - V1 tool contract (stale for V2)
   - `docs/research_opencode_session_management.md` - why we built this (vs. ecosystem approach)
-  - `TODO.md` - Epic/Phase table (Testing, Publish, Quality & Risk, Design Decisions, Dev Setup)
+  - `TODO.md` - Epic/Phase table (Epic I tracks the V2 port and its gaps)
   - `IDEA.md` - future directions (templates, health checks, session merge, etc.)
 
 ## Mandatory Instructions
 
-- **Never hardcode paths.** Probe the DB path at runtime, first existing wins: `$OPENCODE_DB` → `~/.local/share/opencode/opencode.db` (the real path on every OS) → `$XDG_DATA_HOME/opencode/opencode.db` → `%APPDATA%/ai.opencode.desktop/opencode.db` (kept last for future-proofing; it does not exist today).
-- **Test both runtimes:** CLI (Bun) and Desktop (Electron/Node) before commit. Use `pnpm test` (runs `test:desktop`, which loads the built bundle under Electron/Node and queries the running Desktop server, then `test:vitest`).
-- **Minimal external dependencies.** No Python, no servers, no other plugins. Runtime deps: `@opencode-ai/plugin`, `zod`, `jsonc-parser`, plus `better-sqlite3` (falls back to the built-in `node:sqlite` when the native module cannot load; under Bun the built-in `bun:sqlite` is used instead and `better-sqlite3` is never loaded, see ADR-0002 addendum). Adding anything else needs a new ADR.
-- **No schema mutations.** Read from OpenCode's `session`/`message`/`part`/`project` tables; never modify them. Archive metadata is separate.
-- **Cross-project access is default-deny (ADR-0004).** Tools are scoped to the current project; reaching another one needs `crossProject.enabled` **and** that tool's flag in `session-manager.jsonc`. A new tool must be added to `TOOL_NAMES`/`DEFAULT_TOOL_FLAGS` in `src/runtime/settings.ts`, or it can never be granted cross-project access.
+- **Never hardcode paths.** Derive the project from the calling session (`ctx.session.get` on the tool context `sessionID`, then `projectID` and `location.directory`); the log file defaults to `~/.local/share/opencode/log/session-manager.log` via `os.homedir()`.
+- **Test before commit:** `pnpm typecheck` and `pnpm test:vitest` (offline suite with a fake V2 context, `tests/v2/**`). `pnpm test` also runs `test:desktop` (PowerShell 7+); its static half loads the built bundle, its live half is V1 and not meaningful on V2 (TODO.md I7). No live V2 suite exists yet: never report a live behaviour as verified.
+- **Mark live-dependent claims UNVERIFIED.** Anything that needs a real OpenCode V2 host (plugin load, `permission.assert` prompts, `session.create` with `location`, `session.update` keeping metadata, the log path) stays UNVERIFIED until a live check passes; the list is ADR 0007 Notes 1-10.
+- **Minimal external dependencies.** No Python, no servers, no other plugins. Bundled runtime deps: `zod`, `jsonc-parser`. Peer: `@opencode/plugin` 2.0.32 exact. Do not add `@opencode-ai/*` (V1), an SDK client, or SQLite again. Adding anything else needs a new ADR.
+- **No database access.** The plugin never reads or writes OpenCode's database; it only uses the V2 plugin context. A missing context method is a reported gap that fails closed (see `getSessionList` in `src/runtime/v2.ts`), never a reason to open the database.
+- **Mutations are gated.** `session_delete`, `notify_session` and renaming ANOTHER session call `ctx.permission.assert` and rethrow a rejection untouched. `session_handoff` and renaming the calling session do not prompt (they must run unattended).
+- **Cross-project access is default-deny (ADR-0004).** Tools are scoped to the calling session's project; reaching another one needs `crossProject.enabled` **and** that tool's flag in `session-manager.jsonc`. A new tool must be added to `TOOL_NAMES`/`DEFAULT_TOOL_FLAGS` in `src/runtime/settings.ts`, or it can never be granted cross-project access.
 - **In-process, synchronous.** All operations complete in the same session, no background servers.
+- **Archive tools are deferred, not forgotten.** Do not re-add `session_archive` / `session_unarchive` or an index-file fallback before upstream PR #53759 ships (TODO(SM.archive), TODO.md I6).
 - **All changes to this file require user approval before commit.**
 
 ## Agent Behavior
@@ -77,19 +82,20 @@ pnpm build
 pnpm typecheck
 ```
 
-### Test (both runtimes)
+### Test
 
 ```bash
-pnpm test          # the full gate: test:desktop && test:vitest
-pnpm test:desktop  # PowerShell: load dist/ under Electron/Node, then query the running Desktop server
-pnpm test:vitest   # full vitest suite
+pnpm test          # test:desktop && test:vitest
+pnpm test:desktop  # PowerShell 7+: load dist/ under Electron/Node (static half); the live half is V1 and not meaningful on V2
+pnpm test:vitest   # offline suite: tests/v2/** (fake V2 context), tests/runtime/{git,logger,settings}, cli, desktop (173 tests, 8 files)
 pnpm test:cli      # vitest, tests/cli.test.ts only
 pnpm test:watch    # vitest in watch mode
-pnpm test:live     # opt-in live suite against a real `opencode serve`; needs OPENCODE_LIVE=1 (not part of `pnpm test`)
 ```
 
-`pnpm test:desktop` requires PowerShell 7+ and a **running** OpenCode Desktop for
-its live check. Skip the live half with:
+There is no `test:live` script any more: the V1 live suite (`tests/live/**`) is
+retired and a V2 live suite (`OPENCODE_LIVE=1`) is not written yet (TODO.md I7).
+
+`pnpm test:desktop` requires PowerShell 7+. Skip the live half with:
 
 ```bash
 pwsh -NoProfile -File tests/verify-desktop.ps1 -SkipLive
@@ -99,9 +105,11 @@ Optional manual greps - diagnostics, not gates (`rg` exits 1 when clean, so they
 are deliberately kept out of `pnpm test`):
 
 ```bash
-pnpm check:bun             # Bun-only APIs outside the sqlite adapter
+pnpm check:bun             # Bun-only APIs outside the retired sqlite adapter (legacy check)
 pnpm check:desktop-syntax  # TS parameter properties (Electron strips types, it does not compile them)
 ```
+
+Markdown lint of the ADRs: `pwsh -NoProfile -File scripts/lint_markdown.ps1`.
 
 ### Validate config
 
@@ -113,10 +121,10 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 
 - **Build fails:** check `dist/` is clean; remove `tsconfig.tsbuildinfo` if stale.
 - **Test:cli fails:** verify `pnpm build` succeeded; check `~/.config/opencode/plugins/` for stale copies.
-- **Test:desktop fails, static 1a/1b `LOAD_FAIL`:** the bundle has an import Node's ESM loader cannot resolve. Check `@opencode-ai/plugin` is `>= 1.18` (0.15 shipped an extensionless re-export that only Bun tolerates) and re-run `pnpm build`.
+- **Test:desktop fails, static 1a/1b `LOAD_FAIL`:** the bundle has an import Node's ESM loader cannot resolve, or the default export is not a V2 plugin object. Check `@opencode/plugin` is the exact 2.0.32 pin, that `@opencode/*` and `effect` stay external in `tsup.config.ts`, and re-run `pnpm build`.
 - **Test:desktop reports the npm link is missing:** run `pnpm setup:dev`.
-- **Test:desktop fails live with zero `session_*` tools:** Desktop was started before the plugin was linked. Restart Desktop.
-- **DB path errors:** validate with `sqlite3 <path> "SELECT COUNT(*) FROM session"` before assuming path blocker.
+- **Tool reports "ctx.session.list is not available":** expected on OpenCode 2.0.32 for `session_list`, `session_search` and `session_delete` (TODO.md I4). Not a bug in the plugin; do not work around it with the database.
+- **Plugin does not load on V2, or the tools are missing:** UNVERIFIED territory (ADR 0007 Note 1). Check the log `~/.local/share/opencode/log/session-manager.log` and the OpenCode service log, and that the package is not also listed in the config `plugin` / `plugins`.
 
 ## Project structure
 
@@ -124,46 +132,42 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 opencode-session-manager/
 ├── src/
 │   ├── plugin/
-│   │   └── index.ts            # Entry: all 11 session_* tools, defined inline
+│   │   └── index.ts            # Entry: Plugin.define, all 10 tools defined inline
 │   └── runtime/
-│       ├── archive.ts          # Plugin-owned archive index
-│       ├── config.ts           # DB path probe + schema drift guard
-│       ├── db.ts               # DB path probing + queries (read-only)
-│       ├── git.ts              # Read-only git helpers (session_handoff baseBranch)
-│       ├── logger.ts
+│       ├── v2.ts               # types from @opencode/plugin 2.0.32; getSessionList feature check
+│       ├── git.ts              # Read-only git helpers (session_handoff baseBranch, main worktree)
+│       ├── logger.ts           # JSON-lines file sink
 │       ├── metrics.ts          # session_analyze aggregation
-│       ├── scope.ts            # project scoping (resolveProjectScope, checkSessionInScope)
-│       ├── search-filter.ts
+│       ├── scope.ts            # cross-project access check (checkProjectAccess)
 │       ├── settings.ts         # session-manager.jsonc loader (global + project)
-│       ├── sqlite.ts           # bun:sqlite (Bun) or better-sqlite3 (Node), falls back to node:sqlite
-│       ├── transcript.ts
-│       └── types.ts
+│       ├── transcript.ts       # context entries, filter, rendering
+│       └── (retired V1, excluded from build, delete pending TODO.md I3:
+│            archive.ts, config.ts, db.ts, search-filter.ts, sqlite.ts, types.ts)
 ├── docs/
-│   ├── FEATURES.md
-│   ├── TOOL_SPEC.md
+│   ├── FEATURES.md             # V1 (stale, TODO.md I10)
+│   ├── TOOL_SPEC.md            # V1 (stale, TODO.md I10)
 │   ├── research_opencode_session_management.md
-│   └── adr/                    # 0001 plugin, 0002 sqlite-vs-cli-vs-api,
+│   └── adr/                    # 0001 plugin, 0002 sqlite-vs-cli-vs-api (V1),
 │                               # 0003 dev wiring, 0004 cross-project permissions,
 │                               # 0005 handoff agent inheritance,
-│                               # 0006 handoff auto approval
+│                               # 0006 handoff auto approval,
+│                               # 0007 V2 session-manager port
 ├── tests/
 │   ├── cli.test.ts
 │   ├── desktop.test.ts
 │   ├── load-plugin.mjs         # runtime-agnostic load probe (LOAD_OK / LOAD_FAIL)
-│   ├── verify-desktop.ps1      # test:desktop - static load + live Desktop tool-list check
+│   ├── verify-desktop.ps1      # test:desktop - static load (live half is V1)
 │   ├── test-utils.ts
-│   ├── live/                   # opt-in (OPENCODE_LIVE=1) live-server suite: global-setup.ts,
-│   │                           # helpers/live-server.ts, session-handoff.test.ts
-│   ├── runtime/                # db-projects, db-schema, git, logger, settings
-│   └── tools/                  # fixture.ts + project-scope, session-export-write,
-│                               # session-handoff, session-list,
-│                               # session-read-transcript, session-tools
+│   ├── v2/                     # offline suite: fake-context.ts, tools-read, tools-mutate, tools-handoff
+│   ├── runtime/                # git, logger, settings (+ retired db-projects, db-schema)
+│   ├── live/                   # retired V1 live suite, excluded (TODO.md I3)
+│   └── tools/                  # retired V1 tool suites, excluded (TODO.md I3)
 ├── scripts/
 │   ├── setup-dev.ts            # V2 dev wiring: junction + plugins/ re-export (--dry-run, --uninstall)
 │   └── lint_markdown.ps1
 ├── templates/adr.md
-├── .opencode/                  # session-archive.json (session_archive), exports/
-│                               # (session_export), optional session-manager.jsonc
+├── .opencode/                  # exports/ (session_export), optional session-manager.jsonc;
+│                               # package.json still holds a V1 dep (TODO.md I11)
 ├── tmp/                        # gitignored scratch
 ├── package.json
 ├── pnpm-workspace.yaml

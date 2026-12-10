@@ -1,11 +1,14 @@
 /**
  * Plugin settings: `session-manager.jsonc` (global + project), mirroring the
- * sibling opencode-git-worktree plugin's `worktree.jsonc` loader (see
- * `tmp/research_settings_pattern.md` for the full pattern extraction).
+ * sibling opencode-git-worktree plugin's `worktree.jsonc` loader.
  *
  * Two optional locations, both loaded and merged (project wins per key):
  * - global:  `<HOME||USERPROFILE>/.config/opencode/session-manager.jsonc`
  * - project: `<directory>/.opencode/session-manager.jsonc`
+ *
+ * Exception, `crossProject`: only the GLOBAL file can grant (`enabled: true`,
+ * `tools.<tool>: true`). The project file may only narrow (`false`); a `true`
+ * there is ignored with a warning (ADR 0004 amendment 2026-10-20).
  *
  * Env vars are resolved at call time (not at module load) so tests can
  * redirect the global lookup by overriding HOME/USERPROFILE before calling
@@ -16,9 +19,10 @@
  * broken config file must never widen access (crossProject.enabled defaults
  * to false).
  *
- * Log level is deliberately NOT read from this file — see logger.ts and
- * research doc section V for why (env-only, to avoid forcing config file
- * creation in every project opencode opens).
+ * `logLevel` and `logFile` live in the same file but are not part of this
+ * schema: logger.ts `readLoggerConfig` reads them itself, from the PROJECT
+ * file only (`SESSION_MANAGER_LOG_LEVEL` env overrides the level). This
+ * loader only lists them as known keys so they are not warned about.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -31,33 +35,39 @@ import { logWarn } from "./logger";
 
 const CONFIG_FILENAME = "session-manager.jsonc";
 
-/** Tool names eligible for cross-project access, gated individually. */
+/**
+ * Tool names eligible for cross-project access, gated individually.
+ *
+ * V2 port: `session_list_projects` is dropped (no project list on the V2
+ * plugin context). TODO(SM.archive): `session_archive` / `session_unarchive`
+ * come back with the SM follow-up (upstream PR #53759); until then their
+ * keys are reported as unknown and ignored, like any other unknown key.
+ */
 const TOOL_NAMES = [
-  "session_list_projects",
   "session_list",
   "session_search",
   "session_handoff",
-  "session_archive",
-  "session_unarchive",
   "session_export",
   "session_analyze",
   "session_read_transcript",
   "session_delete",
+  "session_rename",
+  "notify_session",
 ] as const;
 
 export type CrossProjectToolName = (typeof TOOL_NAMES)[number];
 
+/** Every flag defaults to `false`: cross-project access is opt-in per tool. */
 const DEFAULT_TOOL_FLAGS: Record<CrossProjectToolName, boolean> = {
-  session_list_projects: true,
   session_list: false,
   session_search: false,
   session_handoff: false,
-  session_archive: false,
-  session_unarchive: false,
   session_export: false,
   session_analyze: false,
   session_read_transcript: false,
   session_delete: false,
+  session_rename: false,
+  notify_session: false,
 };
 
 const toolsShape = Object.fromEntries(
@@ -205,16 +215,26 @@ function readJsoncFile(path: string, source: "global" | "project"): Record<strin
   }
 }
 
+/**
+ * Merge the tool flags. Only the GLOBAL file may grant (`true`); the project
+ * file may only narrow (`false`). A project `true` is ignored and its key is
+ * pushed onto `ignoredGrants` for the caller's warning (ADR 0004 amendment
+ * 2026-10-20: a cloned repo must not grant itself cross-project access).
+ */
 function mergeToolsMaps(
   global: Record<string, unknown> | undefined,
-  project: Record<string, unknown> | undefined
+  project: Record<string, unknown> | undefined,
+  ignoredGrants: string[]
 ): Record<string, boolean> {
   const merged: Record<string, boolean> = {};
   for (const name of TOOL_NAMES) {
-    if (typeof project?.[name] === "boolean") {
-      merged[name] = project[name] as boolean;
-    } else if (typeof global?.[name] === "boolean") {
+    if (typeof global?.[name] === "boolean") {
       merged[name] = global[name] as boolean;
+    }
+    if (project?.[name] === false) {
+      merged[name] = false;
+    } else if (project?.[name] === true) {
+      ignoredGrants.push(`crossProject.tools.${name}`);
     }
   }
   return merged;
@@ -248,14 +268,28 @@ function mergeCrossProject(
     warnUnknownKeys(projectTools, TOOLS_KEYS, projectPath, "crossProject.tools");
   }
 
+  const ignoredGrants: string[] = [];
+  if (projectCrossProject?.enabled === true) {
+    ignoredGrants.push("crossProject.enabled");
+  }
+
   const merged: Record<string, unknown> = {
-    tools: mergeToolsMaps(globalTools, projectTools),
+    tools: mergeToolsMaps(globalTools, projectTools, ignoredGrants),
   };
 
-  if (typeof projectCrossProject?.enabled === "boolean") {
-    merged.enabled = projectCrossProject.enabled;
-  } else if (typeof globalCrossProject?.enabled === "boolean") {
+  // Global decides; the project file can only switch it off.
+  if (typeof globalCrossProject?.enabled === "boolean") {
     merged.enabled = globalCrossProject.enabled;
+  }
+  if (projectCrossProject?.enabled === false) {
+    merged.enabled = false;
+  }
+
+  if (ignoredGrants.length > 0) {
+    logWarn(
+      "Ignoring cross-project grants in the project session-manager config: cross-project access is only honored from the global file",
+      { path: projectPath, keys: ignoredGrants.join(", "), global: globalPath }
+    );
   }
 
   return merged;
@@ -315,7 +349,8 @@ function mergeHandoff(
 
 /**
  * Load session-manager settings for a project directory: global config,
- * project config, merged (project wins per key), validated against the zod
+ * project config, merged (project wins per key, except that cross-project
+ * grants come from the global file only), validated against the zod
  * schema with defaults applied for anything absent. Result is cached per
  * `directory`; call `resetSettingsCache()` to force a reload (tests only).
  */
@@ -379,8 +414,8 @@ export function isCrossProjectAllowed(toolName: string, settings: SessionManager
 export function crossProjectDeniedMessage(toolName: string): string {
   return (
     `Cross-project access is disabled for ${toolName}. Enable "crossProject.enabled" ` +
-    `and "crossProject.tools.${toolName}" in .opencode/session-manager.jsonc ` +
-    `(or ~/.config/opencode/session-manager.jsonc).`
+    `and "crossProject.tools.${toolName}" in the global ~/.config/opencode/session-manager.jsonc ` +
+    `(a project .opencode/session-manager.jsonc can only narrow cross-project access, never grant it).`
   );
 }
 

@@ -60,3 +60,7 @@ tmp
 # Env files
 .env
 .env.local
+
+# opencode session-manager runtime state
+.opencode/session-archive.json
+.opencode/exports/

@@ -3,7 +3,8 @@
  *
  * Covers the loader contract:
  * - defaults when nothing is configured
- * - global-only, project-only, and merged (project wins per key)
+ * - global-only, project-only, and merged (project wins per key, except
+ *   cross-project grants: global only, the project file can only narrow)
  * - `crossProject.tools` merges key-by-key, never wholesale
  * - malformed / empty files are non-fatal and NEVER widen access
  * - unknown keys are warned about and ignored
@@ -19,7 +20,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { configureLogger, resetLogger, type LogClient } from "../../src/runtime/logger";
+import { configureLogger, resetLogger, type LogEntry, type LogSink } from "../../src/runtime/logger";
 import {
   crossProjectDeniedMessage,
   isCrossProjectAllowed,
@@ -33,16 +34,15 @@ const DEFAULT_SETTINGS: SessionManagerSettings = {
   crossProject: {
     enabled: false,
     tools: {
-      session_list_projects: true,
       session_list: false,
       session_search: false,
       session_handoff: false,
-      session_archive: false,
-      session_unarchive: false,
       session_export: false,
       session_analyze: false,
       session_read_transcript: false,
       session_delete: false,
+      session_rename: false,
+      notify_session: false,
     },
   },
   export: { directory: ".opencode/exports" },
@@ -102,15 +102,10 @@ describe("settings", () => {
 
     // Capture warnings through the logger's primary sink instead of stderr.
     warnings = [];
-    const client = {
-      app: {
-        log: vi.fn(async (options: { body: Record<string, unknown> }) => {
-          warnings.push(JSON.stringify(options.body));
-          return {};
-        }),
-      },
-    } as unknown as LogClient;
-    configureLogger({ client, level: "warn" });
+    const sink = vi.fn((entry: LogEntry) => {
+      warnings.push(JSON.stringify(entry));
+    }) as unknown as LogSink;
+    configureLogger({ sink, level: "warn" });
   });
 
   afterEach(() => {
@@ -139,11 +134,27 @@ describe("settings", () => {
       expect(warnings).toHaveLength(0);
     });
 
-    it("denies cross-project access by default for every tool but session_list_projects", () => {
+    it("denies cross-project access by default for every tool", () => {
       const settings = loadSettings(makeProjectDir());
 
-      expect(isCrossProjectAllowed("session_list_projects", settings)).toBe(false);
       expect(isCrossProjectAllowed("session_list", settings)).toBe(false);
+      expect(isCrossProjectAllowed("notify_session", settings)).toBe(false);
+      expect(isCrossProjectAllowed("session_rename", settings)).toBe(false);
+    });
+
+    it("ignores the retired session_list_projects / archive flags with a warning", () => {
+      const projectDir = makeProjectDir(`{
+        "crossProject": {
+          "enabled": true,
+          "tools": { "session_list_projects": true, "session_archive": true }
+        }
+      }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.crossProject.tools).toEqual({ ...DEFAULT_SETTINGS.crossProject.tools });
+      expect(isCrossProjectAllowed("session_list_projects", settings)).toBe(false);
+      expect(warnings.some((entry) => entry.includes("session_list_projects"))).toBe(true);
     });
   });
 
@@ -164,24 +175,75 @@ describe("settings", () => {
       expect(settings.crossProject.tools.session_list).toBe(true);
       // Untouched tools keep their defaults.
       expect(settings.crossProject.tools.session_search).toBe(false);
-      expect(settings.crossProject.tools.session_list_projects).toBe(true);
+      expect(settings.crossProject.tools.notify_session).toBe(false);
       expect(settings.export.directory).toBe("global-exports");
     });
   });
 
   describe("project config", () => {
-    it("applies the project file when no global file exists", () => {
+    it("applies non-cross-project keys of the project file when no global file exists", () => {
       const projectDir = makeProjectDir(`{
-        "crossProject": { "enabled": true, "tools": { "session_export": true } },
+        "export": { "directory": "project-exports" },
+        "handoff": { "maxHops": 2 }
+      }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.export.directory).toBe("project-exports");
+      expect(settings.handoff.maxHops).toBe(2);
+      expect(warnings).toHaveLength(0);
+    });
+
+    it("cannot enable cross-project access: grants are ignored with a warning (ADR 0004 amendment)", () => {
+      const projectDir = makeProjectDir(`{
+        "crossProject": { "enabled": true, "tools": { "session_export": true, "session_list": true } },
         "export": { "directory": "project-exports" }
       }`);
 
       const settings = loadSettings(projectDir);
 
-      expect(settings.crossProject.enabled).toBe(true);
-      expect(settings.crossProject.tools.session_export).toBe(true);
-      expect(settings.crossProject.tools.session_list).toBe(false);
+      expect(settings.crossProject).toEqual(DEFAULT_SETTINGS.crossProject);
+      expect(isCrossProjectAllowed("session_export", settings)).toBe(false);
       expect(settings.export.directory).toBe("project-exports");
+      const warning = warnings.find((entry) => entry.includes("only honored from the global file"));
+      expect(warning).toBeDefined();
+      expect(warning).toContain("crossProject.enabled");
+      expect(warning).toContain("crossProject.tools.session_export");
+      expect(warning).toContain("crossProject.tools.session_list");
+    });
+
+    it("cannot add a tool grant on top of a global enable", () => {
+      writeGlobalConfig(`{ "crossProject": { "enabled": true, "tools": { "session_list": true } } }`);
+      const projectDir = makeProjectDir(`{ "crossProject": { "tools": { "session_delete": true } } }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(isCrossProjectAllowed("session_list", settings)).toBe(true);
+      expect(isCrossProjectAllowed("session_delete", settings)).toBe(false);
+      expect(warnings.some((entry) => entry.includes("crossProject.tools.session_delete"))).toBe(true);
+    });
+
+    it("can narrow: disable a tool the global file granted", () => {
+      writeGlobalConfig(`{
+        "crossProject": { "enabled": true, "tools": { "session_list": true, "session_search": true } }
+      }`);
+      const projectDir = makeProjectDir(`{ "crossProject": { "tools": { "session_search": false } } }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(isCrossProjectAllowed("session_list", settings)).toBe(true);
+      expect(isCrossProjectAllowed("session_search", settings)).toBe(false);
+      expect(warnings).toHaveLength(0);
+    });
+
+    it("can narrow: switch cross-project access off entirely", () => {
+      writeGlobalConfig(`{ "crossProject": { "enabled": true, "tools": { "session_list": true } } }`);
+      const projectDir = makeProjectDir(`{ "crossProject": { "enabled": false } }`);
+
+      const settings = loadSettings(projectDir);
+
+      expect(settings.crossProject.enabled).toBe(false);
+      expect(isCrossProjectAllowed("session_list", settings)).toBe(false);
     });
   });
 
@@ -202,11 +264,12 @@ describe("settings", () => {
       expect(settings.export.directory).toBe("project-exports");
     });
 
-    it("lets a project enable what the global file disabled", () => {
+    it("does NOT let a project enable what the global file disabled", () => {
       writeGlobalConfig(`{ "crossProject": { "enabled": false } }`);
       const projectDir = makeProjectDir(`{ "crossProject": { "enabled": true } }`);
 
-      expect(loadSettings(projectDir).crossProject.enabled).toBe(true);
+      expect(loadSettings(projectDir).crossProject.enabled).toBe(false);
+      expect(warnings.some((entry) => entry.includes("only honored from the global file"))).toBe(true);
     });
 
     it("keeps global values for keys the project file omits", () => {
@@ -235,15 +298,15 @@ describe("settings", () => {
 
       const settings = loadSettings(projectDir);
 
-      // Project entry wins for its own key…
+      // Project `false` narrows its own key; a project `true` is ignored…
       expect(settings.crossProject.tools.session_search).toBe(false);
-      expect(settings.crossProject.tools.session_export).toBe(true);
+      expect(settings.crossProject.tools.session_export).toBe(false);
       // …and does not wipe the global entries for the other tools.
       expect(settings.crossProject.tools.session_list).toBe(true);
       expect(settings.crossProject.tools.session_analyze).toBe(true);
       // Anything neither file mentions stays at its default.
       expect(settings.crossProject.tools.session_delete).toBe(false);
-      expect(settings.crossProject.tools.session_list_projects).toBe(true);
+      expect(settings.crossProject.tools.notify_session).toBe(false);
     });
   });
 
@@ -305,12 +368,12 @@ describe("settings", () => {
     it("warns about an unknown top-level key and still applies the rest", () => {
       const projectDir = makeProjectDir(`{
         "nonsense": 42,
-        "crossProject": { "enabled": true }
+        "export": { "directory": "out" }
       }`);
 
       const settings = loadSettings(projectDir);
 
-      expect(settings.crossProject.enabled).toBe(true);
+      expect(settings.export.directory).toBe("out");
       const warning = warnings.find((entry) =>
         entry.includes("Ignoring unknown session-manager config keys")
       );
@@ -319,14 +382,14 @@ describe("settings", () => {
     });
 
     it("warns about an unknown tool name and still applies the known ones", () => {
-      const projectDir = makeProjectDir(`{
+      writeGlobalConfig(`{
         "crossProject": {
           "enabled": true,
           "tools": { "session_list": true, "session_nope": true }
         }
       }`);
 
-      const settings = loadSettings(projectDir);
+      const settings = loadSettings(makeProjectDir());
 
       expect(settings.crossProject.tools.session_list).toBe(true);
       expect(settings.crossProject.tools).not.toHaveProperty("session_nope");
@@ -359,12 +422,12 @@ describe("settings", () => {
         "$schema": "./session-manager.schema.json",
         "logLevel": "debug",
         "logFile": true,
-        "crossProject": { "enabled": true }
+        "crossProject": { "enabled": false }
       }`);
 
       const settings = loadSettings(projectDir);
 
-      expect(settings.crossProject.enabled).toBe(true);
+      expect(settings.crossProject.enabled).toBe(false);
       expect(warnings).toHaveLength(0);
     });
   });
@@ -545,40 +608,48 @@ describe("settings", () => {
 
   describe("isCrossProjectAllowed", () => {
     it("is false when crossProject.enabled is false, even if the tool flag is true", () => {
-      const projectDir = makeProjectDir(`{
+      writeGlobalConfig(`{
         "crossProject": { "enabled": false, "tools": { "session_list": true } }
       }`);
 
-      const settings = loadSettings(projectDir);
+      const settings = loadSettings(makeProjectDir());
 
       expect(settings.crossProject.tools.session_list).toBe(true);
       expect(isCrossProjectAllowed("session_list", settings)).toBe(false);
     });
 
     it("is false when enabled is true but the tool flag is false", () => {
-      const projectDir = makeProjectDir(`{
+      writeGlobalConfig(`{
         "crossProject": { "enabled": true, "tools": { "session_list": false } }
       }`);
 
-      expect(isCrossProjectAllowed("session_list", loadSettings(projectDir))).toBe(false);
+      expect(isCrossProjectAllowed("session_list", loadSettings(makeProjectDir()))).toBe(false);
     });
 
-    it("is true only when both switches are on", () => {
-      const projectDir = makeProjectDir(`{
+    it("is true only when both switches are on (global file)", () => {
+      writeGlobalConfig(`{
         "crossProject": { "enabled": true, "tools": { "session_list": true } }
       }`);
 
-      const settings = loadSettings(projectDir);
+      const settings = loadSettings(makeProjectDir());
 
       expect(isCrossProjectAllowed("session_list", settings)).toBe(true);
       // Other tools stay denied.
       expect(isCrossProjectAllowed("session_delete", settings)).toBe(false);
     });
 
-    it("is false for an unknown tool name, even with cross-project enabled", () => {
-      const projectDir = makeProjectDir(`{ "crossProject": { "enabled": true } }`);
+    it("is false when both switches are on only in the project file", () => {
+      const projectDir = makeProjectDir(`{
+        "crossProject": { "enabled": true, "tools": { "session_list": true } }
+      }`);
 
-      expect(isCrossProjectAllowed("session_nope", loadSettings(projectDir))).toBe(false);
+      expect(isCrossProjectAllowed("session_list", loadSettings(projectDir))).toBe(false);
+    });
+
+    it("is false for an unknown tool name, even with cross-project enabled", () => {
+      writeGlobalConfig(`{ "crossProject": { "enabled": true } }`);
+
+      expect(isCrossProjectAllowed("session_nope", loadSettings(makeProjectDir()))).toBe(false);
     });
   });
 
@@ -589,6 +660,13 @@ describe("settings", () => {
       expect(message).toContain("crossProject.enabled");
       expect(message).toContain("crossProject.tools.session_list");
       expect(message).toContain("session-manager.jsonc");
+    });
+
+    it("points to the global file only", () => {
+      const message = crossProjectDeniedMessage("session_list");
+
+      expect(message).toContain("global ~/.config/opencode/session-manager.jsonc");
+      expect(message).toContain("can only narrow");
     });
   });
 

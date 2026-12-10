@@ -243,6 +243,60 @@ Implemented in commits `34c7fc5`, `fc31c84` and `a474c69`; tests in `eae1469`:
 `tests/live/session-handoff.test.ts` (a real `git worktree add`, asserting that
 the new session's directory is the main worktree).
 
+## Amendment 2026-10-20 — global-only grants, prompts, caller exports, post-filter
+
+Background: `docs/research_project_list_and_cross_project_guards.md` sections
+5-7 (risks R1-R4, R6, R7). Applies to the V2 port (ADR 0007).
+
+- **Global-only grants.** Only the global
+  `~/.config/opencode/session-manager.jsonc` can set `crossProject.enabled: true`
+  or `crossProject.tools.<tool>: true`. The project file
+  `<dir>/.opencode/session-manager.jsonc` can only narrow (`false`). A `true`
+  there is ignored (the global or default value stays) and logged as a warning:
+  "cross-project access is only honored from the global file". Reason: a cloned
+  or hostile repo, or an agent writing that file, could grant itself
+  cross-project reads (R1). Other keys (`export.directory`, `handoff.maxHops`)
+  still merge with project-wins. Fail-closed parsing and the per-directory
+  cache are unchanged.
+- **Prompt on cross-project handoff and export.** `session_handoff` and
+  `session_export` call `ctx.permission.assert` when the target project differs
+  from the caller's, after the settings gate allowed it. The resource is
+  `<callerProject> -> <targetProject>:<sessionId>`; the metadata names both
+  projects, the session id and a description. A rejection is rethrown untouched.
+  For handoff the target project is only known after `session.create`, so the
+  new session is removed again before the rethrow and no prompt is sent.
+  Same-project handoff and export stay unprompted (ADR 0006 intact) (R2).
+- **Exports land in the caller's directory.** A cross-project export resolves
+  the export directory from the CALLER's settings and directory, never from the
+  target project's tree or its `export.directory` (R3, R4). `.opencode/exports/`
+  is now in `.gitignore`.
+- **Cursor overrides the project filter (live finding).** Checked on host
+  2.1.0 through the HTTP API `GET /api/session` (not through the plugin ctx): an
+  unfiltered list crosses projects, and a `cursor` overrides the `project`
+  filter (a cursor from an unfiltered query used with `project=X` returned all
+  projects; a cursor from a project-A query used with `project=B` returned
+  project A). The LLM supplies `cursor` and `parentId`, so the host filter is not
+  a scope guarantee (R6).
+- **Post-filter.** `session_list` and `session_search` drop every returned
+  session whose `projectID` differs from the resolved project, and report a
+  `filteredOut` count when they drop any. This post-filter is the guarantee.
+  `session_delete`'s child count is not post-filtered: its `parentID` is the
+  already scoped target, its cursor comes from the host, and it only exposes a
+  number that must cover every child the recursive delete removes.
+- **One not-found message.** Every `sessionId` lookup refuses "does not exist",
+  "unreadable" and "another project, not allowed" with the same text:
+  `Session <id> not found or not accessible.` The owning project id is never
+  echoed. When the tool has no cross-project grant, the canonical denial text
+  (pointing at the global file only) is appended; it depends only on the
+  caller's settings, so it is identical in every case. `notify_session` checks
+  scope before its optional `projectId` guard.
+- **Residual risk change.** The existence oracle accepted above (RISK1) is
+  closed for `sessionId` lookups. Still open: anything with write access to the
+  global file (deny agent edits there in the host permission config); settings
+  are cached per directory, so a change needs a restart; the prompts and the
+  `ctx.session.list` cursor behaviour are UNVERIFIED on a live V2 host through
+  the plugin context (ADR 0007 Notes 3, 13).
+
 ## Options Considered
 
 | Option | Pros | Cons | Verdict |

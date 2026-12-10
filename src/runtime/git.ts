@@ -66,6 +66,27 @@ export function branchExists(directory: string, branch: string): boolean {
 }
 
 /**
+ * The path of `directory`'s repository's MAIN worktree: the first entry of
+ * `git worktree list --porcelain`. Returns `null` (never throws) when
+ * `directory` is not a git repo, git is not installed, or the listing has no
+ * worktree line. Used by `session_handoff` (V2) as the default target: a
+ * handoff made from a linked worktree lands in the main checkout (Epic F2).
+ */
+export function getMainWorktreePath(directory: string): string | null {
+  const listing = runGit(directory, ["worktree", "list", "--porcelain"]);
+  if (listing === null) {
+    return null;
+  }
+
+  const firstWorktreeLine = listing.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+  if (!firstWorktreeLine) {
+    return null;
+  }
+  const mainWorktreePath = firstWorktreeLine.slice("worktree ".length).trim();
+  return mainWorktreePath.length > 0 ? mainWorktreePath : null;
+}
+
+/**
  * The branch currently checked out in `directory`'s repo's MAIN worktree
  * (never the worktree at `directory` itself, if that happens to be a linked
  * one) — resolved via `git worktree list --porcelain`, whose first entry is
@@ -77,17 +98,8 @@ export function branchExists(directory: string, branch: string): boolean {
  * nothing in that case).
  */
 export function getMainWorktreeBranch(directory: string): string | null {
-  const listing = runGit(directory, ["worktree", "list", "--porcelain"]);
-  if (listing === null) {
-    return null;
-  }
-
-  const firstWorktreeLine = listing.split(/\r?\n/).find((line) => line.startsWith("worktree "));
-  if (!firstWorktreeLine) {
-    return null;
-  }
-  const mainWorktreePath = firstWorktreeLine.slice("worktree ".length).trim();
-  if (!mainWorktreePath) {
+  const mainWorktreePath = getMainWorktreePath(directory);
+  if (mainWorktreePath === null) {
     return null;
   }
 

@@ -1,126 +1,96 @@
 /**
- * Metrics driver: analyze session usage (tokens, cost, tool calls).
- *
- * Cost and token counts are read straight off the `session` row (D5).
- * OpenCode already records them per session; recomputing from message
- * contents would be both wrong and model-dependent.
- *
- * Tool usage comes from `part` rows (`data.type = "tool"`), not from
- * pattern-matching message text.
+ * Metrics driver (V2): session totals come from the session record
+ * (`Session.Info.cost` / `tokens` / `outcome` / `time`), recorded by OpenCode
+ * and never recomputed (D5). Message and tool counts come from
+ * `ctx.session.context`, so they only cover the context window (messages
+ * since the latest compaction); the output says so with `countsScope`.
  */
 
-import {
-  countPartTypes,
-  getSession,
-  getSessionMessages,
-  getSessionTokens,
-  getToolNames,
-} from "./db";
-import type { SessionMetrics } from "./types";
+import type { SessionInfo, SessionMessage } from "./v2";
 
-/**
- * Analyze a session and return metrics.
- */
-export function analyzeSession(sessionId: string): SessionMetrics {
-  const session = getSession(sessionId);
-  if (!session) {
-    throw new Error(`Session not found: ${sessionId}`);
-  }
-
-  try {
-    const tokens = getSessionTokens(sessionId) ?? {
-      cost: 0,
-      input: 0,
-      output: 0,
-      reasoning: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-    };
-
-    const partCounts = countPartTypes(sessionId);
-    const toolsUsed = getToolNames(sessionId);
-
-    // Session duration: first to last message timestamp.
-    const messages = getSessionMessages(sessionId);
-    let duration = 0;
-    if (messages.length >= 2) {
-      const first = new Date(messages[0].created).getTime();
-      const last = new Date(messages[messages.length - 1].created).getTime();
-      duration = last - first;
-    }
-
-    return {
-      sessionId,
-      totalMessages: session.messageCount,
-      totalTokens: tokens.input + tokens.output + tokens.reasoning,
-      inputTokens: tokens.input,
-      outputTokens: tokens.output,
-      reasoningTokens: tokens.reasoning,
-      cacheReadTokens: tokens.cacheRead,
-      cacheWriteTokens: tokens.cacheWrite,
-      cost: tokens.cost,
-      toolCalls: partCounts.tool ?? 0,
-      toolsUsed,
-      partCounts,
-      duration,
-    };
-  } catch (error) {
-    throw new Error(
-      `Failed to analyze session: ${error instanceof Error ? error.message : String(error)}`
-    );
-  }
+export interface SessionMetrics {
+  sessionId: string;
+  outcome: string | null;
+  cost: number;
+  tokens: {
+    total: number;
+    input: number;
+    output: number;
+    reasoning: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
+  durationMs: number;
+  countsScope: "context";
+  messageCounts: Record<string, number>;
+  toolCalls: number;
+  toolsUsed: string[];
 }
 
-/**
- * Cost breakdown across multiple sessions.
- */
-export function getProjectCost(sessionIds: string[]): {
-  totalCost: number;
-  sessionCosts: Record<string, number>;
-  averageCost: number;
-} {
-  const sessionCosts: Record<string, number> = {};
-  let totalCost = 0;
+export function analyzeSession(session: SessionInfo, messages: readonly SessionMessage[]): SessionMetrics {
+  const tokens = session.tokens ?? { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+  const messageCounts: Record<string, number> = {};
+  const tools = new Set<string>();
+  let toolCalls = 0;
 
-  for (const sessionId of sessionIds) {
-    try {
-      const metrics = analyzeSession(sessionId);
-      sessionCosts[sessionId] = metrics.cost;
-      totalCost += metrics.cost;
-    } catch {
-      // Skip sessions that fail to analyze.
+  for (const raw of messages) {
+    const message = raw as unknown as { type?: unknown; content?: unknown };
+    const type = typeof message.type === "string" ? message.type : "unknown";
+    messageCounts[type] = (messageCounts[type] ?? 0) + 1;
+    if (type === "assistant" && Array.isArray(message.content)) {
+      for (const part of message.content as Array<{ type?: unknown; name?: unknown }>) {
+        if (part.type === "tool") {
+          toolCalls += 1;
+          if (typeof part.name === "string") {
+            tools.add(part.name);
+          }
+        }
+      }
     }
   }
 
+  const created = session.time?.created ?? 0;
+  const updated = session.time?.updated ?? 0;
+
   return {
-    totalCost,
-    sessionCosts,
-    averageCost: sessionIds.length > 0 ? totalCost / sessionIds.length : 0,
+    sessionId: session.id,
+    outcome: session.outcome ?? null,
+    cost: typeof session.cost === "number" ? session.cost : 0,
+    tokens: {
+      total: tokens.input + tokens.output + tokens.reasoning,
+      input: tokens.input,
+      output: tokens.output,
+      reasoning: tokens.reasoning,
+      cacheRead: tokens.cache?.read ?? 0,
+      cacheWrite: tokens.cache?.write ?? 0,
+    },
+    durationMs: created > 0 && updated >= created ? updated - created : 0,
+    countsScope: "context",
+    messageCounts,
+    toolCalls,
+    toolsUsed: [...tools].sort(),
   };
 }
 
-/**
- * Format metrics for display.
- */
 export function formatMetrics(metrics: SessionMetrics): string {
-  const parts = Object.entries(metrics.partCounts)
+  const counts = Object.entries(metrics.messageCounts)
     .sort((a, b) => b[1] - a[1])
     .map(([type, count]) => `${type}=${count}`)
     .join(", ");
 
   return `
 Session Metrics for ${metrics.sessionId}:
-- Total Messages: ${metrics.totalMessages}
-- Total Tokens: ${metrics.totalTokens.toLocaleString()}
-  - Input: ${metrics.inputTokens.toLocaleString()}
-  - Output: ${metrics.outputTokens.toLocaleString()}
-  - Reasoning: ${metrics.reasoningTokens.toLocaleString()}
-  - Cache read/write: ${metrics.cacheReadTokens.toLocaleString()}/${metrics.cacheWriteTokens.toLocaleString()}
+- Outcome: ${metrics.outcome ?? "unknown"}
+- Total Tokens: ${metrics.tokens.total.toLocaleString()}
+  - Input: ${metrics.tokens.input.toLocaleString()}
+  - Output: ${metrics.tokens.output.toLocaleString()}
+  - Reasoning: ${metrics.tokens.reasoning.toLocaleString()}
+  - Cache read/write: ${metrics.tokens.cacheRead.toLocaleString()}/${metrics.tokens.cacheWrite.toLocaleString()}
 - Cost: $${metrics.cost.toFixed(4)}
-- Tool Calls: ${metrics.toolCalls}
-- Tools Used: ${metrics.toolsUsed.length > 0 ? metrics.toolsUsed.join(", ") : "None"}
-- Parts: ${parts || "None"}
-- Duration: ${formatDuration(metrics.duration)}
+- Duration: ${formatDuration(metrics.durationMs)}
+- Context window: messages ${counts || "none"}; tool calls ${metrics.toolCalls}; tools ${
+    metrics.toolsUsed.length > 0 ? metrics.toolsUsed.join(", ") : "none"
+  }
   `.trim();
 }
 
@@ -128,11 +98,9 @@ function formatDuration(milliseconds: number): string {
   if (milliseconds === 0) {
     return "Unknown";
   }
-
   const seconds = Math.floor(milliseconds / 1000);
   const minutes = Math.floor(seconds / 60);
   const hours = Math.floor(minutes / 60);
-
   if (hours > 0) {
     return `${hours}h ${minutes % 60}m`;
   }
