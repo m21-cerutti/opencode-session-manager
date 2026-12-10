@@ -37,9 +37,9 @@ version or date is set yet.
   object and requires OpenCode 2.0.32 with `@opencode/plugin` 2.0.32 (exact
   pin, dev + peer). No dual export. To keep V1, stay on the tag
   `pre-v2-migration`.
-- **10 tools.** Removed: `session_list_projects` (the V2 plugin context has no
+- **11 tools.** Removed: `session_list_projects` (the V2 plugin context has no
   project domain), `session_archive` and `session_unarchive` (deferred, see
-  Known gaps). New: `session_notify`, `session_rename`.
+  Known gaps). New: `session_notify`, `session_rename`, `session_permissions`.
 - **`session_handoff` takes `directory` instead of `projectId`.** Its other
   arguments are unchanged (`title`, `prompt`, `agent`, `model`, `baseBranch`).
   The new session is a top-level session with no `parentID`. Hop depth is kept
@@ -57,8 +57,8 @@ version or date is set yet.
   checked against the caller's project and the `crossProject` flags.
   `session_list`, `session_search` and `session_notify` keep `projectId`.
 - **`crossProject.tools` keys:** `session_list_projects`, `session_archive` and
-  `session_unarchive` are warned about and ignored. New keys `session_rename`
-  and `session_notify`, default `false`.
+  `session_unarchive` are warned about and ignored. New keys `session_rename`,
+  `session_notify`, and `session_permissions`, default `false`.
 - **Environment:** `OPENCODE_DB` and `SESSION_MANAGER_ARCHIVE_INDEX` have no
   effect any more.
 
@@ -72,13 +72,29 @@ version or date is set yet.
   or appends ` (done)`. Defaults to the calling session, which needs no prompt
   so agents can mark finished work unattended; another session asks the user
   (action `session_rename`) and is project-scoped.
+- **`session_permissions(sessionId?)`** (11th tool): report permission decisions
+  (allowed, asked, denied, interrupted, failed) of a session. Reads from a hybrid
+  recorder (plugin-side event stream persisted to a JSONL file at
+  `~/.local/share/opencode/session-manager/permissions/<sessionID>.jsonl`,
+  trim threshold 256 KiB, kept tail ~128 KiB) and transcript data; merges and
+  flags incomplete data with `partial: true` when recorder started late, file
+  was trimmed, a completed or failed transcript call has no recorded permission
+  record (an approved ask may be missing), compaction cuts the window, or call times are unknown. See ADR 0008 Partial flag for all reasons.
+  Cross-project access opt-in: `crossProject.tools.session_permissions` (default
+  false). Resources stored plaintext (truncated to 200 chars); `sessionId`
+  validated against `^ses_[A-Za-z0-9]+$` to prevent path escape. Design:
+  [ADR 0008](docs/adr/0008_session_permissions.md). Opt-in probe: set
+  `SESSION_MANAGER_PROBE=1` to enable the temporary `session_permissions_probe`
+  tool (not a public tool; decision pending in TODO.md H3).
 - **`filter` option** on `session_read_transcript` and `session_export`: a list
   of entry kinds to keep.
 - **`session_delete` is gated** by `ctx.permission.assert` (action
   `session_delete`, with the descendant count) on top of `force: true`, the
-  calling-session and ancestor guards.
-- **Offline test suite** `tests/v2/**` with a fake V2 plugin context (54 tests),
-  173 tests in 8 files in total (`pnpm test:vitest`).
+  calling-session and ancestor guards. Removes the session's
+  `<sessionID>.jsonl` from the permission store after the host delete succeeds;
+  removal failures do not fail the delete. Child sessions' files remain.
+- **Offline test suite** `tests/v2/**` with a fake V2 plugin context, 402 tests
+  in 11 files in total (`pnpm test:vitest`).
 - **Logging to an own file:** `~/.local/share/opencode/log/session-manager.log`
   (JSON lines), or the string `logFile` of the project config.
 
@@ -116,15 +132,20 @@ version or date is set yet.
   `docs/TOOL_SPEC.md` and `docs/FEATURES.md` still describe V1 (TODO.md I10).
   `opencode.jsonc` still has the V1 `permission` / `plugin` keys (I9) and
   `.opencode/package.json` a V1 dependency (I11).
-- **UNVERIFIED on a live V2 host** (ADR 0007 Notes 1-10, TODO.md I8): plugin
-  load in CLI and Desktop and the plain tool names; no input validation or
-  defaults by V2; `permission.assert` prompts for `session_delete`,
+- **UNVERIFIED on a live V2 host** (ADR 0007 Notes 1-10, ADR 0008 Notes 1-10,
+  TODO.md I8): plugin load in CLI and Desktop and the plain tool names; no input
+  validation or defaults by V2; `permission.assert` prompts for `session_delete`,
   `session_notify`, `session_rename`; a rethrown assert rejection ending the
   step; the compaction message being part of `ctx.session.context`;
   `session.create` with `location` creating a top-level session and resolving
   the project; `session.prompt` on another project's session; `session.update`
   keeping metadata; the `project` input of `session.list`; the `os.homedir()`
-  log path.
+  log path; `permission.asked` / `permission.replied` delivered through
+  `ctx.event.subscribe`; `ctx.permission.hook('evaluate')` called with usable
+  call ids; `source.id` present in Code Mode `execute` calls; `session.update`
+  merge/replace semantics and size limits; JSONL path writable; single setup()
+  recorder; hook ordering and effect finality; `reject` replied per request;
+  `evaluate` for tools without `permission` option; `close()` replied events.
 
 ### Added
 

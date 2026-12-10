@@ -49,6 +49,7 @@ const EXPECTED_TOOLS = [
   "session_search",
   "session_notify",
   "session_rename",
+  "session_permissions",
 ];
 
 describe("V2 read tools", () => {
@@ -90,7 +91,7 @@ describe("V2 read tools", () => {
     });
   }
 
-  it("registers exactly the 10 N2 tools, all native (codemode false)", async () => {
+  it("registers exactly the 11 tools, all native (codemode false)", async () => {
     const fake = await setup();
 
     expect([...fake.tools.keys()].sort()).toEqual([...EXPECTED_TOOLS].sort());

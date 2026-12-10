@@ -62,6 +62,35 @@ export interface FakeOptions {
   removeFails?: boolean;
   /** Session ids whose `session.get` rejects (the session stays in the map). */
   unreadable?: string[];
+  /** Expose `ctx.event.subscribe`, driven by `FakeContext.events`. */
+  withEventSubscribe?: boolean;
+  /** Expose `ctx.permission.hook`, recorded in `FakeContext.hooks`. */
+  withPermissionHook?: boolean;
+}
+
+/** Controller of the fake event stream (`ctx.event.subscribe`). */
+export interface FakeEvents {
+  /** Number of `subscribe` calls. */
+  subscribeCalls: number;
+  /** Signal passed to the latest `subscribe` call. */
+  signal?: AbortSignal;
+  /** Queue one event for the consumer. */
+  push(event: unknown): void;
+  /** End the stream normally (`done: true`). */
+  end(): void;
+  /** Make the next `next()` reject with `error`. */
+  fail(error: Error): void;
+  /** Resolves once the consumer waits on `next()` with an empty queue (every pushed event was taken). */
+  idle(): Promise<void>;
+  /** Resolves when the iterator returned `done` or threw (stream finished for the consumer). */
+  finished: Promise<void>;
+}
+
+/** One `permission.hook` registration. */
+export interface FakeHook {
+  name: string;
+  callback: (input: any) => void;
+  disposeCalls: number;
 }
 
 export interface FakeContext {
@@ -74,6 +103,86 @@ export interface FakeContext {
   removed: string[];
   updates: any[];
   listCalls: any[];
+  /** Every `session.get` sessionID, in call order. */
+  getCalls: string[];
+  /** Present when `withEventSubscribe`. */
+  events?: FakeEvents;
+  /** `permission.hook` registrations (filled when `withPermissionHook`). */
+  hooks: FakeHook[];
+  /** Cleanup returned by `plugin.setup()` (set by `setupPlugin`). */
+  cleanup?: () => Promise<void>;
+}
+
+function createFakeEvents(): { events: FakeEvents; subscribe: (opts?: { signal?: AbortSignal }) => AsyncIterable<unknown> } {
+  const queue: unknown[] = [];
+  let ended = false;
+  let error: Error | null = null;
+  let wake: (() => void) | null = null;
+  let idleWaiters: Array<() => void> = [];
+  let markFinished!: () => void;
+  const finished = new Promise<void>((resolve) => (markFinished = resolve));
+
+  function notify(): void {
+    const current = wake;
+    wake = null;
+    current?.();
+  }
+
+  const events: FakeEvents = {
+    subscribeCalls: 0,
+    push(event) {
+      queue.push(event);
+      notify();
+    },
+    end() {
+      ended = true;
+      notify();
+    },
+    fail(failure) {
+      error = failure;
+      notify();
+    },
+    idle() {
+      if (wake !== null && queue.length === 0) return Promise.resolve();
+      return new Promise<void>((resolve) => idleWaiters.push(resolve));
+    },
+    finished,
+  };
+
+  function subscribe(opts?: { signal?: AbortSignal }): AsyncIterable<unknown> {
+    events.subscribeCalls += 1;
+    const signal = opts?.signal;
+    events.signal = signal;
+    // Aborting wakes a pending `next()`, which then returns `done`.
+    signal?.addEventListener("abort", notify, { once: true });
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          async next(): Promise<IteratorResult<unknown>> {
+            for (;;) {
+              if (error) {
+                markFinished();
+                throw error;
+              }
+              if (signal?.aborted || (ended && queue.length === 0)) {
+                markFinished();
+                return { done: true, value: undefined };
+              }
+              if (queue.length > 0) return { done: false, value: queue.shift() };
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+                const waiters = idleWaiters;
+                idleWaiters = [];
+                for (const waiter of waiters) waiter();
+              });
+            }
+          },
+        };
+      },
+    };
+  }
+
+  return { events, subscribe };
 }
 
 let counter = 0;
@@ -103,6 +212,8 @@ export function createFakeContext(options: FakeOptions): FakeContext {
   const removed: string[] = [];
   const updates: any[] = [];
   const listCalls: any[] = [];
+  const getCalls: string[] = [];
+  const hooks: FakeHook[] = [];
   const agents: FakeAgent[] = options.agents ?? [
     { id: "build", name: "build", mode: "primary", hidden: false },
     { id: "plan", name: "plan", mode: "primary", hidden: false },
@@ -118,6 +229,7 @@ export function createFakeContext(options: FakeOptions): FakeContext {
 
   const session: Record<string, unknown> = {
     get: async ({ sessionID }: { sessionID: string }) => {
+      getCalls.push(sessionID);
       if (options.unreadable?.includes(sessionID)) throw new Error(`storage error reading ${sessionID}`);
       return get(sessionID);
     },
@@ -180,7 +292,27 @@ export function createFakeContext(options: FakeOptions): FakeContext {
     };
   }
 
-  const ctx = {
+  const permission: Record<string, unknown> = {
+    assert: async (input: unknown) => {
+      asserts.push(input);
+      if (options.assert) await options.assert(input);
+    },
+  };
+  if (options.withPermissionHook) {
+    permission.hook = async (name: string, callback: (input: any) => void) => {
+      const hook: FakeHook = { name, callback, disposeCalls: 0 };
+      hooks.push(hook);
+      return {
+        dispose: async () => {
+          hook.disposeCalls += 1;
+        },
+      };
+    };
+  }
+
+  const fakeEvents = options.withEventSubscribe ? createFakeEvents() : undefined;
+
+  const ctx: Record<string, unknown> = {
     app: { name: "opencode", version: "2.0.32-test", channel: "test" },
     location: {
       directory: options.directory,
@@ -197,21 +329,31 @@ export function createFakeContext(options: FakeOptions): FakeContext {
     agent: {
       list: async (input: unknown) => ({ location: input, data: agents }),
     },
-    permission: {
-      assert: async (input: unknown) => {
-        asserts.push(input);
-        if (options.assert) await options.assert(input);
-      },
-    },
+    permission,
   };
+  if (fakeEvents) ctx.event = { subscribe: fakeEvents.subscribe };
 
-  return { ctx, tools, sessions, asserts, created, prompts, removed, updates, listCalls };
+  return {
+    ctx,
+    tools,
+    sessions,
+    asserts,
+    created,
+    prompts,
+    removed,
+    updates,
+    listCalls,
+    getCalls,
+    ...(fakeEvents ? { events: fakeEvents.events } : {}),
+    hooks,
+  };
 }
 
 /** Run the real plugin `setup` against a fake context. */
 export async function setupPlugin(options: FakeOptions): Promise<FakeContext> {
   const fake = createFakeContext(options);
-  await plugin.setup(fake.ctx);
+  const cleanup: unknown = await plugin.setup(fake.ctx);
+  if (typeof cleanup === "function") fake.cleanup = cleanup as () => Promise<void>;
   return fake;
 }
 

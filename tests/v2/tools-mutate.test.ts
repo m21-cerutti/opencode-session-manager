@@ -5,32 +5,60 @@
  * `ctx.permission.assert` where the design requires it.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { resetLogger } from "../../src/runtime/logger";
+import { resetLogger, setLogSink, type LogEntry } from "../../src/runtime/logger";
+import { permissionsDirectory } from "../../src/runtime/permissions";
 import { resetSettingsCache } from "../../src/runtime/settings";
 import { call, makeSession, setupPlugin, type FakeOptions } from "./fake-context";
 
+/**
+ * Pass-through wrapper of the plugin's permission store: by default `remove` is the
+ * real one; a test can set `removeHook` to observe the call or make it throw (a
+ * contract breach that `session_delete` must still survive).
+ */
+const storeSpy = vi.hoisted(() => ({
+  removeHook: undefined as undefined | ((sessionID: string, real: () => Promise<boolean>) => Promise<boolean>),
+}));
+
+vi.mock("../../src/runtime/permissions", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/runtime/permissions")>();
+  return {
+    ...actual,
+    createPermissionStore: (options?: Parameters<typeof actual.createPermissionStore>[0]) => {
+      const store = actual.createPermissionStore(options);
+      return {
+        ...store,
+        remove: (sessionID: string) =>
+          storeSpy.removeHook ? storeSpy.removeHook(sessionID, () => store.remove(sessionID)) : store.remove(sessionID),
+      };
+    },
+  };
+});
+
 describe("V2 mutating and list tools", () => {
   let root: string;
+  let home: string;
   const homeBackup = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "sm-v2-mutate-"));
-    const home = join(root, "home");
+    home = join(root, "home");
     mkdirSync(home, { recursive: true });
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    storeSpy.removeHook = undefined;
     resetSettingsCache();
   });
 
   afterEach(() => {
     process.env.HOME = homeBackup.HOME;
     process.env.USERPROFILE = homeBackup.USERPROFILE;
+    storeSpy.removeHook = undefined;
     resetSettingsCache();
     resetLogger();
     rmSync(root, { recursive: true, force: true });
@@ -196,6 +224,144 @@ describe("V2 mutating and list tools", () => {
       expect(ok).toBe(false);
       expect(body.error).toContain("could not read the calling session");
       expect(fake.removed).toHaveLength(0);
+    });
+
+    describe("permission store file (ADR 0008)", () => {
+      const storeDir = () => permissionsDirectory(home);
+      const storeFile = (sessionID: string) => join(storeDir(), `${sessionID}.jsonl`);
+      const line = (sessionID: string) => `${JSON.stringify({ ts: 1, kind: "start", sessionID, startedAt: 1 })}\n`;
+
+      /** Seed `<home>/.local/share/opencode/session-manager/permissions/<id>.jsonl` for each id. */
+      function seedStore(...sessionIDs: string[]): void {
+        mkdirSync(storeDir(), { recursive: true });
+        for (const id of sessionIDs) writeFileSync(storeFile(id), line(id), "utf8");
+      }
+
+      const listing = () => readdirSync(storeDir()).sort();
+
+      const deleted = (permissionsRemoved: boolean) => ({
+        success: true,
+        message: "Session ses_target deleted with 2 child session(s)",
+        sessionId: "ses_target",
+        childSessionsDeleted: 2,
+        permissionsRemoved,
+      });
+
+      it("success removes the target's JSONL (and .tmp) and reports permissionsRemoved:true; other files stay", async () => {
+        seedStore("ses_target", "ses_caller", "ses_other", "ses_child");
+        writeFileSync(`${storeFile("ses_target")}.tmp`, "leftover", "utf8");
+        const fake = await setup();
+        const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_target", force: true });
+
+        expect(ok).toBe(true);
+        expect(body).toStrictEqual(deleted(true));
+        expect(fake.removed).toStrictEqual(["ses_target"]);
+        // Child store files are NOT removed (accepted, ADR 0008): ses_child survives.
+        expect(listing()).toStrictEqual(["ses_caller.jsonl", "ses_child.jsonl", "ses_other.jsonl"]);
+      });
+
+      it("success without any store file still reports permissionsRemoved:true", async () => {
+        const fake = await setup();
+        const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_target", force: true });
+        expect(ok).toBe(true);
+        expect(body).toStrictEqual(deleted(true));
+      });
+
+      it("calls the store remove only AFTER ctx.session.remove succeeded", async () => {
+        seedStore("ses_target");
+        const order: string[] = [];
+        const fake = await setup();
+        storeSpy.removeHook = async (sessionID, real) => {
+          order.push(`store.remove:${sessionID}:hostRemoved=${fake.removed.join(",")}`);
+          return real();
+        };
+        const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_target", force: true });
+        expect(ok).toBe(true);
+        expect(body).toStrictEqual(deleted(true));
+        expect(order).toStrictEqual(["store.remove:ses_target:hostRemoved=ses_target"]);
+        expect(existsSync(storeFile("ses_target"))).toBe(false);
+      });
+
+      it("a store failure (the path is a directory) does not fail the delete: permissionsRemoved:false", async () => {
+        mkdirSync(join(storeFile("ses_target"), "inner"), { recursive: true });
+        const fake = await setup();
+        const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_target", force: true });
+
+        expect(ok).toBe(true);
+        expect(body).toStrictEqual(deleted(false));
+        expect(fake.removed).toStrictEqual(["ses_target"]);
+        expect(existsSync(storeFile("ses_target"))).toBe(true);
+      });
+
+      it("a store remove that THROWS is caught: delete succeeds with permissionsRemoved:false and a warning", async () => {
+        seedStore("ses_target");
+        storeSpy.removeHook = async () => {
+          throw new Error("store exploded");
+        };
+        const fake = await setup();
+        // After setup(): the plugin's configureLogger installs its own file sink.
+        const logs: LogEntry[] = [];
+        setLogSink((entry) => logs.push(entry));
+        const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_target", force: true });
+
+        expect(ok).toBe(true);
+        expect(body).toStrictEqual(deleted(false));
+        expect(fake.removed).toStrictEqual(["ses_target"]);
+        expect(existsSync(storeFile("ses_target"))).toBe(true);
+        expect(
+          logs.some((entry) => entry.level === "warn" && entry.message === "session_delete: permission store removal failed")
+        ).toBe(true);
+      });
+
+      it("a permission rejection leaves the store file in place", async () => {
+        seedStore("ses_target");
+        const fake = await setup({
+          assert: () => {
+            throw new Error("rejected by user");
+          },
+        });
+        await expect(call(fake, "session_delete", { sessionId: "ses_target", force: true })).rejects.toThrow("rejected by user");
+        expect(fake.removed).toStrictEqual([]);
+        expect(listing()).toStrictEqual(["ses_target.jsonl"]);
+      });
+
+      it.each([
+        ["without force:true", { sessionId: "ses_target" }, {}],
+        ["without ctx.session.list (2.0.32 gap)", { sessionId: "ses_target", force: true }, { withList: false }],
+      ])("a refusal (%s) leaves the store file in place", async (_name, input, extra) => {
+        seedStore("ses_target");
+        const fake = await setup(extra as Partial<FakeOptions>);
+        const { ok, body } = await call(fake, "session_delete", input);
+        expect(ok).toBe(false);
+        expect(body.success).toBe(false);
+        expect(body.permissionsRemoved).toBeUndefined();
+        expect(fake.removed).toStrictEqual([]);
+        expect(listing()).toStrictEqual(["ses_target.jsonl"]);
+      });
+
+      it("a refused cross-project delete leaves that session's store file in place", async () => {
+        seedStore("ses_other");
+        const fake = await setup();
+        const { ok } = await call(fake, "session_delete", { sessionId: "ses_other", force: true });
+        expect(ok).toBe(false);
+        expect(listing()).toStrictEqual(["ses_other.jsonl"]);
+      });
+
+      it("a host delete failure (ctx.session.remove throws) leaves the store file in place", async () => {
+        seedStore("ses_target");
+        let storeCalls = 0;
+        storeSpy.removeHook = async (_sessionID, real) => {
+          storeCalls += 1;
+          return real();
+        };
+        const fake = await setup({ removeFails: true });
+        const { ok, body } = await call(fake, "session_delete", { sessionId: "ses_target", force: true });
+
+        expect(ok).toBe(false);
+        expect(body).toStrictEqual({ success: false, error: "remove failed", sessionId: "ses_target" });
+        expect(storeCalls).toBe(0);
+        expect(listing()).toStrictEqual(["ses_target.jsonl"]);
+      });
     });
   });
 

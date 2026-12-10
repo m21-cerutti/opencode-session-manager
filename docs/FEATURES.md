@@ -1,6 +1,16 @@
 # Session Management Features — Comparison Matrix
 
+> **V1 Feature Matrix (stale).** This document rates the V1 line and the public ecosystem as of 2026-09. The V2 port updates are tracked in TODO.md I10. For current V2 feature coverage, see [README.md § Feature coverage](../README.md#feature-coverage).
+
 Detailed breakdown of what each public solution provides. See `research_opencode_session_management.md` for full analysis (stars, forks, downloads, gaps).
+
+**V2: `session_permissions` (new feature)**
+- Report permission decisions (allowed, asked, denied, interrupted, failed) within the transcript window since the last compaction; streaming and running transcript-only calls produce no record
+- Read from a hybrid recorder (plugin-side event stream persisted to JSONL) and transcript data; consumers should treat failed rows as real tool failures, not permission denials
+- Flag incomplete data with `partial: true` and reasons (recorder late/missing, file trimmed, call has no record, compaction cut window, times unknown)
+- Resources stored plaintext (200 chars truncated); `sessionId` validated `^ses_[A-Za-z0-9]+$`
+- Cross-project access opt-in: `crossProject.tools.session_permissions` (default false)
+- See [ADR 0008](adr/0008_session_permissions.md#decision) for partial flag reasons and merge rules
 
 ## Features Wanted — Coverage Matrix
 

@@ -99,7 +99,9 @@ describe('CLI (Bun runtime)', () => {
       // (sandboxes + git tie-break) and the handoff main-worktree guards took
       // the bundle to ~236.8KB.
       // V2 port (Epic SM): SQLite runtime dropped, ~204KB.
-      expect(stats.size).toBeLessThan(240000);
+      // Raised 240KB -> 260KB (ADR 0008): session_permissions + recorder + store
+      // (src/runtime/permissions.ts) took the bundle from ~224KB to ~247KB.
+      expect(stats.size).toBeLessThan(260000);
     });
   });
 

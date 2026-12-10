@@ -1,5 +1,17 @@
 # Tool Specification — opencode-session-manager
 
+> **V1 Specification (stale).** Below the V2 summary, this document describes the V1 line only. For the V2 port (active branch `v2-migration`), see [README.md](../README.md#tools) and [ADR 0007](adr/0007_v2_session_manager_port.md) (design record). The V2 line has 11 tools: `session_get_current_id`, `session_read_transcript`, `session_export`, `session_handoff`, `session_delete`, `session_analyze`, `session_list`, `session_search`, `session_notify`, `session_rename`, `session_permissions`. The V1 specification below stays for reference; V2 contract updates are tracked in TODO.md I10.
+
+**V2: `session_permissions`** (11th tool)
+- **Input:** optional `sessionId` (validated against `^ses_[A-Za-z0-9]+$`; defaults to calling session)
+- **Output contract:** `{sessionID, partial: bool, partialReasons: string[], records: [{timestamp (ms), tool, resource, decision ("allowed"|"asked"|"denied"|"interrupted"|"failed"), answer ("once"|"always"|"reject"|null), source ("event"|"transcript"), inferred?}]}`
+- **Purpose:** Report permission decisions of a session, recorded from plugin-side event stream persisted to `~/.local/share/opencode/session-manager/permissions/<sessionID>.jsonl` and merged with transcript data (context window since last compaction). Resources stored plaintext, truncated to 200 chars. `partial: true` flags incomplete data (recorder late, file trimmed, call has no record); see [ADR 0008](adr/0008_session_permissions.md#decision) for all reasons. Failed rows are real tool failures, not permission denials. `session_delete` removes the session's `<sessionID>.jsonl` after the host delete succeeds; removal failures do not fail the delete.
+- **Status:** UNVERIFIED live. Design: [ADR 0008](adr/0008_session_permissions.md).
+
+---
+
+## V1 Specification (archived, not in the V2 port)
+
 11 tools, complete session lifecycle, single plugin, all implemented in
 `src/plugin/index.ts`.
 

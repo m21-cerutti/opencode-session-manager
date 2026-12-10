@@ -5,7 +5,7 @@
  * the V2 plugin context (`ctx.session.*`, `ctx.agent.list`,
  * `ctx.permission.assert`); there is no SDK client and no SQLite reader.
  *
- * Ten tools, all registered with `codemode: false` so they stay native
+ * Eleven tools, all registered with `codemode: false` so they stay native
  * tools (subagents with Code Mode `execute` denied still see them):
  *  1. session_get_current_id   6. session_analyze
  *  2. session_read_transcript  7. session_list    (needs ctx.session.list)
@@ -13,6 +13,15 @@
  *  4. session_handoff          9. session_notify  (permission.assert)
  *  5. session_delete           10. session_rename (permission.assert for other sessions)
  *     (force + permission.assert; needs ctx.session.list for the child count)
+ *                              11. session_permissions (read-only; ADR 0008)
+ *
+ * The opt-in `session_permissions_probe` (env SESSION_MANAGER_PROBE=1, temporary
+ * PoC) is not one of the eleven.
+ *
+ * Permission recorder (ADR 0008): `setup` also starts a long-lived, observe-only
+ * recorder (permission events + `evaluate` hook) that feeds `session_permissions`
+ * through a plugin-owned JSONL store. `setup` returns a cleanup function that
+ * aborts it, disposes the hook and flushes queued writes; whether the host calls that cleanup on shutdown is UNVERIFIED live.
  *
  * Deferred:
  * - TODO(SM.archive): `session_archive` / `session_unarchive` come back in the
@@ -49,6 +58,16 @@ import {
 } from "../runtime/logger";
 import { analyzeSession, formatMetrics } from "../runtime/metrics";
 import { runPermissionMetadataProbe } from "../runtime/permission-store-metadata";
+import {
+  createPermissionStore,
+  isValidSessionID,
+  mergePermissions,
+  parseTranscriptCalls,
+  SESSION_ID_PATTERN,
+  startPermissionRecorder,
+  type PermissionRecorder,
+  type RecorderContext,
+} from "../runtime/permissions";
 import { checkProjectAccess, sessionNotAccessibleMessage, type CallerScope } from "../runtime/scope";
 import { isCrossProjectAllowed, loadSettings, resolveExportDirectory } from "../runtime/settings";
 import {
@@ -266,7 +285,7 @@ const PROJECT_ID_PROPERTY = {
 
 // ------------------------------------------------------------------ plugin
 
-async function setup(ctx: PluginContext): Promise<void> {
+async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
   const pluginDirectory = ctx.location.directory;
 
   // No client.app.log in V2: own JSON-lines file (plan SM.2). A string
@@ -405,6 +424,9 @@ async function setup(ctx: PluginContext): Promise<void> {
   }
 
   // ---------------------------------------------------------------- tools
+
+  /** JSONL store of the permission recorder (ADR 0008); read by `session_permissions`. */
+  const permissionStore = createPermissionStore();
 
   const tools: ToolDefinition[] = [
     {
@@ -936,10 +958,21 @@ async function setup(ctx: PluginContext): Promise<void> {
           await ctx.session.remove({ sessionID: target });
           logWarn("session deleted (permanent)", { sessionId: target, childSessions: children });
 
+          // Only now (host delete succeeded): drop the permission store file of the target (ADR 0008).
+          // Best effort: remove() never throws and its result never changes the delete outcome.
+          // Child sessions are not listed by id here, so their store files are not removed.
+          let permissionsRemoved = false;
+          try {
+            permissionsRemoved = await permissionStore.remove(target);
+          } catch (error) {
+            logWarn("session_delete: permission store removal failed", { sessionId: target, error: errorMessage(error) });
+          }
+
           return success({
             message: `Session ${target} deleted with ${children} child session(s)`,
             sessionId: target,
             childSessionsDeleted: children,
+            permissionsRemoved,
           });
         } catch (error) {
           return failure(error, sessionId ? { sessionId } : {});
@@ -1172,9 +1205,51 @@ async function setup(ctx: PluginContext): Promise<void> {
         }
       },
     },
+
+    {
+      name: "session_permissions",
+      description:
+        "Read-only: per-call permission decisions of a session (allowed, asked, denied, interrupted, failed, with the " +
+        "user's answer when known), merged from a plugin-recorded JSONL store and the transcript. Defaults to the " +
+        "calling session. `partial` is true (with `partialReasons`) when the data may be incomplete: compaction cut " +
+        "the transcript, the recorder was not running, the store was trimmed, or a completed or failed call has no " +
+        "recorded record. The recorder (events + evaluate hook) is UNVERIFIED on a live host (ADR 0008).",
+      input: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string", description: "Session ID (default: the calling session)" },
+        },
+        additionalProperties: false,
+      },
+      async execute(args, toolCtx) {
+        try {
+          const explicit = optionalString(args, "sessionId");
+          if (explicit !== undefined && !isValidSessionID(explicit)) {
+            throw new Error(`Invalid "sessionId": expected a session id matching ${SESSION_ID_PATTERN}`);
+          }
+          const caller = await loadCaller(toolCtx, "session_permissions");
+          const sessionId = explicit ?? caller.id;
+          if (!isValidSessionID(sessionId)) {
+            throw new Error(`Invalid session id "${sessionId}": expected a session id matching ${SESSION_ID_PATTERN}`);
+          }
+          if (sessionId !== caller.id) {
+            await loadScopedSession("session_permissions", caller, sessionId);
+          }
+          const { messages } = await readEntries(sessionId);
+          const lines = await permissionStore.read(sessionId);
+          const merged = mergePermissions(lines, parseTranscriptCalls(messages), {
+            sessionID: sessionId,
+            compacted: hasCompaction(messages),
+          });
+          return success({ ...merged });
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    },
   ];
 
-  // Temporary PoC tool (opt-in via SESSION_MANAGER_PROBE=1, not one of the 10 public tools):
+  // Temporary PoC tool (opt-in via SESSION_MANAGER_PROBE=1, not one of the 11 public tools):
   // remove or keep per ADR 0008. Not in TOOL_NAMES, so cross-project use stays default-deny.
   if (process.env.SESSION_MANAGER_PROBE === "1") {
     tools.push({
@@ -1225,7 +1300,35 @@ async function setup(ctx: PluginContext): Promise<void> {
     }
   });
 
+  // Permission recorder (ADR 0008): observe-only, long-lived. A start failure is
+  // non-fatal: the tool then falls back to the transcript and reports `partial`.
+  // The returned cleanup aborts it; the host calling that cleanup on shutdown is
+  // UNVERIFIED live (if it never does, the process exit ends the subscription).
+  const recorderAbort = new AbortController();
+  let recorder: PermissionRecorder | undefined;
+  try {
+    recorder = await startPermissionRecorder(ctx as unknown as RecorderContext, {
+      signal: recorderAbort.signal,
+      store: permissionStore,
+    });
+  } catch (error) {
+    logWarn("permission recorder failed to start (session_permissions stays transcript-only)", {
+      error: errorMessage(error),
+    });
+  }
+
   logInfo("plugin initialised", { directory: pluginDirectory, tools: tools.length });
+
+  // Shutdown: stop new events, dispose the hook, then let queued writes finish. Never throws.
+  return async () => {
+    recorderAbort.abort();
+    try {
+      await recorder?.stop();
+      await permissionStore.flush();
+    } catch (error) {
+      logWarn("permission recorder cleanup failed", { error: errorMessage(error) });
+    }
+  };
 }
 
 /**

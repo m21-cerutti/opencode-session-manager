@@ -207,12 +207,12 @@ catch {
 $ids = @($tools | ForEach-Object { $_.id })
 # TODO(SM.gap): V2 desktop hosts plugins in the Bun CLI service, not in
 # Electron, and this V1 /experimental/tool route is UNVERIFIED on V2.
-$missing = @("session_get_current_id", "session_read_transcript", "session_export", "session_handoff", "session_delete", "session_analyze", "session_list", "session_search", "session_notify", "session_rename") | Where-Object { $ids -notcontains $_ }
+$missing = @("session_get_current_id", "session_read_transcript", "session_export", "session_handoff", "session_delete", "session_analyze", "session_list", "session_search", "session_notify", "session_rename", "session_permissions") | Where-Object { $ids -notcontains $_ }
 
 if ($missing.Count -gt 0) {
      Write-Host "tools exposed: $($ids -join ', ')"
      Fail "missing from the running Desktop session: $($missing -join ', '). The bundle loads, so check that ~/.config/opencode/plugins/ points at dist/session-manager.js (not the TypeScript sources) and restart Desktop."
 }
 
-Pass "All 10 session manager tools are exposed by the running Desktop server."
+Pass "All 11 session manager tools are exposed by the running Desktop server."
 exit 0

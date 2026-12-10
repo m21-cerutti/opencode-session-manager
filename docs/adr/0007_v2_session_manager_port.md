@@ -53,6 +53,10 @@ as a gap at runtime and fails closed.
 | `session_notify` | `permission.assert` + `session.prompt` on an existing session | implemented |
 | `session_rename` | `session.update({title})`; own session without prompt, other session with `permission.assert` | implemented |
 
+- See also: ADR 0008 scopes an 11th tool, `session_permissions` (read-only
+  permission history for the `session-retro` agent). The tool count goes
+  from 10 to 11 with ADR 0008, which the owner accepted on 2026-10-29.
+
 - Handoff: agent = explicit, else the tool context agent, validated with
   `ctx.agent.list` at the target (no subagent, no hidden agent, ADR 0005);
   model = explicit `provider/model`, else the caller's `Session.Info.model`

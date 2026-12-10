@@ -43,6 +43,7 @@ const DEFAULT_SETTINGS: SessionManagerSettings = {
       session_delete: false,
       session_rename: false,
       session_notify: false,
+      session_permissions: false,
     },
   },
   export: { directory: ".opencode/exports" },

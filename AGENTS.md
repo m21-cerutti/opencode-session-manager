@@ -5,10 +5,11 @@ You are an assistant for OpenCode session management plugin development.
 ## Project facts (high signal)
 
 - **Type:** OpenCode **V2-only** plugin for session lifecycle management (branch `v2-migration`, not merged). The V1 line (SQLite, 11 tools) is the git tag `pre-v2-migration`.
-- **Scope:** 10 tools: `session_get_current_id`, `session_read_transcript`, `session_export` (no `full`), `session_handoff`, `session_delete`, `session_analyze`, `session_list`, `session_search`, `session_notify`, `session_rename`. Deferred: `session_archive` / `session_unarchive` (TODO(SM.archive), after upstream PR #53759) and export/transcript `full` (Epic U.1). Dropped: `session_list_projects`, `move_directory`.
+- **Scope:** 11 tools: `session_get_current_id`, `session_read_transcript`, `session_export` (no `full`), `session_handoff`, `session_delete`, `session_analyze`, `session_list`, `session_search`, `session_notify`, `session_rename`, `session_permissions`. Deferred: `session_archive` / `session_unarchive` (TODO(SM.archive), after upstream PR #53759) and export/transcript `full` (Epic U.1). Dropped: `session_list_projects`, `move_directory`.
 - **Constraints:** ctx-only plugin (`Plugin.define`, ADR 0007): every operation goes through the V2 plugin context. No SDK client, no SQLite, no server, no `Service.discover()` fallback. Exact pin `@opencode/plugin` 2.0.32 (dev + peer); `@opencode/*` and `effect` stay external in the bundle.
 - **Known gaps on 2.0.32:** no `ctx.session.list` (so `session_list` / `session_search` report the gap and `session_delete` refuses; upstream PR #56264 unreleased); `ctx.session.context` returns only the messages since the latest compaction; no project list; no archive route.
-- **Status:** V2 port written offline: 173 tests pass (`pnpm test:vitest`), `pnpm typecheck` clean. **Everything that needs a live V2 host is UNVERIFIED** (ADR 0007 Notes 1-10, TODO.md I8). Docs: README, AGENTS.md, CHANGELOG updated in N2 B.2; `docs/TOOL_SPEC.md` and `docs/FEATURES.md` still describe V1 (TODO.md I10). Publish Epic B open.
+- **ADR 0008 (Accepted)** adds a plugin-owned JSONL store and a long-lived event subscription; exception approved by the owner on 2026-10-29.
+- **Status:** V2 port written offline: 402 tests pass (`pnpm test:vitest`), `pnpm typecheck` clean. **Everything that needs a live V2 host is UNVERIFIED** (ADR 0007 Notes 1-10, ADR 0008 Notes 1-10, TODO.md I8). Docs: README, AGENTS.md, CHANGELOG, FEATURES.md, TOOL_SPEC.md updated; `docs/TOOL_SPEC.md` and `docs/FEATURES.md` carry V1 sections (TODO.md I10). Publish Epic B open.
 - **Tech stack:** TypeScript + Node.js ≥ 22.5.0, tsup, pnpm, vitest. Runtime deps bundled: `zod`, `jsonc-parser`.
 - **Key files:**
   - `README.md` - feature overview, installation, tools reference, known gaps, UNVERIFIED list
@@ -87,10 +88,12 @@ pnpm typecheck
 ```bash
 pnpm test          # test:desktop && test:vitest
 pnpm test:desktop  # PowerShell 7+: load dist/ under Electron/Node (static half); the live half is V1 and not meaningful on V2
-pnpm test:vitest   # offline suite: tests/v2/** (fake V2 context), tests/runtime/{git,logger,settings}, cli, desktop (173 tests, 8 files)
+pnpm test:vitest   # offline suite: tests/v2/** (fake V2 context), tests/runtime/{git,logger,settings,permissions,permission-store-metadata}, cli, desktop (402 tests, 11 files)
 pnpm test:cli      # vitest, tests/cli.test.ts only
 pnpm test:watch    # vitest in watch mode
 ```
+
+QA agents (qa-*) can run only `pnpm run typecheck`, `pnpm run test:vitest`, `pwsh scripts/lint_markdown.ps1` (short forms `pnpm typecheck`, `pnpm test:vitest` and `pwsh -NoProfile -File scripts/lint_markdown.ps1` are denied by their allow list).
 
 There is no `test:live` script any more: the V1 live suite (`tests/live/**`) is
 retired and a V2 live suite (`OPENCODE_LIVE=1`) is not written yet (TODO.md I7).
@@ -132,7 +135,7 @@ python ~/.config/opencode/skills/opencode-lint/scripts/validate_opencode.py . --
 opencode-session-manager/
 ├── src/
 │   ├── plugin/
-│   │   └── index.ts            # Entry: Plugin.define, all 10 tools defined inline
+│   │   └── index.ts            # Entry: Plugin.define, all 11 tools defined inline
 │   └── runtime/
 │       ├── v2.ts               # types from @opencode/plugin 2.0.32; getSessionList feature check
 │       ├── git.ts              # Read-only git helpers (session_handoff baseBranch, main worktree)
@@ -141,25 +144,28 @@ opencode-session-manager/
 │       ├── scope.ts            # cross-project access check (checkProjectAccess)
 │       ├── settings.ts         # session-manager.jsonc loader (global + project)
 │       ├── transcript.ts       # context entries, filter, rendering
+│       ├── permissions.ts      # session_permissions tool and recorder logic
+│       ├── permission-store-metadata.ts # temporary metadata-store PoC (TODO.md H3)
 │       └── (retired V1, excluded from build, delete pending TODO.md I3:
 │            archive.ts, config.ts, db.ts, search-filter.ts, sqlite.ts, types.ts)
 ├── docs/
-│   ├── FEATURES.md             # V1 (stale, TODO.md I10)
-│   ├── TOOL_SPEC.md            # V1 (stale, TODO.md I10)
+│   ├── FEATURES.md             # V1 (stale, updated with V2 session_permissions section, TODO.md I10)
+│   ├── TOOL_SPEC.md            # V1 (stale, updated with V2 session_permissions section, TODO.md I10)
 │   ├── research_opencode_session_management.md
 │   └── adr/                    # 0001 plugin, 0002 sqlite-vs-cli-vs-api (V1),
 │                               # 0003 dev wiring, 0004 cross-project permissions,
 │                               # 0005 handoff agent inheritance,
 │                               # 0006 handoff auto approval,
-│                               # 0007 V2 session-manager port
+│                               # 0007 V2 session-manager port,
+│                               # 0008 session_permissions tool and recorder
 ├── tests/
 │   ├── cli.test.ts
 │   ├── desktop.test.ts
 │   ├── load-plugin.mjs         # runtime-agnostic load probe (LOAD_OK / LOAD_FAIL)
 │   ├── verify-desktop.ps1      # test:desktop - static load (live half is V1)
 │   ├── test-utils.ts
-│   ├── v2/                     # offline suite: fake-context.ts, tools-read, tools-mutate, tools-handoff
-│   ├── runtime/                # git, logger, settings (+ retired db-projects, db-schema)
+│   ├── v2/                     # offline suite: fake-context.ts, tools-read, tools-mutate, tools-handoff, tools-permissions
+│   ├── runtime/                # git, logger, settings, permissions, permission-store-metadata (+ retired db-projects, db-schema)
 │   ├── live/                   # retired V1 live suite, excluded (TODO.md I3)
 │   └── tools/                  # retired V1 tool suites, excluded (TODO.md I3)
 ├── scripts/
