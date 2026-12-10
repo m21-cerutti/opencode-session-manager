@@ -1,0 +1,4 @@
+pairs:
+  - template: templates/adr.md
+    include: docs/adr/*.md
+    description: Architecture Decision Records

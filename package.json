@@ -9,7 +9,7 @@
     "dist"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.18.0"
   },
   "packageManager": "pnpm@11.16.0",
   "license": "MIT",
@@ -46,6 +46,7 @@
     "@opencode/plugin": "2.0.32",
     "@types/node": "^22.10.5",
     "@vitest/ui": "^2.1.9",
+    "md-template-lint": "^0.2.2",
     "tsup": "^8.3.5",
     "tsx": "^4.23.13",
     "typescript": "^5.7.2",

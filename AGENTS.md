@@ -93,7 +93,7 @@ pnpm test:cli      # vitest, tests/cli.test.ts only
 pnpm test:watch    # vitest in watch mode
 ```
 
-QA agents (qa-*) can run only `pnpm run typecheck`, `pnpm run test:vitest`, `pwsh scripts/lint_markdown.ps1` (short forms `pnpm typecheck`, `pnpm test:vitest` and `pwsh -NoProfile -File scripts/lint_markdown.ps1` are denied by their allow list).
+QA agents (qa-*) can run only `pnpm run typecheck`, `pnpm run test:vitest`, `pnpm exec mdtl` (short forms `pnpm typecheck`, `pnpm test:vitest` are denied by their allow list).
 
 There is no `test:live` script any more: the V1 live suite (`tests/live/**`) is
 retired and a V2 live suite (`OPENCODE_LIVE=1`) is not written yet (TODO.md I7).
@@ -112,7 +112,7 @@ pnpm check:bun             # Bun-only APIs outside the retired sqlite adapter (l
 pnpm check:desktop-syntax  # TS parameter properties (Electron strips types, it does not compile them)
 ```
 
-Markdown lint of the ADRs: `pwsh -NoProfile -File scripts/lint_markdown.ps1`.
+Markdown lint of the ADRs: `pnpm exec mdtl` (single template: `pnpm exec mdtl --verify <template>`).
 
 ### Validate config
 
@@ -169,8 +169,7 @@ opencode-session-manager/
 │   ├── live/                   # retired V1 live suite, excluded (TODO.md I3)
 │   └── tools/                  # retired V1 tool suites, excluded (TODO.md I3)
 ├── scripts/
-│   ├── setup-dev.ts            # V2 dev wiring: junction + plugins/ re-export (--dry-run, --uninstall)
-│   └── lint_markdown.ps1
+│   └── setup-dev.ts            # V2 dev wiring: junction + plugins/ re-export (--dry-run, --uninstall)
 ├── templates/adr.md
 ├── .opencode/                  # exports/ (session_export), optional session-manager.jsonc;
 │                               # package.json still holds a V1 dep (TODO.md I11)

@@ -9,7 +9,7 @@ supersedes: 0000_other_record  # [presence:optional]
 superseded_by: 0000_other_record  # [presence:optional]
 ---
 
-# ADR [presence:exist]
+# ADR [pattern:"ADR{text}"]
 
 One-sentence restatement of the decision, readable on its own.
 
@@ -23,7 +23,7 @@ what breaks if nothing is decided. State facts, not preferences.
 What was chosen, in the present tense: "The backend uses X."
 Include the concrete shape (names, folders, protocols) that follows from it.
 
-## Options Considered [content:table]
+## Options Considered [presence:optional] [content:table]
 
 | Option          | Pros                | Cons          | Verdict  |
 | --------------- | ------------------- | ------------- | -------- |
@@ -39,7 +39,7 @@ readers of this record must be able to verify the claim without it. Cite only
 sources a future reader can reach: published documentation, a package
 registry, or another file already committed in this repo.
 
-## Consequences [content:list]
+## Consequences [presence:optional] [content:list]
 
 - Positive consequence.
 - Negative consequence or accepted cost.
