@@ -67,6 +67,11 @@ export interface FakeOptions {
   sessions?: FakeSession[];
   messages?: Record<string, unknown[]>;
   agents?: FakeAgent[];
+  /**
+   * Per-call `agent.list` results: call N returns entry N, the last entry repeats.
+   * An `Error` entry makes that call reject. Overrides `agents`.
+   */
+  agentLists?: (FakeAgent[] | Error)[];
   /** Expose `ctx.session.list` (absent in 2.0.32). */
   withList?: boolean;
   /** `session.list` ignores the `project` filter entirely (hostile or buggy host). */
@@ -126,6 +131,8 @@ export interface FakeContext {
   listCalls: any[];
   /** Every `session.get` sessionID, in call order. */
   getCalls: string[];
+  /** Number of `agent.list` calls so far. */
+  agentListCalls: number;
   /** Present when `withEventSubscribe`. */
   events?: FakeEvents;
   /** `permission.hook` registrations (filled when `withPermissionHook`). */
@@ -235,6 +242,7 @@ export function createFakeContext(options: FakeOptions): FakeContext {
   const listCalls: any[] = [];
   const getCalls: string[] = [];
   const hooks: FakeHook[] = [];
+  const state = { agentListCalls: 0 };
   const agents: FakeAgent[] = options.agents ?? [
     { id: "build", name: "build", mode: "primary", hidden: false },
     { id: "plan", name: "plan", mode: "primary", hidden: false },
@@ -348,7 +356,14 @@ export function createFakeContext(options: FakeOptions): FakeContext {
     },
     session,
     agent: {
-      list: async (input: unknown) => ({ location: input, data: agents }),
+      list: async (input: unknown) => {
+        state.agentListCalls += 1;
+        const lists = options.agentLists;
+        if (!lists || lists.length === 0) return { location: input, data: agents };
+        const entry = lists[Math.min(state.agentListCalls, lists.length) - 1];
+        if (entry instanceof Error) throw entry;
+        return { location: input, data: entry };
+      },
     },
     permission,
   };
@@ -365,6 +380,9 @@ export function createFakeContext(options: FakeOptions): FakeContext {
     updates,
     listCalls,
     getCalls,
+    get agentListCalls() {
+      return state.agentListCalls;
+    },
     ...(fakeEvents ? { events: fakeEvents.events } : {}),
     hooks,
   };

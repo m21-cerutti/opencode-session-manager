@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, parse, resolve } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getMainWorktreePath } from "../../src/runtime/git";
 import { recordBinding, resetBindingCache } from "../../src/runtime/handoff-policy";
@@ -234,6 +234,124 @@ describe("V2 session_handoff", () => {
     expect(unknown.body.error).toContain("Available agents: build, plan");
 
     expect(fake.created).toHaveLength(0);
+  });
+
+  describe("agent list retry (cold location)", () => {
+    const PRIMARY = [{ id: "build", name: "build", mode: "primary" as const, hidden: false }];
+
+    /** Run a handoff while only `setTimeout` is faked: each retry sleep is advanced as soon as it is scheduled. */
+    async function callWithFakeSleep(fake: Awaited<ReturnType<typeof setup>>, agent?: string) {
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      try {
+        let settled = false;
+        const args = agent === undefined ? { title: "t", prompt: "p" } : { title: "t", prompt: "p", agent };
+        const pending = call(fake, "session_handoff", args).finally(() => {
+          settled = true;
+        });
+        // 7 sleeps of 500 ms (3.5 s) at most; the loop advances until the handler settles.
+        while (!settled) {
+          await vi.advanceTimersByTimeAsync(250);
+          // Let real (non-timer) I/O of the handler make progress.
+          await new Promise<void>((done) => setImmediate(done));
+        }
+        return await pending;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    it("retries an empty agent list once and succeeds when the second lookup is populated", async () => {
+      const fake = await setup({ agentLists: [[], PRIMARY] });
+      const { ok, body } = await callWithFakeSleep(fake);
+
+      expect(ok).toBe(true);
+      expect(body.agent).toBe("build");
+      expect(fake.agentListCalls).toBe(2);
+      expect(fake.created).toHaveLength(1);
+    });
+
+    it("gives up after 8 lookups on an always-empty list with a retry hint, creating nothing", async () => {
+      const fake = await setup({ agentLists: [[]] });
+      const { ok, body } = await callWithFakeSleep(fake);
+
+      expect(ok).toBe(false);
+      expect(body.error).toContain("is empty");
+      expect(body.error).toContain("retry");
+      expect(body.error).not.toContain("Unknown agent");
+      expect(body.error).not.toContain("(none)");
+      expect(fake.agentListCalls).toBe(8);
+      expect(fake.created).toHaveLength(0);
+    });
+
+    it("retries a non-empty list that lacks the agent and reports Unknown agent after 8 lookups", async () => {
+      const fake = await setup({ agentLists: [PRIMARY] });
+      const { ok, body } = await callWithFakeSleep(fake, "nobody");
+
+      expect(ok).toBe(false);
+      expect(body.error).toContain('Unknown agent "nobody"');
+      expect(body.error).toContain("Available agents: build");
+      expect(fake.agentListCalls).toBe(8);
+      expect(fake.created).toHaveLength(0);
+    });
+
+    it("retries a partial list (build, plan) and succeeds once the full list has the agent", async () => {
+      const PARTIAL = [
+        { id: "build", name: "build", mode: "primary" as const, hidden: false },
+        { id: "plan", name: "plan", mode: "primary" as const, hidden: false }
+      ];
+      const FULL = [...PARTIAL, { id: "reviewer", name: "reviewer", mode: "primary" as const, hidden: false }];
+      const fake = await setup({ agentLists: [PARTIAL, FULL] });
+      const { ok, body } = await callWithFakeSleep(fake, "reviewer");
+
+      expect(ok).toBe(true);
+      expect(body.agent).toBe("reviewer");
+      expect(fake.agentListCalls).toBe(2);
+      expect(fake.created).toHaveLength(1);
+    });
+
+    it("gives up on an always-partial list: Unknown agent with the list, 8 lookups, nothing created", async () => {
+      const PARTIAL = [
+        { id: "build", name: "build", mode: "primary" as const, hidden: false },
+        { id: "plan", name: "plan", mode: "primary" as const, hidden: false }
+      ];
+      const fake = await setup({ agentLists: [PARTIAL] });
+      const { ok, body } = await callWithFakeSleep(fake, "reviewer");
+
+      expect(ok).toBe(false);
+      expect(body.error).toContain('Unknown agent "reviewer"');
+      expect(body.error).toContain("Available agents: build, plan");
+      expect(fake.agentListCalls).toBe(8);
+      expect(fake.created).toHaveLength(0);
+    });
+
+    it("does not retry when the agent is listed as a subagent or hidden agent", async () => {
+      const LISTED = [
+        { id: "build", name: "build", mode: "primary" as const, hidden: false },
+        { id: "explore", name: "explore", mode: "subagent" as const, hidden: false },
+        { id: "hidden-ops", name: "hidden-ops", mode: "primary" as const, hidden: true }
+      ];
+      for (const agent of ["explore", "hidden-ops"]) {
+        const fake = await setup({ agentLists: [LISTED] });
+        const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p", agent });
+
+        expect(ok).toBe(false);
+        expect(body.error).toContain(`Agent "${agent}" cannot be used for a handoff`);
+        expect(fake.agentListCalls).toBe(1);
+        expect(fake.created).toHaveLength(0);
+      }
+    });
+
+    it("does not retry a thrown agent.list error", async () => {
+      const fake = await setup({ agentLists: [new Error("host unavailable")] });
+      const { ok, body } = await call(fake, "session_handoff", { title: "t", prompt: "p" });
+
+      expect(ok).toBe(false);
+      expect(body.error).toContain("Could not verify agent");
+      expect(body.error).toContain("agent lookup failed");
+      expect(body.error).toContain("host unavailable");
+      expect(fake.agentListCalls).toBe(1);
+      expect(fake.created).toHaveLength(0);
+    });
   });
 
   it("inherits a subagent caller's agent only to refuse it, with a hint", async () => {

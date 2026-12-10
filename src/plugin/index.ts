@@ -131,6 +131,18 @@ const MAX_ANCESTOR_DEPTH = 64;
 /** Upper bound for child-count paging in `session_delete`. */
 const MAX_CHILD_PAGES = 50;
 
+/**
+ * `session_handoff` agent lookups before giving up on a cold location. A cold
+ * location loads in stages: an empty list, then a partial list (built-in
+ * agents only), then the full list (global agents included).
+ */
+const AGENT_LIST_ATTEMPTS = 8;
+
+/** Wait between agent lookups, none after the last (at most 7 waits = 3.5 s). */
+const AGENT_LIST_RETRY_DELAY_MS = 500;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 type Args = Record<string, unknown>;
 
 interface ToolResult {
@@ -1023,13 +1035,33 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           }
 
           // Agent validation against the target location, before create.
-          let agentList;
-          try {
-            agentList = await ctx.agent.list({ location: { directory: targetDirectory } });
-          } catch (error) {
-            throw new Error(`Could not verify agent "${agentName}": agent lookup failed (${errorMessage(error)}).`);
+          // A cold location loads lazily in stages and returns no error: first
+          // an EMPTY list, then a PARTIAL list (built-ins only, e.g. build and
+          // plan), then the full list with global agents. Measured live: the
+          // full list was there by the 2nd lookup, about 3.4 s after the 1st.
+          // Retry while the list is empty or does not contain the agent (any
+          // mode or hidden flag: once listed, even as a subagent, stop). A
+          // thrown error is not retried.
+          const listAgents = async () => {
+            try {
+              const agentList = await ctx.agent.list({ location: { directory: targetDirectory } });
+              return Array.isArray(agentList?.data) ? agentList.data : [];
+            } catch (error) {
+              throw new Error(`Could not verify agent "${agentName}": agent lookup failed (${errorMessage(error)}).`);
+            }
+          };
+          const hasAgent = (list: Awaited<ReturnType<typeof listAgents>>) =>
+            list.some((entry) => entry.id === agentName || entry.name === agentName);
+          let agents = await listAgents();
+          for (let attempt = 2; !hasAgent(agents) && attempt <= AGENT_LIST_ATTEMPTS; attempt++) {
+            await sleep(AGENT_LIST_RETRY_DELAY_MS);
+            agents = await listAgents();
           }
-          const agents = Array.isArray(agentList?.data) ? agentList.data : [];
+          if (agents.length === 0) {
+            throw new Error(
+              `Could not verify agent "${agentName}": the agent list for ${targetDirectory} is empty after ${AGENT_LIST_ATTEMPTS} attempts. The location may not be loaded yet; retry the handoff in a few seconds.`
+            );
+          }
           const valid = agents.filter((entry) => entry.mode !== "subagent" && entry.hidden !== true);
           const match = valid.find((entry) => entry.id === agentName || entry.name === agentName);
           if (!match) {

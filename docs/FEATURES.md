@@ -316,7 +316,17 @@ lists the valid ones (`Available agents: a, b`, or `(none)`); for an inherited
 agent it ends with a hint to pass `agent` explicitly (omitted when nothing valid
 exists), and it names the target directory (`checked against the agents of …`)
 only when the target is a genuinely different project, decided by project id, so
-an explicit `projectId` equal to the caller's own adds no such note. The new
+an explicit `projectId` equal to the caller's own adds no such note. An empty agent
+list (a cold location still loading) is retried first: up to 8 lookups, 500 ms
+apart (at most 7 waits, 3.5 s added; a thrown lookup error is not retried). A cold
+location, e.g. a fresh git worktree, loads in stages (measured live, 2026-11-20):
+first an empty list, then a partial list of built-ins (`build, plan`), then the
+full list with global agents such as `orchestrator`; the 2nd lookup, about 3.4 s
+after the 1st, gave the full list (3.4 s is an upper bound). So a non-empty list
+that lacks the agent is retried the same way (once the agent is listed, even as
+subagent or hidden, there is no retry), and a genuine typo waits up to 3.5 s before
+the unchanged `Unknown agent` error. If the list stays
+empty, the handoff fails with `Could not verify agent "<agent>": the agent list for <dir> is empty after 8 attempts. The location may not be loaded yet; retry the handoff in a few seconds.` The new
 session is created in the project's main worktree (`project.worktree`), also when
 the handoff is made from a linked git worktree; a main worktree missing on disk
 is refused before anything is created. The response

@@ -297,6 +297,25 @@ version or date is set yet.
 
 ### Fixed
 
+- **`session_handoff` retries an incomplete agent list before rejecting.** A cold
+  (not yet loaded) target location, e.g. a fresh git worktree, makes `ctx.agent.list`
+  return no error but a list that loads in stages: first an empty list, then a
+  partial list of built-ins (`build, plan`), then the full list with global agents
+  such as `orchestrator`. Measured live (OpenCode V2 host, 2026-11-20): in a fresh
+  worktree the 1st lookup gave `build, plan` and the 2nd lookup about 3.4 s later
+  gave the full list (3.4 s is an upper bound). Without a retry the handoff failed
+  with `Unknown agent "orchestrator". Available agents: build, plan` (or, for the
+  empty stage, `Unknown agent "x". Available agents: (none)`). The lookup now makes
+  up to 8 lookups, 500 ms apart (at most 7 waits, 3.5 s added, none after the last),
+  and retries while the list is empty or does not contain the agent (id or name;
+  once the agent is listed, even as subagent or hidden, there is no retry). If the
+  list is still empty the handoff fails with `Could not verify agent "<agent>": the
+  agent list for <dir> is empty after 8 attempts. The location may not be loaded
+  yet; retry the handoff in a few seconds.` If the list is non-empty but still
+  lacks the agent, the unchanged `Unknown agent "<agent>". Available agents: ...`
+  follows, so a genuine typo now waits up to 3.5 s before it is rejected. A thrown
+  lookup error is not retried. Live behaviour of the retry against a real V2 host
+  is UNVERIFIED (needs a service reload).
 - **`session_handoff` decides "cross-project" by project id, not by path**
   (`b8c09e8`). `resolveProjectScope` now returns `crossProject: true` only when
   the requested project id differs from the caller's and passes the ADR-0004
