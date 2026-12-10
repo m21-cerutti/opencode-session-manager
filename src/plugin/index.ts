@@ -609,7 +609,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
         type: "object",
         properties: {
           title: { type: "string", description: "Title for the created session" },
-          prompt: { type: "string", description: "Handoff prompt, sent verbatim (plus a base-branch line and a hop marker)" },
+          prompt: { type: "string", description: "Handoff prompt, sent verbatim (plus a \"[from session <callerID>] \" prefix, a base-branch line and a hop marker)" },
           agent: {
             type: "string",
             description:
@@ -796,6 +796,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           }
 
           const sentPrompt =
+            `[from session ${caller.id}] ` +
             prompt +
             (baseBranch !== null ? `\n\nBase branch: ${baseBranch}` : "") +
             `\n\n[session-manager:hop=${newHop}/${maxHops}]`;
@@ -1094,8 +1095,8 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
     {
       name: "session_notify",
       description:
-        "Send a prompt to an EXISTING session (not the calling one). Needs the user's permission; another " +
-        "project additionally needs crossProject.tools.session_notify in the global ~/.config/opencode/session-manager.jsonc.",
+        "Send a prompt to an EXISTING session (not the calling one), prefixed with \"[from session <callerID>] \". " +
+        "Needs the user's permission; another project additionally needs crossProject.tools.session_notify in the global ~/.config/opencode/session-manager.jsonc.",
       input: {
         type: "object",
         properties: {
@@ -1139,7 +1140,7 @@ async function setup(ctx: PluginContext): Promise<() => Promise<void>> {
           // instead of steering it (UNVERIFIED, ADR 0007 note 11).
           const inbox = await ctx.session.prompt({
             sessionID: sessionId,
-            text,
+            text: `[from session ${caller.id}] ${text}`,
             delivery: "queue",
             metadata: { [METADATA_KEY]: { from: caller.id, via: "session_notify" } },
           });

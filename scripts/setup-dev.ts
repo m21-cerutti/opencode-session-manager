@@ -74,7 +74,8 @@ function main() {
   ensureLink()
   ensureShim()
   checkConfig()
-  console.log("Done. Next: `pnpm build`, then `opencode reload` (or restart the OpenCode service/Desktop).")
+  console.log("Done. Next: `pnpm build`, then fully quit and relaunch OpenCode (service/CLI/Desktop; `opencode reload` may keep old bundle cached).")
+  console.log("Verify the new bundle by checking a tool description against `dist/session-manager.js`.")
 }
 
 function warnPluginShape() {

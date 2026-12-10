@@ -82,7 +82,7 @@ describe("V2 session_handoff", () => {
 
     expect(fake.prompts).toHaveLength(1);
     expect(fake.prompts[0].sessionID).toBe(body.sessionId);
-    expect(fake.prompts[0].text.startsWith("Continue the work")).toBe(true);
+    expect(fake.prompts[0].text.startsWith("[from session ses_caller] Continue the work")).toBe(true);
     expect(fake.prompts[0].text.endsWith("[session-manager:hop=1/3]")).toBe(true);
     expect(body.sentPrompt).toBe(fake.prompts[0].text);
   });

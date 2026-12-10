@@ -79,7 +79,7 @@ as a gap at runtime and fails closed.
   step. Renaming the calling session needs no prompt (the "(done)" rule of
   the global AGENTS.md runs unattended). The `session_notify` request carries
   `from` (caller id), `length` and a 500-character `preview` of the text, and
-  the prompt is sent with `delivery: "queue"` and
+  the prompt text is prefixed `[from session <callerID>] `, is sent with `delivery: "queue"` and
   `metadata["session-manager"] = {from, via: "session_notify"}`.
 - Logging: no `client.app.log` in V2. The primary sink writes JSON lines to
   `~/.local/share/opencode/log/session-manager.log`, or to the project

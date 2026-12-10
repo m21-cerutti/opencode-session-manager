@@ -81,8 +81,7 @@ End users are unaffected: they copy `dist/session-manager.js` into
 
 ## Consequences
 
-- After `pnpm build`, run `opencode reload` (or restart the service or
-  Desktop). Not yet confirmed that reload picks up the change.
+- After `pnpm build`, fully quit and relaunch OpenCode (service/CLI/Desktop); `opencode reload` may keep the old bundle cached.
 - `setup:dev` is safe to re-run. A version bump does not unload the plugin,
   because no version-keyed cache is involved.
 - `opencode.json(c)` must not list this package. The script reports it but
@@ -112,7 +111,7 @@ End users are unaffected: they copy `dist/session-manager.js` into
   - Live load of the shim in V2. `setup-dev.ts` was run only against a temp
     config dir, never against a real V2 host.
   - Bun versus Node as plugin host (LV-11).
-  - Hot reload through `opencode reload`.
+  - ES module cache may prevent hot reload; full OpenCode restart required after rebuild.
   - Whether the linked repo's own `effect` copy conflicts with the
     host-provided one (spike SG-P5, tracked in `sensitive-guard`).
 - History: the original decision (2026-09-16) was `npm link` plus a plugins

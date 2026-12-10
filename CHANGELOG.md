@@ -67,7 +67,10 @@ version or date is set yet.
 - **`session_notify(sessionId, text, projectId?)`**: sends a prompt to an
   existing session other than the caller. Asks the user through
   `ctx.permission.assert` (action `session_notify`); another project needs
-  `crossProject.tools.session_notify`.
+  `crossProject.tools.session_notify`. The delivered prompt is prefixed
+  `[from session <callerID>] ` so the receiver sees the sender.
+- **`session_handoff` prompt is prefixed `[from session <callerID>] `** so the
+  handed-off session's agent knows its caller.
 - **`session_rename(sessionId?, title?, appendDone?)`**: sets a session title,
   or appends ` (done)`. Defaults to the calling session, which needs no prompt
   so agents can mark finished work unattended; another session asks the user

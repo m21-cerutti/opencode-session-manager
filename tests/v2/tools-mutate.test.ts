@@ -436,11 +436,18 @@ describe("V2 mutating and list tools", () => {
       expect(fake.prompts).toEqual([
         {
           sessionID: "ses_target",
-          text: "status?",
+          text: "[from session ses_caller] status?",
           delivery: "queue",
           metadata: { "session-manager": { from: "ses_caller", via: "session_notify" } },
         },
       ]);
+    });
+
+    it("prefixes multi-line text with the sender session", async () => {
+      const fake = await setup();
+      await call(fake, "session_notify", { sessionId: "ses_target", text: "line1\nline2" });
+
+      expect(fake.prompts[0].text).toBe("[from session ses_caller] line1\nline2");
     });
 
     it("caps the permission preview at 500 characters", async () => {
